@@ -1,7 +1,7 @@
 name: struinfo
 
 x-struinfo-common: &struinfo-common
-  image: ${STRUIINFO_IMAGE:-struinfo:0.5.2}
+  image: ${STRUIINFO_IMAGE:-struinfo:0.5.3}
   build:
     context: .
     dockerfile: Dockerfile

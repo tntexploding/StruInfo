@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.3 - 2026-12-14
+
+- Updates the Alpine runtime to BusyBox 1.37.0-r32 and OpenSSL libraries 3.5.10-r0. The database schema and npm dependencies are unchanged from v0.5.2.
+
+See [v0.5.3 release notes](docs/releases/v0.5.3.md) for upgrade steps.
+
 ## 0.5.2 - 2026-12-14
 
 - Matches each document against the source's formats. Low scores can trigger AI review. Repeated mismatches inform recipe maintenance.

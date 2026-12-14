@@ -2,7 +2,7 @@
 
 ## 功能
 
-StruInfo 是单所有者的文档知识库，当前源码版本为 v0.5.2。
+StruInfo 是单所有者的文档知识库，当前源码版本为 v0.5.3。
 支持来源接收、手动导入、文档整理、分类检索、知识库问答和报告。
 模型接入可选。外部 Agent 通过 HTTP 或 MCP 操作共享应用用例。
 运行环境为 Node.js、HTML/JavaScript、PostgreSQL 18，可用 Docker 部署。
