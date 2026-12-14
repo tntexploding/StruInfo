@@ -42,6 +42,8 @@ import {
 import {createEmptyM1eProcessingSnapshot} from './m1e_processing_bundle.js';
 import {
   type M1cDomainTransferRepositoryPort,
+  type M1cWorkspaceTransferDependencies,
+  createEmptyM1cWorkspaceTransferSnapshot,
   M1cDomainTransferRepositoryError,
   M1cWorkspaceTransfer,
   type M1cWorkspaceTransferSnapshot,
@@ -49,6 +51,7 @@ import {
 import {writeWorkspaceBundle} from './workspace_bundle.js';
 import type {
   StoredWorkspaceBundleFile,
+  BackupWriter,
   WorkspaceBundleFileStore,
 } from './workspace_bundle_file_store.js';
 
@@ -80,7 +83,7 @@ describe('M1C workspace transfer', () => {
       expect(restoredSnapshot.associations.tables).toHaveLength(2);
       return Promise.resolve();
     });
-    const transfer = new M1cWorkspaceTransfer({
+    const transfer = memoryTransfer({
       repository: {
         exportWorkspace: () => Promise.resolve(snapshot),
         restoreEmptyWorkspace,
@@ -160,6 +163,48 @@ describe('M1C workspace transfer', () => {
     );
   });
 
+  it('rejects a corrupt page, truncated file or appended data before restoring', async () => {
+    const store = new MemoryBundleFileStore();
+    const restore =
+      vi.fn<M1cDomainTransferRepositoryPort['restoreEmptyWorkspace']>();
+    const blobs = new MemoryBlobStore(BLOB_IDENTITY, BLOB_BYTES);
+    const put = vi.spyOn(blobs, 'put');
+    const transfer = memoryTransfer({
+      repository: {
+        exportWorkspace: () => Promise.resolve(syntheticSnapshot()),
+        restoreEmptyWorkspace: restore,
+      },
+      fileStore: store,
+      blobStore: blobs,
+      reviewPreferences: memoryReviewPreferences(),
+      now: () => CREATED_AT,
+    });
+    const exported = await transfer.exportWorkspace(WORKSPACE_ID);
+    const original = Buffer.from(await store.read(exported.fileName)).toString(
+      'utf8',
+    );
+    expect(JSON.parse(original)).toBeInstanceOf(Array);
+    for (const broken of [
+      original.replace('合成译文', '变更译文'),
+      original.slice(0, -3),
+      original + 'x',
+    ]) {
+      const {fileName} = await store.write(
+        WORKSPACE_ID,
+        CREATED_AT,
+        Buffer.from(broken),
+      );
+      await expect(
+        transfer.verifyWorkspace(WORKSPACE_ID, fileName),
+      ).rejects.toMatchObject({code: 'bundle_invalid'});
+      await expect(
+        transfer.restoreWorkspace(WORKSPACE_ID, fileName),
+      ).rejects.toMatchObject({code: 'bundle_invalid'});
+    }
+    expect(restore).not.toHaveBeenCalled();
+    expect(put).not.toHaveBeenCalled();
+  });
+
   it('rejects cross-workspace restore before repository writes', async () => {
     const snapshot = syntheticSnapshot();
     const fileStore = new MemoryBundleFileStore();
@@ -170,7 +215,7 @@ describe('M1C workspace transfer', () => {
       expect(restoredSnapshot.domain.tables).toHaveLength(36);
       return Promise.resolve();
     });
-    const transfer = new M1cWorkspaceTransfer({
+    const transfer = memoryTransfer({
       repository: {
         exportWorkspace: () => Promise.resolve(snapshot),
         restoreEmptyWorkspace,
@@ -218,7 +263,7 @@ describe('M1C workspace transfer', () => {
       [M1C_DOMAIN_BUNDLE_CODEC],
     );
     const stored = await fileStore.write(WORKSPACE_ID, CREATED_AT, bytes);
-    const transfer = new M1cWorkspaceTransfer({
+    const transfer = memoryTransfer({
       repository: {
         exportWorkspace: () => Promise.resolve(snapshot),
         restoreEmptyWorkspace,
@@ -273,7 +318,7 @@ describe('M1C workspace transfer', () => {
       [M1C_DOMAIN_BUNDLE_CODEC, M1D_ENTRY_BUNDLE_CODEC],
     );
     const stored = await fileStore.write(WORKSPACE_ID, CREATED_AT, bytes);
-    const transfer = new M1cWorkspaceTransfer({
+    const transfer = memoryTransfer({
       repository: {
         exportWorkspace: () => Promise.resolve(snapshot),
         restoreEmptyWorkspace: (_workspaceId, restored) => {
@@ -327,7 +372,7 @@ describe('M1C workspace transfer', () => {
       [M1C_DOMAIN_BUNDLE_CODEC, M1D_ASSOCIATION_BUNDLE_CODEC],
     );
     const stored = await fileStore.write(WORKSPACE_ID, CREATED_AT, bytes);
-    const transfer = new M1cWorkspaceTransfer({
+    const transfer = memoryTransfer({
       repository: {
         exportWorkspace: () => Promise.resolve(snapshot),
         restoreEmptyWorkspace,
@@ -345,7 +390,7 @@ describe('M1C workspace transfer', () => {
 
   it('keeps missing Blobs and non-empty targets as visible failures', async () => {
     const snapshot = syntheticSnapshot();
-    const missingBlobTransfer = new M1cWorkspaceTransfer({
+    const missingBlobTransfer = memoryTransfer({
       repository: {
         exportWorkspace: () => Promise.resolve(snapshot),
         restoreEmptyWorkspace: () => Promise.resolve(),
@@ -363,7 +408,7 @@ describe('M1C workspace transfer', () => {
     ).rejects.toEqual(expect.objectContaining({code: 'blob_unavailable'}));
 
     const fileStore = new MemoryBundleFileStore();
-    const nonEmptyTransfer = new M1cWorkspaceTransfer({
+    const nonEmptyTransfer = memoryTransfer({
       repository: {
         exportWorkspace: () => Promise.resolve(snapshot),
         restoreEmptyWorkspace: () =>
@@ -386,7 +431,7 @@ describe('M1C workspace transfer', () => {
     const snapshot = syntheticSnapshot();
     const fileStore = new MemoryBundleFileStore();
     const blobStore = new MemoryBlobStore(BLOB_IDENTITY, BLOB_BYTES);
-    const exporter = new M1cWorkspaceTransfer({
+    const exporter = memoryTransfer({
       repository: {
         exportWorkspace: () => Promise.resolve(snapshot),
         restoreEmptyWorkspace: () => Promise.resolve(),
@@ -398,7 +443,7 @@ describe('M1C workspace transfer', () => {
     });
     const exported = await exporter.exportWorkspace(WORKSPACE_ID);
     const restoreEmptyWorkspace = vi.fn(() => Promise.resolve());
-    const importer = new M1cWorkspaceTransfer({
+    const importer = memoryTransfer({
       repository: {
         exportWorkspace: () => Promise.resolve(snapshot),
         restoreEmptyWorkspace,
@@ -438,7 +483,7 @@ describe('M1C workspace transfer', () => {
       createReviewPreferences(WORKSPACE_ID, []),
       {entrySavedQueries: savedQueries},
     );
-    const exporter = new M1cWorkspaceTransfer({
+    const exporter = memoryTransfer({
       repository: {
         exportWorkspace: () => Promise.resolve(snapshot),
         restoreEmptyWorkspace: () => Promise.resolve(),
@@ -453,7 +498,7 @@ describe('M1C workspace transfer', () => {
     });
     const exported = await exporter.exportWorkspace(WORKSPACE_ID);
     const target = memoryReviewPreferences();
-    const importer = new M1cWorkspaceTransfer({
+    const importer = memoryTransfer({
       repository: {
         exportWorkspace: () => Promise.resolve(snapshot),
         restoreEmptyWorkspace: () => Promise.resolve(),
@@ -472,7 +517,7 @@ describe('M1C workspace transfer', () => {
     const snapshot = syntheticSnapshot();
     const fileStore = new MemoryBundleFileStore();
     const blobStore = new MemoryBlobStore(BLOB_IDENTITY, BLOB_BYTES);
-    const exporter = new M1cWorkspaceTransfer({
+    const exporter = memoryTransfer({
       repository: {
         exportWorkspace: () => Promise.resolve(snapshot),
         restoreEmptyWorkspace: () => Promise.resolve(),
@@ -504,7 +549,7 @@ describe('M1C workspace transfer', () => {
       current = createReviewPreferences(...args);
       return Promise.resolve(current);
     });
-    const importer = new M1cWorkspaceTransfer({
+    const importer = memoryTransfer({
       repository: {
         exportWorkspace: () => Promise.resolve(snapshot),
         restoreEmptyWorkspace: () =>
@@ -538,7 +583,7 @@ describe('M1C workspace transfer', () => {
         const snapshot = syntheticSnapshot();
         const fileStore = new MemoryBundleFileStore();
         const blobStore = new MemoryBlobStore(BLOB_IDENTITY, BLOB_BYTES);
-        const exporter = new M1cWorkspaceTransfer({
+        const exporter = memoryTransfer({
           repository: {
             exportWorkspace: () => Promise.resolve(snapshot),
             restoreEmptyWorkspace: () => Promise.resolve(),
@@ -551,7 +596,7 @@ describe('M1C workspace transfer', () => {
         const exported = await exporter.exportWorkspace(WORKSPACE_ID);
         const store = new LocalReviewPreferencesStore(root);
         await store.save(WORKSPACE_ID, ['synthetic-before-restore']);
-        const importer = new M1cWorkspaceTransfer({
+        const importer = memoryTransfer({
           repository: {
             exportWorkspace: () => Promise.resolve(snapshot),
             restoreEmptyWorkspace: async () => {
@@ -629,6 +674,52 @@ describe('M1C workspace transfer', () => {
     expect(() => normalizeM1cDomainSnapshot(raw)).toThrow();
   });
 });
+
+function memoryTransfer(
+  options: Omit<M1cWorkspaceTransferDependencies, 'repository'> & {
+    repository: Pick<
+      M1cDomainTransferRepositoryPort,
+      'exportWorkspace' | 'restoreEmptyWorkspace'
+    >;
+  },
+) {
+  const repo = options.repository;
+  return new M1cWorkspaceTransfer({
+    ...options,
+    repository: {
+      ...repo,
+      async exportPages(id, consume) {
+        const s = await repo.exportWorkspace(id);
+        for (const group of [
+          s.domain,
+          s.entries,
+          s.associations,
+          s.processing,
+        ]) {
+          for (const table of group.tables) await consume(table);
+        }
+      },
+      async restorePages(id, source) {
+        const s = structuredClone(
+          createEmptyM1cWorkspaceTransferSnapshot(id, CREATED_AT),
+        );
+        const tables = [
+          ...s.domain.tables,
+          ...s.entries.tables,
+          ...s.associations.tables,
+          ...s.processing.tables,
+        ];
+        await source((page) => {
+          const t = tables.find((table) => table.name === page.name);
+          if (!t) throw new Error('unexpected table');
+          Object.assign(t, {rows: page.rows});
+          return Promise.resolve();
+        });
+        return repo.restoreEmptyWorkspace(id, s);
+      },
+    },
+  });
+}
 
 function restoreGate() {
   let resolve: () => void = () => undefined;
@@ -852,17 +943,30 @@ class MemoryBlobStore implements BlobStore {
 class MemoryBundleFileStore implements WorkspaceBundleFileStore {
   readonly #files = new Map<string, Uint8Array>();
 
-  public write(
+  public async write(
     workspaceId: string,
     _exportedAt: string,
-    bytes: Uint8Array,
+    source: Uint8Array | BackupWriter,
   ): Promise<Readonly<StoredWorkspaceBundleFile>> {
+    const parts: Uint8Array[] = [];
+    if (typeof source === 'function')
+      await source((part) => {
+        parts.push(part);
+        return Promise.resolve();
+      });
+    const bytes = typeof source === 'function' ? Buffer.concat(parts) : source;
     const sha256 = createHash('sha256').update(bytes).digest('hex');
     const fileName = `${workspaceId}-${sha256.slice(0, 12)}.workspace-bundle.json`;
     this.#files.set(fileName, Uint8Array.from(bytes));
     return Promise.resolve(
       Object.freeze({fileName, byteLength: bytes.byteLength, sha256}),
     );
+  }
+
+  public async *readChunks(fileName: string) {
+    const bytes = await this.read(fileName);
+    for (let i = 0; i < bytes.length; i += 257)
+      yield bytes.subarray(i, i + 257);
   }
 
   public read(fileName: string): Promise<Uint8Array> {

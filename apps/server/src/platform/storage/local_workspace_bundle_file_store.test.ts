@@ -1,4 +1,4 @@
-import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {mkdtempSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
@@ -28,6 +28,20 @@ describe('LocalWorkspaceBundleFileStore', () => {
     expect(stored.fileName).toMatch(/\.personal-data\.json$/u);
     expect(stored.byteLength).toBe(bytes.byteLength);
     await expect(store.read(stored.fileName)).resolves.toEqual(bytes);
+  });
+
+  it('does not publish a failed stream or leave a temporary file', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'struinfo-stream-'));
+    roots.push(root);
+    const store = new LocalWorkspaceBundleFileStore(root);
+    await expect(
+      store.write(WORKSPACE_ID, EXPORTED_AT, async (append) => {
+        await append(Buffer.from('['));
+        expect((await store.list(WORKSPACE_ID, 1)).totalCount).toBe(0);
+        throw new Error('test interruption');
+      }),
+    ).rejects.toThrow('test interruption');
+    expect(readdirSync(root)).toEqual([]);
   });
 
   it('rejects traversal and reports a missing safe file', async () => {

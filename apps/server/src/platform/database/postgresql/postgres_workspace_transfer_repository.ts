@@ -35,6 +35,12 @@ import type {
 } from './postgres_pool.js';
 import {runPostgresTransaction} from './postgres_transaction.js';
 import {canonicalUuid} from './postgres_values.js';
+import {
+  BACKUP_TABLE_NAMES,
+  type PageSink,
+  type PageSource,
+} from '../../../workspace_transfer/workspace_stream.js';
+import type {JsonValue} from '../../../serialization/canonical_json.js';
 import {deriveWorkspaceWriteLockKey} from './workspace_write_lock.js';
 
 export const ACQUIRE_WORKSPACE_TRANSFER_LOCK_SQL =
@@ -51,6 +57,56 @@ export class PostgresM1cDomainTransferRepository implements M1cDomainTransferRep
 
   public constructor(pool: PostgresPoolBoundary) {
     this.#pool = pool;
+  }
+
+  public async exportPages(
+    effectiveWorkspaceId: string,
+    accept: PageSink,
+  ): Promise<void> {
+    const workspaceId = canonicalUuid(effectiveWorkspaceId);
+    let consumerError: unknown;
+    try {
+      await runPostgresTransaction(
+        this.#pool,
+        'repeatable_read_only',
+        async (client) => {
+          for (const name of BACKUP_TABLE_NAMES) {
+            await client.query(
+              'DECLARE backup_rows NO SCROLL CURSOR FOR ' +
+                selectTableSql(name),
+              [workspaceId],
+            );
+            const limit =
+              name === 'fragment' || name === 'document_node' ? 512 : 32;
+            let first = true;
+            for (;;) {
+              const {rows} = await client.query<{row_payload: JsonValue}>(
+                'FETCH FORWARD ' + String(limit) + ' FROM backup_rows',
+              );
+              if (!first && rows.length === 0) break;
+              if (name === 'workspace' && rows.length !== 1) {
+                consumerError = new M1cDomainTransferRepositoryError(
+                  'workspace_not_found',
+                );
+                throw consumerError;
+              }
+              try {
+                await accept({name, rows: rows.map((row) => row.row_payload)});
+              } catch (error) {
+                consumerError = error;
+                throw error;
+              }
+              first = false;
+              if (rows.length < limit) break;
+            }
+            await client.query('CLOSE backup_rows');
+          }
+        },
+      );
+    } catch {
+      if (consumerError instanceof Error) throw consumerError;
+      throw new M1cDomainTransferRepositoryError('repository_failed');
+    }
   }
 
   public async exportWorkspace(
@@ -153,12 +209,29 @@ export class PostgresM1cDomainTransferRepository implements M1cDomainTransferRep
       throw new M1cDomainTransferRepositoryError('repository_failed');
     }
 
+    await this.restorePages(workspaceId, async (consume) => {
+      for (const table of [
+        ...snapshot.domain.tables,
+        ...snapshot.entries.tables,
+        ...snapshot.associations.tables,
+        ...snapshot.processing.tables,
+      ]) {
+        await consume(table);
+      }
+    });
+  }
+
+  public async restorePages(
+    effectiveWorkspaceId: string,
+    source: PageSource,
+  ): Promise<void> {
+    const workspaceId = canonicalUuid(effectiveWorkspaceId);
     let restored: boolean;
     try {
       restored = await runPostgresTransaction(
         this.#pool,
         'read_committed',
-        async (client) => restoreInTransaction(client, workspaceId, snapshot),
+        async (client) => restoreInTransaction(client, workspaceId, source),
       );
     } catch {
       throw new M1cDomainTransferRepositoryError('repository_failed');
@@ -172,7 +245,7 @@ export class PostgresM1cDomainTransferRepository implements M1cDomainTransferRep
 async function restoreInTransaction(
   client: PostgresClientBoundary,
   workspaceId: string,
-  snapshot: Readonly<M1cWorkspaceTransferSnapshot>,
+  source: PageSource,
 ): Promise<boolean> {
   await client.query(ACQUIRE_WORKSPACE_TRANSFER_LOCK_SQL, [
     deriveWorkspaceWriteLockKey(workspaceId),
@@ -183,13 +256,10 @@ async function restoreInTransaction(
   );
   if (existing.rows.length !== 0) return false;
   await client.query(DEFER_WORKSPACE_RESTORE_CONSTRAINTS_SQL);
-  for (const tableSnapshot of [
-    ...snapshot.domain.tables,
-    ...snapshot.entries.tables,
-    ...snapshot.associations.tables,
-    ...snapshot.processing.tables,
-  ]) {
-    if (tableSnapshot.rows.length === 0) continue;
+  await source(async (tableSnapshot) => {
+    if (!BACKUP_TABLE_NAMES.includes(tableSnapshot.name))
+      throw new M1cDomainTransferRepositoryError('repository_failed');
+    if (tableSnapshot.rows.length === 0) return;
     await client.query<Row>(insertTableSql(tableSnapshot.name), [
       JSON.stringify(
         tableSnapshot.name === 'research_pipeline_record'
@@ -303,7 +373,7 @@ async function restoreInTransaction(
                   : tableSnapshot.rows,
       ),
     ]);
-  }
+  });
   return true;
 }
 

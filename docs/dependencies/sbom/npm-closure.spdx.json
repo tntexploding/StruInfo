@@ -2,8 +2,8 @@
   "spdxVersion": "SPDX-2.3",
   "dataLicense": "CC0-1.0",
   "SPDXID": "SPDXRef-DOCUMENT",
-  "name": "StruInfo-v0.5.3-npm-closure",
-  "documentNamespace": "https://struinfo.invalid/spdx/releases/v0.5.3/npm-closure",
+  "name": "StruInfo-v0.5.4-npm-closure",
+  "documentNamespace": "https://struinfo.invalid/spdx/releases/v0.5.4/npm-closure",
   "creationInfo": {
     "created": "2026-12-14T00:00:00Z",
     "creators": [
@@ -28,14 +28,14 @@
     {
       "SPDXID": "SPDXRef-RootPackage",
       "name": "struinfo",
-      "versionInfo": "0.5.3",
+      "versionInfo": "0.5.4",
       "downloadLocation": "NOASSERTION",
       "filesAnalyzed": false,
       "licenseConcluded": "MIT",
       "licenseDeclared": "MIT",
       "copyrightText": "NOASSERTION",
       "primaryPackagePurpose": "APPLICATION",
-      "comment": "v0.5.3 dependency closure. OS packages are scanned separately."
+      "comment": "v0.5.4 dependency closure. OS packages are scanned separately."
     },
     {
       "SPDXID": "SPDXRef-Package-26b7dc550e7b7546",
@@ -3014,7 +3014,7 @@
       "supplier": "Person: satazor",
       "originator": "NOASSERTION",
       "primaryPackagePurpose": "SOURCE",
-      "comment": "Verified archive integrity and installed license for v0.5.3."
+      "comment": "Verified archive integrity and installed license for v0.5.4."
     },
     {
       "SPDXID": "SPDXRef-Package-6390bf853aed627e",
@@ -4265,7 +4265,7 @@
       "supplier": "Person: Amit Gupta",
       "originator": "NOASSERTION",
       "primaryPackagePurpose": "LIBRARY",
-      "comment": "Verified archive integrity and installed license for v0.5.3."
+      "comment": "Verified archive integrity and installed license for v0.5.4."
     },
     {
       "SPDXID": "SPDXRef-Package-8b9b4db6ecac4ab9",
@@ -4296,7 +4296,7 @@
       "supplier": "Person: Amit Gupta",
       "originator": "NOASSERTION",
       "primaryPackagePurpose": "LIBRARY",
-      "comment": "Verified archive integrity and installed license for v0.5.3."
+      "comment": "Verified archive integrity and installed license for v0.5.4."
     },
     {
       "SPDXID": "SPDXRef-Package-0e7b031c61139b98",
@@ -6746,7 +6746,7 @@
       "supplier": "Person: isaacs",
       "originator": "NOASSERTION",
       "primaryPackagePurpose": "SOURCE",
-      "comment": "Verified archive integrity and installed license for v0.5.3."
+      "comment": "Verified archive integrity and installed license for v0.5.4."
     },
     {
       "SPDXID": "SPDXRef-Package-2083576c5af80549",

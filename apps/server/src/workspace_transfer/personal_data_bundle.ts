@@ -180,7 +180,7 @@ function decodeIdentity(
   });
 }
 
-function decodePreferences(value: unknown): Readonly<ReviewPreferences> {
+export function decodePreferences(value: unknown): Readonly<ReviewPreferences> {
   if (!isRecord(value)) fail();
   const annotations = annotationVocabularySchema.safeParse(
     value.annotationVocabulary ?? EMPTY_ANNOTATION_VOCABULARY,
