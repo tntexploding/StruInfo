@@ -1,3 +1,4 @@
+import {claimQuotes} from '../../shared/claim-quotes.js';
 import {entryTagWords} from '../../runtime/tags.js';
 import {pageContext} from '../../runtime/route.js';
 const page = pageContext('database');
@@ -233,7 +234,7 @@ export async function executeSearch(
       });
       if (token !== serial) return;
       const answer = r.answer || r.summary || '';
-      list.innerHTML = `<article class="answer-card"><h3>回答</h3><p>${e(typeof answer === 'string' ? answer : JSON.stringify(answer)).replaceAll('\n', '<br>')}</p>${(r.points || r.claims || []).map((p) => `<p>${e(p.text || p.statement)} ${(p.evidenceRefs || []).map((n) => `[${e(n)}]`).join(' ')}</p>`).join('')}<div class="answer-references">${(r.evidence || []).map((ref) => `<div>[${e(ref.handle)}] ${ref.entryId ? `<button class="quiet-button" data-entry="${ref.entryId}">${e(ref.titlePath || '引用原文')}</button>` : safeUrl(ref.url) ? `<a href="${e(safeUrl(ref.url))}" target="_blank" rel="noreferrer">${e(ref.titlePath || ref.url)}</a>` : e(ref.titlePath || '网页资料')}</div>`).join('')}</div>${(r.limitations || []).map((t) => `<small>${e(t)}</small>`).join('<br>')}</article>`;
+      list.innerHTML = `<article class="answer-card"><h3>回答</h3><p>${e(typeof answer === 'string' ? answer : JSON.stringify(answer)).replaceAll('\n', '<br>')}</p>${(r.points || r.claims || []).map((p) => `<p>${e(p.text || p.statement)} ${(p.evidenceRefs || []).map((n) => `[${e(n)}]`).join(' ')}</p>${claimQuotes(p.quotes, r.evidence)}`).join('')}<div class="answer-references">${(r.evidence || []).map((ref) => `<div>[${e(ref.handle)}] ${ref.entryId ? `<button class="quiet-button" data-entry="${ref.entryId}">${e(ref.titlePath || '引用原文')}</button>` : safeUrl(ref.url) ? `<a href="${e(safeUrl(ref.url))}" target="_blank" rel="noreferrer">${e(ref.titlePath || ref.url)}</a>` : e(ref.titlePath || '网页资料')}</div>`).join('')}</div>${(r.limitations || []).map((t) => `<small>${e(t)}</small>`).join('<br>')}</article>`;
     } else if (evidence === 'web') {
       const r = await research('web_search', {
         requestKey: crypto.randomUUID(),

@@ -1,5 +1,6 @@
 import {
   annotationTermSchema,
+  sourceDefinesAnnotationTerm,
   structuredAnnotationsSchema,
 } from '../../../modules/entries/structured_annotations.js';
 import {
@@ -621,17 +622,35 @@ export class PostgresInformationEntryRepository
     }));
   }
 
-  public async loadAnnotationTerms(workspaceId: string) {
+  public async loadAnnotationTerms(workspaceId: string, scope?: 'definitions') {
+    const proof =
+      scope === 'definitions'
+        ? ", label->'evidence'->>'quote' AS definition"
+        : '';
+    const condition =
+      scope === 'definitions'
+        ? ` AND label @> '{"definesTerm":true}'::jsonb
+            AND substring(e.body FROM (label->'evidence'->>'start')::int + 1
+                     FOR greatest((label->'evidence'->>'end')::int - (label->'evidence'->>'start')::int, 0))
+                 = label->'evidence'->>'quote'`
+        : '';
     const result = await this.#pool.query(
-      `SELECT DISTINCT label->'term' AS term
+      `SELECT DISTINCT label->'term' AS term${proof}
        FROM struinfo.information_entry_annotation a
        JOIN struinfo.information_entry e ON e.workspace_id=a.workspace_id AND e.entry_id=a.entry_id
        CROSS JOIN LATERAL jsonb_array_elements(a.value_text::jsonb->'labels') AS label
        WHERE e.workspace_id=$1 AND e.is_current_structure AND NOT e.is_private
-       AND a.value_text::jsonb->>'inputBodySha256'=e.body_sha256`,
+       AND a.value_text::jsonb->>'inputBodySha256'=e.body_sha256${condition}`,
       [workspaceId],
     );
-    return result.rows.map((row) => annotationTermSchema.parse(row.term));
+    return result.rows.flatMap((row) => {
+      const term = annotationTermSchema.parse(row.term);
+      return scope !== 'definitions' ||
+        (typeof row.definition === 'string' &&
+          sourceDefinesAnnotationTerm(term, row.definition))
+        ? [term]
+        : [];
+    });
   }
 
   public async loadCurrentEntriesForSnapshot(

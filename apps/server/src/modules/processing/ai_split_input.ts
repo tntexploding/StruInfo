@@ -3,6 +3,12 @@ import type {
   MaterializedEvidenceSnapshot,
 } from '../entries/information_entry.js';
 import {MAXIMUM_AI_SPLIT_FRAGMENTS} from './ai_split_proposal.js';
+import {editorialLinkNotes, linkedRecommendation} from './editorial_links.js';
+import {
+  bareReference,
+  editorialCollection,
+  publicationOnlyGroups,
+} from './publication_context.js';
 
 /** A whole-document evidence anchor can retain exact ranges around Markdown
  * list/quote markers which are absent from the parser's leaf fragments. */
@@ -110,6 +116,25 @@ export function splitReadingPackets(
       previous.push(fragment);
     else fine.push([fragment]);
   }
+  const texts = fine.map((packet) =>
+    packet.map((f) => f.selectedText).join('\n\n'),
+  );
+  if (editorialCollection(texts.join('\n\n'))?.kind === 'link-roundup') {
+    // Keep every commentary start available even on pages with a long footer.
+    // A URL after a paragraph is its citation, never the next story's start.
+    const framing = publicationOnlyGroups(texts);
+    const grouped: MaterializedEvidenceFragment[][] = [];
+    fine.forEach((packet, i) => {
+      const previous = grouped.at(-1);
+      if (
+        previous &&
+        ((framing[i] && framing[i - 1]) || bareReference(texts[i] ?? ''))
+      )
+        previous.push(...packet);
+      else grouped.push(packet);
+    });
+    return grouped;
+  }
   if (fine.length <= MAXIMUM_AI_SPLIT_FRAGMENTS) return fine;
 
   // Large sources retain the existing chapter/item grouping, without losing
@@ -123,11 +148,18 @@ export function splitReadingPackets(
     );
   const hasNumberedItems =
     fragments.filter((f) => numbered(f.selectedText)).length > 1;
+  const captions = new Set(
+    editorialLinkNotes(fragments.map((f) => f.selectedText))
+      .filter((note) => note.start === note.body)
+      .map((note) => fragments[note.start]),
+  );
   const namedItem = (f: MaterializedEvidenceFragment) =>
     f.nodeKind === 'paragraph' &&
-    /^\s*(?:\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|\*\*[^*\n]+\*\*)/u.test(
-      f.selectedText,
-    );
+    (captions.has(f) ||
+      Boolean(linkedRecommendation(f.selectedText)) ||
+      /^\s*(?:\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|\*\*[^*\n]+\*\*)/u.test(
+        f.selectedText,
+      ));
   const hasNamedItems = fragments.filter(namedItem).length > 1;
   for (const fragment of fragments) {
     const previous = packets.at(-1);

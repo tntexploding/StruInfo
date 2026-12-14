@@ -78,7 +78,7 @@ function reportRequest(v) {
 }
 async function fillVocabulary(form) {
   const [words, topics] = await Promise.all([
-    ingestion('annotation_vocabulary'),
+    ingestion('annotation_vocabulary', {view: 'filters'}),
     ingestion('topics_list'),
   ]);
   const dimensions = form.elements.namedItem('dimensionId'),

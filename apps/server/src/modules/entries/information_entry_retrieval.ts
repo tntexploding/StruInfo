@@ -44,6 +44,7 @@ import {
   type InformationEntrySearchIndexSnapshot,
   type InformationEntrySearchIndexStatus,
   type InformationEntrySearchIndexRefreshResult,
+  type InformationEntrySearchIndexRefreshRequest,
   type InformationEntryEmbeddingChunk,
   type RelatedInformationEntry,
 } from './information_entry_search_index_contract.js';
@@ -56,6 +57,7 @@ export interface InformationEntryRetrievalServiceDependencies {
   readonly index: InformationEntrySearchIndexRepositoryPort;
   readonly embeddingProvider?: InformationEntryEmbeddingProviderPort;
   readonly embeddingEnabled?: () => Promise<boolean>;
+  readonly protectedDocuments?: () => Promise<readonly string[]>;
   readonly translations?: EntryTranslationSearchRepositoryPort;
   readonly aliases?: () => Promise<readonly Readonly<ConfirmedEntryAlias>[]>;
 }
@@ -289,6 +291,20 @@ export class InformationEntryRetrievalService implements InformationEntryRetriev
 
   public async status(): Promise<Readonly<InformationEntrySearchIndexStatus>> {
     const provider = this.#dependencies.embeddingProvider;
+    const enabled =
+      !provider ||
+      !this.#dependencies.embeddingEnabled ||
+      (await this.#dependencies.embeddingEnabled());
+    const availability = (
+      status: Readonly<InformationEntrySearchIndexStatus>,
+    ) =>
+      enabled
+        ? status
+        : Object.freeze({
+            ...status,
+            semanticSearchAvailable: false,
+            semanticSearchReady: false,
+          });
     const loadMetrics = this.#dependencies.index.loadSearchIndexMetrics?.bind(
       this.#dependencies.index,
     );
@@ -298,7 +314,7 @@ export class InformationEntryRetrievalService implements InformationEntryRetriev
         provider?.providerKey,
         provider?.model,
       );
-      return indexStatusFromMetrics(metrics, provider);
+      return availability(indexStatusFromMetrics(metrics, provider));
     }
     const [entries, index] = await Promise.all([
       this.#dependencies.entries.loadCurrentEntries(
@@ -307,16 +323,23 @@ export class InformationEntryRetrievalService implements InformationEntryRetriev
       ),
       this.#dependencies.index.loadSearchIndex(this.#dependencies.workspaceId),
     ]);
-    return indexStatus(entries, index, provider);
+    return availability(indexStatus(entries, index, provider));
   }
 
   public async refresh(
     limit: number,
+    documents?: InformationEntrySearchIndexRefreshRequest['documents'],
   ): Promise<Readonly<InformationEntrySearchIndexRefreshResult>> {
     return this.#maintain(async () => {
+      const protectedIds =
+        !documents && (await this.#dependencies.protectedDocuments?.());
       const progress = await refreshInformationEntrySearchIndex(
         this.#dependencies,
         limit,
+        documents ??
+          (protectedIds && protectedIds.length
+            ? {ids: protectedIds, exclude: true}
+            : undefined),
       );
       return Object.freeze({index: await this.status(), progress});
     });
@@ -340,6 +363,10 @@ export class InformationEntryRetrievalService implements InformationEntryRetriev
   }
 
   async #rebuild(): Promise<Readonly<InformationEntrySearchIndexStatus>> {
+    if ((await this.#dependencies.protectedDocuments?.())?.length)
+      throw new InformationEntryRetrievalServiceError(
+        'search_index_maintenance_busy',
+      );
     const entries = await this.#dependencies.entries.loadCurrentEntries(
       this.#dependencies.workspaceId,
       false,
@@ -469,6 +496,7 @@ export class InformationEntryRetrievalService implements InformationEntryRetriev
       request.includePrivate ||
       request.onlyPrivate ||
       request.association !== undefined ||
+      request.textFields?.includes('original') ||
       mode === 'fuzzy' ||
       (request.text ?? '').trim() === ''
     ) {
@@ -562,7 +590,9 @@ function currentEmbeddedProjections(
   return new Map(
     index.projections.flatMap((projection) => {
       const entry = current.get(projection.entryId);
-      return entry?.revision === projection.entryRevision &&
+      return projection.tokenizerVersion ===
+        INFORMATION_ENTRY_TERM_TOKENIZER_VERSION &&
+        entry?.revision === projection.entryRevision &&
         entry.revisionId === projection.entryRevisionId &&
         projection.embeddingProvider === provider.providerKey &&
         projection.embeddingModel === provider.model &&
@@ -586,6 +616,8 @@ function indexStatus(
   const currentProjections = index.projections.filter((projection) => {
     const entry = current.get(projection.entryId);
     return (
+      projection.tokenizerVersion ===
+        INFORMATION_ENTRY_TERM_TOKENIZER_VERSION &&
       entry?.revision === projection.entryRevision &&
       entry.revisionId === projection.entryRevisionId
     );

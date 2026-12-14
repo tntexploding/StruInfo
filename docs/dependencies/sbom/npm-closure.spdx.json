@@ -2,10 +2,10 @@
   "spdxVersion": "SPDX-2.3",
   "dataLicense": "CC0-1.0",
   "SPDXID": "SPDXRef-DOCUMENT",
-  "name": "StruInfo-v0.5.1-npm-closure",
-  "documentNamespace": "https://struinfo.invalid/spdx/releases/v0.5.1/npm-closure",
+  "name": "StruInfo-v0.5.2-npm-closure",
+  "documentNamespace": "https://struinfo.invalid/spdx/releases/v0.5.2/npm-closure",
   "creationInfo": {
-    "created": "2026-11-19T00:00:00Z",
+    "created": "2026-12-14T00:00:00Z",
     "creators": [
       "Tool: StruInfo M0-S Maintenance audit-npm-closure.mjs",
       "Tool: M0-S-FOUNDATION-MAINT-001 exact-closure materialization",
@@ -16,7 +16,8 @@
       "Tool: ADR 0075 MCP dependency and installed-license review",
       "Tool: StruInfo v0.4.0 exact security repair reconciliation",
       "Tool: StruInfo v0.5.0 exact security repair reconciliation",
-      "Tool: StruInfo security update 2026-11-11"
+      "Tool: StruInfo security update 2026-11-11",
+      "Tool: StruInfo release inventory 2026-12-14"
     ],
     "licenseListVersion": "3.27"
   },
@@ -27,14 +28,14 @@
     {
       "SPDXID": "SPDXRef-RootPackage",
       "name": "struinfo",
-      "versionInfo": "0.5.1",
+      "versionInfo": "0.5.2",
       "downloadLocation": "NOASSERTION",
       "filesAnalyzed": false,
       "licenseConcluded": "MIT",
       "licenseDeclared": "MIT",
       "copyrightText": "NOASSERTION",
       "primaryPackagePurpose": "APPLICATION",
-      "comment": "v0.5.0 dependency closure after frontend replacement. OS packages are scanned separately."
+      "comment": "v0.5.2 dependency closure. OS packages are scanned separately."
     },
     {
       "SPDXID": "SPDXRef-Package-26b7dc550e7b7546",
@@ -2985,10 +2986,10 @@
       "comment": "Role=transitive; category=ROUTINE_REVIEW; exact tarball identity accepted by M0-S review; legal material retained under docs/dependencies/licenses/npm/."
     },
     {
-      "SPDXID": "SPDXRef-Package-50cb51119b3e7a04",
+      "SPDXID": "SPDXRef-Package-8e96c4d47ddc9ad2",
       "name": "cross-spawn",
-      "versionInfo": "7.0.6",
-      "downloadLocation": "https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.0.6.tgz",
+      "versionInfo": "7.1.1",
+      "downloadLocation": "https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.1.1.tgz",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
       "licenseDeclared": "MIT",
@@ -2996,24 +2997,24 @@
       "checksums": [
         {
           "algorithm": "SHA256",
-          "checksumValue": "188C320CDC413ADFEC03098FDA72AF7A9B02152BA13D3A8F87F172D93CED38EA"
+          "checksumValue": "362828F7BF26B4140738209C146C9BA65AA9E1FFA9005A289AC9E24B26FC7C05"
         },
         {
           "algorithm": "SHA512",
-          "checksumValue": "B95D903963F69D6CECCB668CA7C69189B862F5D9731791E0879487681F4E893184C834E2249CB1D2ECB9D505DDC966ED00736E6B85C9CD429C6B73B3294777BC"
+          "checksumValue": "E42D5FE4424F93A319709411996ADFBFC4F9568FBD1FF38865338976B4C06659900DE31D999C4C403E881C9324BE6176E7749A8DB0EF27C507272DF18E3F6DC8"
         }
       ],
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:npm/cross-spawn@7.0.6"
+          "referenceLocator": "pkg:npm/cross-spawn@7.1.1"
         }
       ],
       "supplier": "Person: satazor",
       "originator": "NOASSERTION",
       "primaryPackagePurpose": "SOURCE",
-      "comment": "Role=transitive; category=ROUTINE_REVIEW; exact tarball identity accepted by M0-S review; legal material retained under docs/dependencies/licenses/npm/."
+      "comment": "Verified archive integrity and installed license for v0.5.2."
     },
     {
       "SPDXID": "SPDXRef-Package-6390bf853aed627e",
@@ -4236,58 +4237,66 @@
       "comment": "October 28 security reconciliation; exact archive legal material: docs/dependencies/licenses/npm/fast-uri@3.1.9/"
     },
     {
-      "SPDXID": "SPDXRef-Package-398504df69b728f0",
+      "SPDXID": "SPDXRef-Package-128dd41317308f0e",
       "name": "fast-xml-builder",
-      "versionInfo": "1.3.1",
-      "downloadLocation": "https://registry.npmjs.org/fast-xml-builder/-/fast-xml-builder-1.3.1.tgz",
+      "versionInfo": "1.3.2",
+      "downloadLocation": "https://registry.npmjs.org/fast-xml-builder/-/fast-xml-builder-1.3.2.tgz",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
       "licenseDeclared": "MIT",
       "copyrightText": "Copyright (c) Amit Gupta",
       "checksums": [
         {
+          "algorithm": "SHA256",
+          "checksumValue": "1DC7F0C683F128759E8BDDB74D582239B544632647B5500329D819C5C61AF462"
+        },
+        {
           "algorithm": "SHA512",
-          "checksumValue": "A4833FD67DE7B455CA62B519C16ED008AD20016ED763EC338F560C215DED2C3BCF8FF57ECD31892B97B7FF85897F08F4A96C361253578938B175AFD1FB7612BA"
+          "checksumValue": "397F7555295284B3C3811655EED93F610E25F2D4FBE50CE217923183C8383C56C254F8EE4D6C0DFB241F0312C9D1DB9F269A6B74E77A1E533BE0985DDFD4DC05"
         }
       ],
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:npm/fast-xml-builder@1.3.1"
+          "referenceLocator": "pkg:npm/fast-xml-builder@1.3.2"
         }
       ],
       "supplier": "Person: Amit Gupta",
       "originator": "NOASSERTION",
       "primaryPackagePurpose": "LIBRARY",
-      "comment": "Role=transitive; category=ROUTINE_REVIEW; exact lock integrity admitted by M1I-2; exact package legal text retained."
+      "comment": "Verified archive integrity and installed license for v0.5.2."
     },
     {
-      "SPDXID": "SPDXRef-Package-4641954963c41c0d",
+      "SPDXID": "SPDXRef-Package-8b9b4db6ecac4ab9",
       "name": "fast-xml-parser",
-      "versionInfo": "5.12.0",
-      "downloadLocation": "https://registry.npmjs.org/fast-xml-parser/-/fast-xml-parser-5.12.0.tgz",
+      "versionInfo": "5.12.1",
+      "downloadLocation": "https://registry.npmjs.org/fast-xml-parser/-/fast-xml-parser-5.12.1.tgz",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
       "licenseDeclared": "MIT",
       "copyrightText": "Copyright (c) Amit Gupta",
       "checksums": [
         {
+          "algorithm": "SHA256",
+          "checksumValue": "B5E1B988BF12A23838B41AB6CAE3EF2993F6F8C3482EBAC133AB55FA39837016"
+        },
+        {
           "algorithm": "SHA512",
-          "checksumValue": "FE95F1441B70C58F70F33ED86E0B2F20F3DC3EF143B136C8916C134098733493E8923F936CDE9FB6672FE23FE91100EF3823672860F3BA4E41A36A288083A216"
+          "checksumValue": "C11F1D3BF7F1FB3F02E5EC6E7A6D5EEC128E5AF8ECBB3BE34BFB6F03F5EEDD9D7342A246717ACFCD76DC02268C829D8A8EB78444E7139269E78ACADC989DA161"
         }
       ],
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:npm/fast-xml-parser@5.12.0"
+          "referenceLocator": "pkg:npm/fast-xml-parser@5.12.1"
         }
       ],
       "supplier": "Person: Amit Gupta",
       "originator": "NOASSERTION",
       "primaryPackagePurpose": "LIBRARY",
-      "comment": "Security update; exact archive integrity and MIT license checked."
+      "comment": "Verified archive integrity and installed license for v0.5.2."
     },
     {
       "SPDXID": "SPDXRef-Package-0e7b031c61139b98",
@@ -6709,31 +6718,35 @@
       "comment": "Role=transitive; category=ROUTINE_REVIEW; exact tarball identity accepted by M0-S review; legal material retained under docs/dependencies/licenses/npm/."
     },
     {
-      "SPDXID": "SPDXRef-Package-40e123d5da6d4a82",
+      "SPDXID": "SPDXRef-Package-0fa8803f8eb74ff9",
       "name": "minimatch",
-      "versionInfo": "11.0.1",
-      "downloadLocation": "https://registry.npmjs.org/minimatch/-/minimatch-11.0.1.tgz",
+      "versionInfo": "11.0.13",
+      "downloadLocation": "https://registry.npmjs.org/minimatch/-/minimatch-11.0.13.tgz",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
       "licenseDeclared": "BlueOak-1.0.0",
       "copyrightText": "## Copyright | copyright in it.",
       "checksums": [
         {
+          "algorithm": "SHA256",
+          "checksumValue": "6C24296E1466ADAFD2C788925673B5F87E2B18B54483A6AF2331A0DD031CF942"
+        },
+        {
           "algorithm": "SHA512",
-          "checksumValue": "B7E567E835F8C0F0B14B6DF2D370B4BA117B4B58E98B519FA8FAE79448A9089680DB292235B3245650EEB59B66BCB7D171437A47C018565CD3B10AD3E116682D"
+          "checksumValue": "4D67009649A1DA8C273691891F8EFA4070083E0E0E39FFEDA7546C192EB1B2F75CF719AB851BC898E65A9AA4EB716EB3DB67BF0C0B8C9C6C063D2D25A0813CF3"
         }
       ],
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:npm/minimatch@11.0.1"
+          "referenceLocator": "pkg:npm/minimatch@11.0.13"
         }
       ],
       "supplier": "Person: isaacs",
       "originator": "NOASSERTION",
       "primaryPackagePurpose": "SOURCE",
-      "comment": "Exact npm archive and BlueOak-1.0.0 license verified for GHSA-g3hv-75wg-m249 repair."
+      "comment": "Verified archive integrity and installed license for v0.5.2."
     },
     {
       "SPDXID": "SPDXRef-Package-2083576c5af80549",
@@ -10422,7 +10435,7 @@
     {
       "spdxElementId": "SPDXRef-Package-26bcf01493b221be",
       "relationshipType": "DEPENDS_ON",
-      "relatedSpdxElement": "SPDXRef-Package-50cb51119b3e7a04"
+      "relatedSpdxElement": "SPDXRef-Package-8e96c4d47ddc9ad2"
     },
     {
       "spdxElementId": "SPDXRef-Package-26bcf01493b221be",
@@ -10462,7 +10475,7 @@
     {
       "spdxElementId": "SPDXRef-Package-26bcf01493b221be",
       "relationshipType": "DEPENDS_ON",
-      "relatedSpdxElement": "SPDXRef-Package-40e123d5da6d4a82"
+      "relatedSpdxElement": "SPDXRef-Package-0fa8803f8eb74ff9"
     },
     {
       "spdxElementId": "SPDXRef-Package-26bcf01493b221be",
@@ -10720,12 +10733,12 @@
       "relatedSpdxElement": "SPDXRef-Package-f757cb02c87ace65"
     },
     {
-      "spdxElementId": "SPDXRef-Package-398504df69b728f0",
+      "spdxElementId": "SPDXRef-Package-128dd41317308f0e",
       "relationshipType": "DEPENDS_ON",
       "relatedSpdxElement": "SPDXRef-Package-0447a2a1fcf2973c"
     },
     {
-      "spdxElementId": "SPDXRef-Package-398504df69b728f0",
+      "spdxElementId": "SPDXRef-Package-128dd41317308f0e",
       "relationshipType": "DEPENDS_ON",
       "relatedSpdxElement": "SPDXRef-Package-be3871a10cfeb99e"
     },
@@ -10787,7 +10800,7 @@
     {
       "spdxElementId": "SPDXRef-Package-3e54aeb1e745a025",
       "relationshipType": "DEPENDS_ON",
-      "relatedSpdxElement": "SPDXRef-Package-40e123d5da6d4a82"
+      "relatedSpdxElement": "SPDXRef-Package-0fa8803f8eb74ff9"
     },
     {
       "spdxElementId": "SPDXRef-Package-3e54aeb1e745a025",
@@ -10855,17 +10868,17 @@
       "relatedSpdxElement": "SPDXRef-Package-2d4ce04392a3da1a"
     },
     {
-      "spdxElementId": "SPDXRef-Package-50cb51119b3e7a04",
+      "spdxElementId": "SPDXRef-Package-8e96c4d47ddc9ad2",
       "relationshipType": "DEPENDS_ON",
       "relatedSpdxElement": "SPDXRef-Package-5a71f2b741944bf1"
     },
     {
-      "spdxElementId": "SPDXRef-Package-50cb51119b3e7a04",
+      "spdxElementId": "SPDXRef-Package-8e96c4d47ddc9ad2",
       "relationshipType": "DEPENDS_ON",
       "relatedSpdxElement": "SPDXRef-Package-a9cba97b71b818fb"
     },
     {
-      "spdxElementId": "SPDXRef-Package-50cb51119b3e7a04",
+      "spdxElementId": "SPDXRef-Package-8e96c4d47ddc9ad2",
       "relationshipType": "DEPENDS_ON",
       "relatedSpdxElement": "SPDXRef-Package-e1a2a032096ace66"
     },
@@ -11445,7 +11458,7 @@
       "relatedSpdxElement": "SPDXRef-Package-e5f02a509c431155"
     },
     {
-      "spdxElementId": "SPDXRef-Package-40e123d5da6d4a82",
+      "spdxElementId": "SPDXRef-Package-0fa8803f8eb74ff9",
       "relationshipType": "DEPENDS_ON",
       "relatedSpdxElement": "SPDXRef-Package-8678db7ff88f0a72"
     },
@@ -11990,32 +12003,32 @@
       "relatedSpdxElement": "SPDXRef-Package-1acee86624de4982"
     },
     {
-      "spdxElementId": "SPDXRef-Package-4641954963c41c0d",
+      "spdxElementId": "SPDXRef-Package-8b9b4db6ecac4ab9",
       "relationshipType": "DEPENDS_ON",
       "relatedSpdxElement": "SPDXRef-Package-0447a2a1fcf2973c"
     },
     {
-      "spdxElementId": "SPDXRef-Package-4641954963c41c0d",
+      "spdxElementId": "SPDXRef-Package-8b9b4db6ecac4ab9",
       "relationshipType": "DEPENDS_ON",
       "relatedSpdxElement": "SPDXRef-Package-e011163aa7fb0e26"
     },
     {
-      "spdxElementId": "SPDXRef-Package-4641954963c41c0d",
+      "spdxElementId": "SPDXRef-Package-8b9b4db6ecac4ab9",
       "relationshipType": "DEPENDS_ON",
       "relatedSpdxElement": "SPDXRef-Package-d04877bc6b06a653"
     },
     {
-      "spdxElementId": "SPDXRef-Package-4641954963c41c0d",
+      "spdxElementId": "SPDXRef-Package-8b9b4db6ecac4ab9",
       "relationshipType": "DEPENDS_ON",
-      "relatedSpdxElement": "SPDXRef-Package-398504df69b728f0"
+      "relatedSpdxElement": "SPDXRef-Package-128dd41317308f0e"
     },
     {
-      "spdxElementId": "SPDXRef-Package-4641954963c41c0d",
+      "spdxElementId": "SPDXRef-Package-8b9b4db6ecac4ab9",
       "relationshipType": "DEPENDS_ON",
       "relatedSpdxElement": "SPDXRef-Package-6c1f5ab8c6265950"
     },
     {
-      "spdxElementId": "SPDXRef-Package-4641954963c41c0d",
+      "spdxElementId": "SPDXRef-Package-8b9b4db6ecac4ab9",
       "relationshipType": "DEPENDS_ON",
       "relatedSpdxElement": "SPDXRef-Package-be3871a10cfeb99e"
     },
@@ -12027,7 +12040,7 @@
     {
       "spdxElementId": "SPDXRef-Package-c4003c9d3aa0b670",
       "relationshipType": "DEPENDS_ON",
-      "relatedSpdxElement": "SPDXRef-Package-40e123d5da6d4a82"
+      "relatedSpdxElement": "SPDXRef-Package-0fa8803f8eb74ff9"
     },
     {
       "spdxElementId": "SPDXRef-Package-c4003c9d3aa0b670",
@@ -12527,7 +12540,7 @@
     {
       "spdxElementId": "SPDXRef-Package-e9209062eb98dc73",
       "relationshipType": "DEPENDS_ON",
-      "relatedSpdxElement": "SPDXRef-Package-50cb51119b3e7a04"
+      "relatedSpdxElement": "SPDXRef-Package-8e96c4d47ddc9ad2"
     },
     {
       "spdxElementId": "SPDXRef-Package-e9209062eb98dc73",
@@ -12892,7 +12905,7 @@
     {
       "spdxElementId": "SPDXRef-RootPackage",
       "relationshipType": "DEPENDS_ON",
-      "relatedSpdxElement": "SPDXRef-Package-4641954963c41c0d"
+      "relatedSpdxElement": "SPDXRef-Package-8b9b4db6ecac4ab9"
     },
     {
       "spdxElementId": "SPDXRef-RootPackage",
@@ -12930,7 +12943,7 @@
       "relatedSpdxElement": "SPDXRef-Package-ee88de6c3106a9e2"
     },
     {
-      "spdxElementId": "SPDXRef-Package-40e123d5da6d4a82",
+      "spdxElementId": "SPDXRef-Package-0fa8803f8eb74ff9",
       "relationshipType": "DEPENDS_ON",
       "relatedSpdxElement": "SPDXRef-Package-148b23d9b678e141"
     }

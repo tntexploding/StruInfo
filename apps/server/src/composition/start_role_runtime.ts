@@ -21,6 +21,10 @@ import {ResponsesTopicProvider} from '../platform/ai/responses_topic_provider.js
 import {AnnotationService} from '../application/annotation_service.js';
 import {SourceHistoryService} from '../application/source_history_service.js';
 import {SourceHistoryCheckpoint} from '../storage/source_history_checkpoint.js';
+import {
+  hasIndexBudget,
+  historyIndexDocuments,
+} from '../modules/subscriptions/source_history.js';
 import {SourceDescriptionService} from '../application/source_description_service.js';
 import {SourceSplitService} from '../application/source_split_service.js';
 import {SourceDescriptionReader} from '../platform/sources/source_description_reader.js';
@@ -55,6 +59,7 @@ import {
 } from '../storage/review_preferences_store.js';
 import {
   AliyunInformationEntryEmbeddingProvider,
+  ALIYUN_EMBEDDING_PROVIDER,
   ALIYUN_EMBEDDING_MODEL,
 } from '../platform/ai/aliyun_information_entry_embedding_provider.js';
 import {priceAwareFetch} from '../platform/ai/price_aware_fetch.js';
@@ -69,7 +74,7 @@ import {
   recordIngestionCapture,
 } from '../platform/database/postgresql/postgres_ingestion_repository.js';
 import {PostgresEvidenceRepository} from '../platform/database/postgresql/postgres_evidence_repository.js';
-import {IngestionScheduler} from '../lifecycle/ingestion_scheduler.js';
+import {BackgroundScheduler} from '../lifecycle/background_scheduler.js';
 import {AgentTaskActions} from '../application/agent_task_actions.js';
 import {AgentTaskService} from '../application/agent_task_service.js';
 import {AgentCommands} from '../application/agent_commands.js';
@@ -290,15 +295,30 @@ export async function startRoleRuntime(
     config.dataRoot + '/exports',
     config.workspaceId,
   );
+  const dailyJournal = new LocalModelUsageJournal(
+    config.dataRoot + '/exports/ingestion',
+    config.workspaceId,
+  );
   const sharedAiQueue = new AiWorkQueue(
     async () => (await aiPrice.executionSettings()).maxConcurrentRequests,
   );
-  const modelFetch = priceAwareFetch(
+  const batchFetch = priceAwareFetch(
     aiPrice,
     globalThis.fetch,
     usageJournal,
     sharedAiQueue,
   );
+  const dailyFetch = priceAwareFetch(
+    aiPrice,
+    globalThis.fetch,
+    dailyJournal,
+    sharedAiQueue,
+  );
+  const modelFetch: typeof fetch = (input, init) =>
+    (modelUsageScope.getStore()?.ingestion ? dailyFetch : batchFetch)(
+      input,
+      init,
+    );
   const aiSplitProposals =
     config.aiProposalProvider === undefined
       ? undefined
@@ -365,6 +385,43 @@ export async function startRoleRuntime(
     repositories.informationEntries,
     documentPublications,
   );
+  const historyCheckpoint = new SourceHistoryCheckpoint(
+    config.dataRoot + '/source-history/' + config.workspaceId,
+  );
+  const historyIndexBalance = async (sessionId: string, batchId: string) => {
+    const balance = await embeddingJournal.budgetStatus(batchId);
+    const spentCny = balance?.batchSpentCny ?? 0;
+    return {
+      spentCny,
+      remainingCny: balance?.remainingCny ?? 0,
+      paused: !config.dashScopeApiKey || !balance || balance.paused,
+      requiredNanoCny: await historyCheckpoint.indexReservation(
+        sessionId,
+        batchId,
+        spentCny,
+      ),
+    };
+  };
+  // The API owns the checkpoint. A separate worker must see pause and resume
+  // without loading the article catalogue or relying on a stale in-memory copy.
+  const historyIndexes = async () =>
+    (await historyCheckpoint.load(true)).flatMap((session) => {
+      const plan = session.plan,
+        policy = plan?.processing;
+      if (!plan || !policy?.embedding || policy.state === 'finished') return [];
+      const ids = historyIndexDocuments(plan);
+      return ids.length
+        ? [
+            {
+              ids,
+              sessionId: session.id,
+              budgetId: policy.budgetId,
+              limitCny: policy.embedding.limitCny,
+              running: session.work === 'process' && policy.state === 'running',
+            },
+          ]
+        : [];
+    });
   const informationEntryRetrieval = new InformationEntryRetrievalService({
     annotationVocabulary: annotationVocabulary,
     aliases: confirmedEntryAliases,
@@ -372,8 +429,13 @@ export async function startRoleRuntime(
     entries: knowledgeEntries,
     associations: repositories.informationEntryAssociations,
     index: repositories.informationEntrySearchIndex,
-    embeddingEnabled: async () =>
-      !config.dashScopeApiKey || (await embeddingSettings()).enabled,
+    protectedDocuments: async () =>
+      (await historyIndexes()).flatMap((s) => s.ids),
+    embeddingEnabled: async () => {
+      if (!config.dashScopeApiKey) return true;
+      const balance = await embeddingJournal.budgetStatus();
+      return Boolean(balance && !balance.paused && balance.remainingCny > 0);
+    },
     translations: repositories.entryTranslations,
     ...(config.dashScopeApiKey
       ? {
@@ -550,6 +612,12 @@ export async function startRoleRuntime(
         )
       )?.state === 'editing',
     stage: (id) => publication.stage(id),
+    ...(aiSplitProposals
+      ? {
+          verifyAiHoldout: (snapshotId, beforeCall) =>
+            aiSplitProposals.verifyPublishedSplit(snapshotId, beforeCall),
+        }
+      : {}),
     checkModelCall: () => aiPrice.assertAllowed(),
     ...(intelligence ? {provider: intelligence} : {}),
   });
@@ -679,8 +747,11 @@ export async function startRoleRuntime(
     (task) => ingestion.guard(task),
     {
       check: () => aiPrice.assertBackgroundAllowed(),
-      withBudget: (batchId, run) => modelUsageScope.run({batchId}, run),
-      currentBudgetId: async () => (await usageJournal.budgetStatus())?.batchId,
+      withBudget: (batchId, run, attribution) =>
+        modelUsageScope.run({batchId, ...attribution}, run),
+      currentBudgetId: async (daily) =>
+        (await (daily ? dailyJournal : usageJournal).budgetStatus())?.batchId,
+      requiredBudget: () => modelUsageScope.getStore()?.requiredNanoCny,
       executionSettings: () => aiPrice.executionSettings(),
       checkOperations: () => aiPrice.assertBackgroundOperationsAllowed(),
       canResume: async (task) =>
@@ -767,6 +838,7 @@ export async function startRoleRuntime(
     },
     () => config.aiProposalProvider?.model,
     async () => (await sourceSubscriptions.list()).subscriptions,
+    () => dailyJournal.budgetStatus(),
   );
   if (
     config.role === 'worker' ||
@@ -775,34 +847,100 @@ export async function startRoleRuntime(
   ) {
     starters.push(() =>
       Promise.resolve(
-        new IngestionScheduler(async () => {
-          if (config.role === 'api' || config.role === 'all')
-            sourceHistory.poll();
-          if (config.role !== 'api') await ingestion.poll();
-          await agentTasks.pollPriceDeferred();
-          await reports.pollPriceDeferred();
-          await topics.poll();
-          await reportPipeline.poll();
-          // Publication remains complete while its derived index catches up.
-          if (
-            config.role !== 'api' &&
-            config.dashScopeApiKey &&
-            (await embeddingSettings()).enabled
-          ) {
-            const status = await aiPrice.status();
+        new BackgroundScheduler(
+          'ingestion-scheduler',
+          async () => {
+            if (config.role === 'api' || config.role === 'all')
+              sourceHistory.poll();
+            if (config.role !== 'api') await ingestion.poll();
+            await agentTasks.pollPriceDeferred();
+            await reports.pollPriceDeferred();
+            await topics.poll();
+            await reportPipeline.poll();
+            return false;
+          },
+          logger,
+        ),
+      ),
+    );
+  }
+  if (
+    (config.role === 'worker' || config.role === 'all') &&
+    config.dashScopeApiKey
+  ) {
+    starters.push(() =>
+      Promise.resolve(
+        new BackgroundScheduler(
+          'embedding-scheduler',
+          async () => {
+            if (!(await embeddingSettings()).enabled) return false;
+            const {blocked, policy} = await aiPrice.status();
             if (
-              !status.blocked &&
-              status.policy.operationsAllowed !== false &&
-              !status.policy.backgroundPaused
-            ) {
-              const result = await informationEntryRetrieval.refresh(17);
-              if (result.progress.outcome === 'provider_failed')
-                logger.write('warn', 'embedding_refresh_failed', {
-                  code: 'embedding_provider_unavailable',
-                });
+              blocked ||
+              policy.operationsAllowed === false ||
+              policy.backgroundPaused
+            )
+              return false;
+            const plans = await historyIndexes();
+            for (const plan of plans) {
+              if (!plan.running) continue;
+              const budget = await historyIndexBalance(
+                plan.sessionId,
+                plan.budgetId,
+              );
+              if (budget.paused || !hasIndexBudget(plan.limitCny, budget))
+                continue;
+              const scope: {
+                batchId: string;
+                embeddingLimitCny: number;
+                requiredNanoCny?: number;
+              } = {batchId: plan.budgetId, embeddingLimitCny: plan.limitCny};
+              const {progress} = await modelUsageScope.run(scope, () =>
+                informationEntryRetrieval.refresh(17, {
+                  ids: plan.ids,
+                  exclude: false,
+                }),
+              );
+              if (scope.requiredNanoCny) {
+                await historyCheckpoint.saveIndexWait(
+                  plan.sessionId,
+                  plan.budgetId,
+                  budget.spentCny,
+                  scope.requiredNanoCny,
+                );
+                if (config.role === 'all') sourceHistory.poll();
+                continue;
+              }
+              if (progress.outcome === 'complete') {
+                if (config.role === 'all' && progress.loadedEntryCount)
+                  sourceHistory.poll();
+                continue;
+              }
+              if (progress.outcome === 'provider_failed') return false;
+              return (
+                progress.updatedEntryCount > 0 && progress.staleEntryCount === 0
+              );
             }
-          }
-        }, logger),
+            const {progress} = await informationEntryRetrieval.refresh(17, {
+              ids: plans.flatMap((p) => p.ids),
+              exclude: true,
+              deferIndexUpgrade: Boolean(
+                (await dailyJournal.budgetStatus())?.deferIndexUpgrade,
+              ),
+            });
+            if (progress.outcome === 'provider_failed')
+              logger.write('warn', 'embedding_refresh_failed', {
+                code: 'embedding_provider_unavailable',
+              });
+            return (
+              progress.outcome === 'more' &&
+              progress.embeddingInputCount > 0 &&
+              progress.updatedEntryCount > 0 &&
+              progress.staleEntryCount === 0
+            );
+          },
+          logger,
+        ),
       ),
     );
   }
@@ -948,10 +1086,11 @@ export async function startRoleRuntime(
   const sourceHistory = new SourceHistoryService({
     tasks: {
       limits: async () => {
-        const [price, policy, budget] = await Promise.all([
+        const [price, policy, budget, embedding] = await Promise.all([
           aiPrice.status(),
           ingestionRepository.policy(),
           usageJournal.budgetStatus(),
+          config.dashScopeApiKey ? embeddingJournal.budgetStatus() : undefined,
         ]);
         return {
           model: config.aiProposalProvider?.model ?? '',
@@ -960,11 +1099,36 @@ export async function startRoleRuntime(
             !price.policy.backgroundPaused &&
             !price.blocked,
           concurrency: price.policy.maxConcurrentRequests ?? 1,
+          automaticRetryLimit: price.policy.automaticRetryLimit ?? 0,
           maxModelCalls: policy.settings.maxModelCalls,
           budget,
+          ...(embedding && !embedding.paused
+            ? {embeddingRemainingCny: embedding.remainingCny}
+            : {}),
+        };
+      },
+      indexStatus: async (batchId, ids, sessionId) => {
+        const index = repositories.informationEntrySearchIndex;
+        if (!index.loadRefreshBatch)
+          throw new Error('search_index_refresh_unavailable');
+        const [balance, batch] = await Promise.all([
+          historyIndexBalance(sessionId, batchId),
+          ids.length
+            ? index.loadRefreshBatch(config.workspaceId, {
+                limit: 0,
+                documents: {ids, exclude: false},
+                embeddingProvider: ALIYUN_EMBEDDING_PROVIDER,
+                embeddingModel: ALIYUN_EMBEDDING_MODEL,
+              })
+            : undefined,
+        ]);
+        return {
+          pending: batch?.remainingEntryCount ?? 0,
+          ...balance,
         };
       },
       receipt: (id) => documentIntakeRepository.read(id),
+      pauseBudget: (id) => usageJournal.pauseBatch(id),
       tasks: (id) =>
         agentTasks.list(ExecutionAuthority.owner(config.workspaceId), [id]),
       read: (id) =>
@@ -1030,7 +1194,10 @@ export async function startRoleRuntime(
                 receipt: value?.receipt,
                 decision: value?.decision,
                 publishedEntries:
-                  value?.publication && !value.publication.draft
+                  value?.decision === 'admitted' &&
+                  (value.receipt ?? 'accepted') === 'accepted' &&
+                  value.publication &&
+                  !value.publication.draft
                     ? value.publication.entries.length
                     : undefined,
                 phase: task?.state.phase,
@@ -1047,11 +1214,13 @@ export async function startRoleRuntime(
         ),
       );
     },
-    checkpoint: new SourceHistoryCheckpoint(
-      config.dataRoot + '/source-history/' + config.workspaceId,
-    ),
-    publicReceipts: (sourceIds) =>
-      documentIntakeRepository.publicSourceReceipts(sourceIds),
+    checkpoint: historyCheckpoint,
+    publicReceipts: (sourceIds, includeReview) =>
+      documentIntakeRepository.publicSourceReceipts(
+        sourceIds,
+        undefined,
+        includeReview,
+      ),
     sources: async () => (await sourceSubscriptions.list()).subscriptions,
     reader: new PublicSourceHistoryReader(),
     importArticle: async (source, document, historyImportKey) => {
@@ -1087,9 +1256,10 @@ export async function startRoleRuntime(
           result: {status: 'changed', cursor: 'history', documents: [document]},
         },
       );
-      const saved =
-        result.status === 'complete' ? result.documents[0] : undefined;
-      if (!saved) throw new Error('history_import_failed');
+      if (result.status === 'failed')
+        throw new Error('history_import_' + (result.detail ?? result.code));
+      const saved = result.documents[0];
+      if (!saved) throw new Error('history_import_empty_result');
       return {snapshotId: saved.snapshotId, outcome: saved.outcome};
     },
   });

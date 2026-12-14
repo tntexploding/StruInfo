@@ -11,6 +11,8 @@ import {
 } from './historical_batch_plan.js';
 import {
   attachManifest,
+  manifestGroups,
+  readBatchAudit,
   type BatchStatus,
   type HistoryCommand,
 } from './historical_batch_runner.js';
@@ -60,9 +62,22 @@ async function main(): Promise<void> {
       'data-root': {type: 'string'},
       execute: {type: 'boolean', default: false},
       'retry-failed': {type: 'boolean', default: false},
+      'embedding-limit': {type: 'string'},
     },
   });
   const action = positionals[0];
+  const embeddingLimitCny =
+    values['embedding-limit'] === undefined
+      ? undefined
+      : Number(values['embedding-limit']);
+  if (
+    embeddingLimitCny !== undefined &&
+    (!['run', 'resume'].includes(action ?? '') ||
+      !Number.isFinite(embeddingLimitCny) ||
+      embeddingLimitCny <= 0 ||
+      embeddingLimitCny > 10000)
+  )
+    throw new Error('invalid_embedding_limit');
   if (action === 'prepare') {
     if (!values.input || !values.out)
       throw new Error('prepare_requires_input_and_out');
@@ -87,7 +102,9 @@ async function main(): Promise<void> {
 
   if (
     !action ||
-    !['status', 'pause', 'resume', 'capture', 'run'].includes(action) ||
+    !['status', 'audit', 'pause', 'resume', 'capture', 'run'].includes(
+      action,
+    ) ||
     !values.origin ||
     Boolean(values.session) === Boolean(values.manifest)
   )
@@ -125,6 +142,7 @@ async function main(): Promise<void> {
     return value.result;
   };
   let sessionId = values.session,
+    groups: ReturnType<typeof manifestGroups> | undefined,
     manifest: BatchManifest | undefined,
     expectedBudget: string | undefined;
   if (values.manifest) {
@@ -141,8 +159,17 @@ async function main(): Promise<void> {
     };
     if (!workspaceResponse.ok || workspace.workspaceId !== manifest.workspaceId)
       throw new Error('runtime_workspace_mismatch');
-    const batch = Number(values.batch ?? 1);
-    if (!manifest.articles.some((a) => a.batch === batch))
+    const batch = values.batch === 'all' ? 'all' : Number(values.batch ?? 1);
+    if (batch === 'all') {
+      if (action === 'capture')
+        throw new Error('grouped_batch_requires_process');
+      groups = manifestGroups(manifest);
+    }
+    if (
+      batch !== 'all' &&
+      !manifest.articles.some((a) => a.batch === batch) &&
+      !(action === 'audit' && !manifest.articles.length && batch === 1)
+    )
       throw new Error('batch_not_found');
     expectedBudget = manifest.id + '-' + String(batch);
     const known = (await call<BatchStatus>('history_status')).sessions.find(
@@ -158,21 +185,28 @@ async function main(): Promise<void> {
         )
       )
         throw new Error('legacy_runner_lock_exists');
-      const old = await read<{
-        format: string;
-        manifestId: string;
-        articles: Record<
-          string,
-          {status: string; snapshotId?: string; taskId?: string}
-        >;
-      }>(
-        await external(
-          join(dirname(path), 'batch-' + String(batch) + '.progress.json'),
-        ),
-      ).catch((error: unknown) => {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-        return undefined;
-      });
+      const old =
+        batch === 'all'
+          ? undefined
+          : await read<{
+              format: string;
+              manifestId: string;
+              articles: Record<
+                string,
+                {status: string; snapshotId?: string; taskId?: string}
+              >;
+            }>(
+              await external(
+                join(
+                  dirname(path),
+                  'batch-' + String(batch) + '.progress.json',
+                ),
+              ),
+            ).catch((error: unknown) => {
+              if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
+                throw error;
+              return undefined;
+            });
       if (
         old &&
         (old.format !== 'struinfo.historical-progress.v1' ||
@@ -233,6 +267,12 @@ async function main(): Promise<void> {
       return;
     }
   }
+  if (action === 'audit') {
+    process.stdout.write(
+      JSON.stringify(await readBatchAudit(call, sessionId, manifest)) + '\n',
+    );
+    return;
+  }
   if (!sessionId) throw new Error('history_session_not_found');
   const status = () => call<BatchStatus>('history_status', {sessionId});
   const current = await status(),
@@ -265,7 +305,9 @@ async function main(): Promise<void> {
             sessionId,
             planId: s.plan.planId,
             action: 'process',
+            ...(embeddingLimitCny !== undefined ? {embeddingLimitCny} : {}),
             retryFailed: values['retry-failed'],
+            ...(groups ? {groups} : {}),
             budgetId:
               expectedBudget ??
               s.plan.processing?.budgetId ??
@@ -294,7 +336,9 @@ async function main(): Promise<void> {
     if (
       !['capture', 'run'].includes(action) ||
       !row.work ||
-      row.plan?.processing?.wait === 'budget_wait'
+      ['budget_wait', 'embedding_budget_wait', 'embedding_paused'].includes(
+        row.plan?.processing?.wait ?? '',
+      )
     )
       break;
     await delay(3000);

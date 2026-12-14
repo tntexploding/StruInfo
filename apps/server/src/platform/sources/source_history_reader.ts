@@ -291,9 +291,17 @@ export class PublicSourceHistoryReader implements SourceHistoryReader {
     )
       throw new HistoryReadError('history_not_article');
     const metadata = articleMetadata(response.text, response.url);
-    const projection = await projectStructuredDocument('html', response.bytes);
-    if (projection.status !== 'projected')
+    const projection = await projectStructuredDocument(
+      'html',
+      response.bytes,
+      undefined,
+      response.url,
+    );
+    if (projection.status !== 'projected') {
+      if (projection.code === 'html_article_identity_unverified')
+        throw new HistoryReadError('history_article_identity_unverified');
       throw new HistoryReadError('history_article_unreadable');
+    }
     const body = new TextDecoder().decode(projection.value.sourceUtf8);
     if (body.trim().length < 40)
       throw new HistoryReadError('history_article_empty');

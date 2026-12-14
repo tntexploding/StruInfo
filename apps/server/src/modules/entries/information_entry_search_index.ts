@@ -1,3 +1,4 @@
+import {entryContent} from './entry_content.js';
 import {entryTagWords} from './entry_tags.js';
 import {createHash} from 'node:crypto';
 
@@ -66,13 +67,14 @@ export function prepareInformationEntrySearchProjection(
   }
   const tags = entryTagWords(entry.value);
   const tagText = tags.join(' ');
+  const content = entryContent(entry);
   const fields = Object.freeze({
-    title: entry.value.titlePath,
-    body: entry.value.body,
+    title: content.titlePath,
+    body: content.body,
     tags: tagText,
   });
   const postings = createPostings(entry.entryId, fields);
-  const chunks = informationEntryEmbeddingChunks(entry);
+  const chunks = embeddingChunks(entry, content);
   return Object.freeze({
     entry,
     chunks,
@@ -98,6 +100,13 @@ export function informationEntryEmbeddingChunks(
 ): PreparedInformationEntrySearchProjection['chunks'] {
   if (entry.value.isPrivate)
     throw new Error('Private Entries cannot enter the derived search index.');
+  return embeddingChunks(entry, entryContent(entry));
+}
+
+function embeddingChunks(
+  entry: Readonly<CurrentInformationEntry>,
+  content: ReturnType<typeof entryContent>,
+): PreparedInformationEntrySearchProjection['chunks'] {
   const tags = entryTagWords(entry.value);
   const tagText = tags.join(' ');
   const tagBudget = 1_600;
@@ -110,43 +119,58 @@ export function informationEntryEmbeddingChunks(
               truncateUtf8(tag, Math.floor(tagBudget / tags.length) - 4) + '…',
           )
           .join(' ');
-  const metadata = `标题\n${truncateUtf8(entry.value.titlePath, 800)}\n\n标签\n${embeddedTags}\n\n正文\n`;
+  const metadata = `标题\n${truncateUtf8(content.titlePath, 800)}\n\n标签\n${embeddedTags}\n\n正文\n`;
   const maximum =
     INFORMATION_ENTRY_EMBEDDING_INPUT_MAXIMUM_UTF8_BYTES -
     Buffer.byteLength(metadata, 'utf8');
   const body = entry.value.body;
   const chunks: PreparedInformationEntrySearchProjection['chunks'][number][] =
     [];
-  let start = 0;
-  do {
-    const bounded = truncateUtf8(
-      Array.from(body.slice(start, start + 6001))
-        .slice(0, 3000)
-        .join(''),
-      maximum,
-    );
-    let length = bounded.length;
-    if (start + length < body.length) {
-      for (const separator of ['\n\n', '\n', '。', '. ', ' ']) {
-        const boundary = bounded.lastIndexOf(separator);
-        if (boundary >= length * 0.6) {
-          length = boundary + separator.length;
-          break;
+  for (const range of content.ranges) {
+    if (!body.slice(range.start, range.end).trim()) continue;
+    let start = range.start;
+    while (start < range.end) {
+      const bounded = truncateUtf8(
+        Array.from(body.slice(start, Math.min(range.end, start + 6001)))
+          .slice(0, 3000)
+          .join(''),
+        maximum,
+      );
+      let length = bounded.length;
+      if (start + length < range.end) {
+        for (const separator of ['\n\n', '\n', '。', '. ', ' ']) {
+          const boundary = bounded.lastIndexOf(separator);
+          if (boundary >= length * 0.6) {
+            length = boundary + separator.length;
+            break;
+          }
         }
       }
+      const end = start + length;
+      const input = metadata + body.slice(start, end);
+      chunks.push(
+        Object.freeze({
+          start,
+          end,
+          input,
+          inputSha256: createHash('sha256').update(input, 'utf8').digest('hex'),
+        }),
+      );
+      start = end;
     }
-    const end = start + length;
-    const input = metadata + body.slice(start, end);
+  }
+  // A controls-only entry still has title and tag metadata. Never index the removed text.
+  if (!chunks.length)
     chunks.push(
       Object.freeze({
-        start,
-        end,
-        input,
-        inputSha256: createHash('sha256').update(input, 'utf8').digest('hex'),
+        start: 0,
+        end: 0,
+        input: metadata,
+        inputSha256: createHash('sha256')
+          .update(metadata, 'utf8')
+          .digest('hex'),
       }),
     );
-    start = end;
-  } while (start < body.length);
   return Object.freeze(chunks);
 }
 

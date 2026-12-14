@@ -1,3 +1,4 @@
+import {withoutPublicationContext} from '../modules/processing/publication_context.js';
 import type {AnnotationVocabulary} from '../modules/entries/structured_annotations.js';
 import type {ConfirmedEntryAlias} from '../modules/entries/information_entry_search_aliases.js';
 import {
@@ -363,7 +364,7 @@ export class EntryUseCases {
             textScore = Math.max(textScore, tagMatch.score);
           }
         }
-        if (textFields.includes('body')) {
+        if (textFields.includes('body') || textFields.includes('original')) {
           const snapshot =
             await this.#dependencies.evidenceReadRepository.loadSnapshot(
               this.#authority.workspaceId,
@@ -378,13 +379,16 @@ export class EntryUseCases {
             snapshot,
             this.#dependencies.blobStore,
           );
-          const documentText = materialized.structures
+          const rawText = materialized.structures
             .map((structure) =>
               typeof structure.normalizedText === 'string'
                 ? structure.normalizedText
                 : '',
             )
             .join('\n');
+          const documentText = textFields.includes('original')
+            ? rawText
+            : withoutPublicationContext(rawText);
           const bodyScore = scoreInformationEntrySearchText(
             documentText,
             query,

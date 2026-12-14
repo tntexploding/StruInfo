@@ -300,7 +300,10 @@ describe('source splitting lifecycle', () => {
     expect(
       JSON.stringify(f.provider.suggestSplitRecipe.mock.calls),
     ).not.toContain('Unique holdout');
-    expect(out.definition.match?.conditions).toHaveLength(4);
+    expect(out.definition.match?.conditions.map((c) => c.feature)).toContain(
+      'proseRatio',
+    );
+    expect(out.definition.match?.format).toBe('numbered:2');
     expect((await f.catalog()).recipes).toEqual([]);
   });
   it('uses configurable trials, routes despite freeform guidance and flags sustained exceptions without revising thresholds', async () => {
@@ -385,9 +388,154 @@ describe('source splitting lifecycle', () => {
     });
     expect(frozen.recipes[0]?.recipeId).toBe(f.definition.recipeId);
   });
+  it('learns from distinct publications of one format and freezes the verified rule only in new tasks', async () => {
+    const f = fixture();
+    await configureSource(f, {autoCalibrate: true, samplesPerFormat: 2});
+    const text =
+      '# Weekly\n\n## 1. Alpha\n\nFirst article.\n\n## 2. Beta\n\nSecond article.';
+    const a = f.add(text),
+      b = f.add(text),
+      different = f.add('# Other\n\nOne paragraph.');
+    const old = await f.service.freeze(a);
+    const before = vi.fn(() => Promise.resolve());
+    for (const id of [a, b]) {
+      const d = await f.service.decide(id, old);
+      expect(d.reason).toBe('recipe_not_configured');
+      await f.service.maintain(id, d, before);
+      expect((await f.catalog()).recipes).toHaveLength(0);
+      await f.service.apply(id, f.definition);
+      const rec = requireOperationValue(f.records.get(id));
+      f.records.set(id, {
+        ...rec,
+        value: {
+          ...rec.value,
+          publication: {
+            origin: 'manual',
+            confirmedAt: new Date().toISOString(),
+            entries: f.entries
+              .filter((e) => e.snapshotId === id)
+              .map((e) => ({entryId: e.entryId, revision: e.revision})),
+          },
+        },
+      });
+      await Promise.all([
+        f.service.maintain(id, d, before),
+        f.service.maintain(id, d, before),
+      ]);
+    }
+    expect(before).not.toHaveBeenCalled();
+    expect((await f.catalog()).recipes).toMatchObject([
+      {
+        status: 'enabled',
+        origin: 'verified_rule',
+        match: {format: 'numbered:2'},
+      },
+    ]);
+    expect((await f.service.decide(b, old)).reason).toBe(
+      'recipe_not_configured',
+    );
+    expect((await f.service.decide(b, await f.service.freeze(b))).outcome).toBe(
+      'rule',
+    );
+    expect(
+      (await f.service.decide(different, await f.service.freeze(different)))
+        .reason,
+    ).toBe('recipe_not_configured');
+  });
+  it('keeps an AI recipe when a whole rule fits the latest group but merges a previously confirmed pair', async () => {
+    const f = fixture();
+    await configureSource(f, {autoCalibrate: true, samplesPerFormat: 2});
+    f.definition.execution = 'ai';
+    await f.save();
+    await f.trial();
+    await f.trial(f.second, 'variant');
+    await f.enable();
+    const frozen = await f.service.freeze(f.first);
+    const reserve = vi.fn(() => Promise.resolve());
+    for (const id of [f.first, f.second, f.add(), f.add()]) {
+      const pair = id === f.first || id === f.second;
+      await f.service.apply(id, {
+        ...f.definition,
+        execution: 'rule',
+        settings: pair
+          ? settings
+          : {...settings, template: 'whole', minimumEntries: 1},
+      });
+      const rec = requireOperationValue(f.records.get(id));
+      f.records.set(id, {
+        ...rec,
+        value: {
+          ...rec.value,
+          publication: {
+            origin: 'manual',
+            confirmedAt: new Date().toISOString(),
+            entries: f.entries
+              .filter((e) => e.snapshotId === id)
+              .map((e) => ({entryId: e.entryId, revision: e.revision})),
+          },
+        },
+      });
+      if (!pair)
+        await f.service.maintain(
+          id,
+          await f.service.decide(id, frozen),
+          reserve,
+        );
+    }
+    const after = await f.catalog();
+    expect(after.recipes).toMatchObject([{status: 'enabled', execution: 'ai'}]);
+    expect(after.maintenance).toMatchObject([
+      {state: 'deferred', reason: 'recipe_positive_controls_changed'},
+    ]);
+    expect(reserve).not.toHaveBeenCalled();
+  });
+  it('keeps an unconfirmed AI boundary change inactive and never pays twice for the same evidence', async () => {
+    const f = fixture();
+    await configureSource(f, {autoCalibrate: true, samplesPerFormat: 2});
+    f.deps.verifyAiHoldout = vi.fn(
+      async (_id: string, before: () => Promise<void>) => {
+        await before();
+        return false;
+      },
+    );
+    const before = vi.fn(() => Promise.resolve());
+    for (const id of [f.first, f.second]) {
+      await f.service.apply(id, f.definition);
+      const i = f.entries.findIndex((e) => e.snapshotId === id),
+        e = requireOperationValue(f.entries[i]);
+      f.entries[i] = {...e, value: {...e.value, titlePath: 'Edited title'}};
+      const rec = requireOperationValue(f.records.get(id));
+      f.records.set(id, {
+        ...rec,
+        value: {
+          ...rec.value,
+          publication: {
+            origin: 'manual',
+            confirmedAt: new Date().toISOString(),
+            entries: f.entries
+              .filter((r) => r.snapshotId === id)
+              .map((r) => ({entryId: r.entryId, revision: r.revision})),
+          },
+        },
+      });
+      const d = await f.service.decide(id, await f.service.freeze(id));
+      await Promise.all([
+        f.service.maintain(id, d, before),
+        f.service.maintain(id, d, before),
+      ]);
+      await f.service.maintain(id, d, before);
+    }
+    expect(before).toHaveBeenCalledTimes(2);
+    expect(f.provider.suggestSplitRecipe).toHaveBeenCalledTimes(1);
+    expect((await f.catalog()).recipes).toHaveLength(0);
+    expect((await f.catalog()).maintenance).toMatchObject([
+      {state: 'deferred', reason: 'recipe_holdout_mismatch'},
+    ]);
+  });
   it('counts human reports on high scores once per document and verifies rule conversion against published ranges', async () => {
     const f = fixture(),
       sourceId = await configureSource(f, {
+        autoCalibrate: true,
         samplesPerFormat: 2,
         reviewWindow: 5,
         lowScoreRate: 0.6,
@@ -445,6 +593,29 @@ describe('source splitting lifecycle', () => {
       definition: {execution: 'rule', origin: 'verified_rule'},
     });
     expect(f.provider.suggestSplitRecipe).not.toHaveBeenCalled();
+    f.deps.verifyAiHoldout = vi.fn(
+      async (_id: string, reserve: () => Promise<void>) => {
+        await reserve();
+        return true;
+      },
+    );
+    const reserve = vi.fn(() => Promise.resolve());
+    const last = requireOperationValue(ids.at(-1));
+    await f.service.maintain(
+      last,
+      await f.service.decide(last, frozen),
+      reserve,
+    );
+    const after = await f.catalog();
+    expect(after.maintenance).toMatchObject([
+      {action: 'repair', state: 'enabled', recipeId: f.definition.recipeId},
+    ]);
+    expect(
+      after.recipes.find((r) => r.recipeId === f.definition.recipeId)?.status,
+    ).toBe('replaced');
+    expect(after.recipes.filter((r) => r.status === 'enabled')).toMatchObject([
+      {execution: 'ai', replaces: f.definition.recipeId},
+    ]);
   });
   it('persists source guidance and freezes it independently of later configuration edits', async () => {
     const f = fixture();

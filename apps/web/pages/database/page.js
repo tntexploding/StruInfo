@@ -236,7 +236,26 @@ export async function mount() {
     view('idle');
     input.focus();
   });
+  const bodyField = options.querySelector('[name=textFields][value=body]');
+  const originalField = options.querySelector(
+    '[name=textFields][value=original]',
+  );
   options.addEventListener('change', (e) => {
+    if (e.target === bodyField && bodyField.checked)
+      originalField.checked = false;
+    if (e.target === originalField && originalField.checked) {
+      bodyField.checked = false;
+      if (value(options, 'retrievalMode') === 'semantic')
+        options.elements.namedItem('retrievalMode').value = 'lexical';
+    }
+    if (
+      e.target.name === 'retrievalMode' &&
+      e.target.value === 'semantic' &&
+      originalField.checked
+    ) {
+      originalField.checked = false;
+      bodyField.checked = true;
+    }
     if (
       e.target.name === 'textFields' &&
       !all('[name=textFields]:checked', options).length
@@ -488,7 +507,9 @@ export async function mount() {
       );
     }, toast);
     void attempt(async () => {
-      const {vocabulary} = await ingestion('annotation_vocabulary');
+      const {vocabulary} = await ingestion('annotation_vocabulary', {
+        view: 'filters',
+      });
       const dimensions = scope.elements.namedItem('dimensionId'),
         terms = scope.elements.namedItem('termId');
       fillOptions(

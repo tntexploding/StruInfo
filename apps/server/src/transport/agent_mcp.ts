@@ -66,7 +66,7 @@ const descriptions: Record<AgentCommandName, string> = {
   intake_receive:
     'Accept, reject or restore selected public inbox receipts with their current versions. Requires automate grant. Accept is an explicit admission decision; preserves evidence and does not enable unattended automation. processAccepted optionally queues/resumes document processing and also requires process. Returns per-document failures.',
   intake_control:
-    'Reversibly block, manually admit or reset intake with expectedVersion and a reason. Requires automate grant. Does not delete evidence or start a task.',
+    'Block, admit or reset intake, or use hold to return an AI-published document to human review. Requires automate grant, expectedVersion and a reason. Preserves evidence and publication history.',
   intake_prepare:
     'Capture the known public source page as separate evidence; never edits the feed capture. Requires capture grant. No model call.',
   ingestion_status:
@@ -101,7 +101,7 @@ const descriptions: Record<AgentCommandName, string> = {
 export function createAgentMcpServer(
   call: (operation: AgentCommandName, input: unknown) => Promise<unknown>,
 ) {
-  const server = new McpServer({name: 'struinfo', version: '0.5.1'});
+  const server = new McpServer({name: 'struinfo', version: '0.5.2'});
   for (const [key, schema] of Object.entries(agentCommandSchemas)) {
     const name = key as AgentCommandName;
     server.registerTool(

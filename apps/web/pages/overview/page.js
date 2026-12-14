@@ -131,6 +131,50 @@ export async function mount() {
   function notices() {
     if (!data) return [];
     const items = [];
+    const {policy, budget, summary, items: intakeTasks} = data.ingestion;
+    const enabled = policy?.settings?.enabled && !policy.settings.paused;
+    if (
+      enabled &&
+      (budget === null ||
+        budget?.paused ||
+        budget?.matchesModel === false ||
+        budget?.remainingCny === 0 ||
+        intakeTasks?.some(
+          (i) => i.task?.errorCode === 'ai_batch_budget_paused',
+        ))
+    ) {
+      items.push({
+        id: 'daily-budget',
+        title: '自动入库等待额度',
+        body:
+          budget === null
+            ? '尚未配置日常预算。'
+            : budget?.matchesModel === false
+              ? '日常预算与当前模型不一致。'
+              : '请检查日常预算的余额和暂停状态。',
+        action: '查看',
+        icon: 'alert',
+        tone: 'warn',
+      });
+    }
+    if (summary?.counts?.attention)
+      items.push({
+        id: 'daily-attention',
+        title: `${summary.counts.attention} 份自动入库任务需要处理`,
+        body: '查看暂停原因和接收记录。',
+        action: '查看',
+        icon: 'alert',
+        tone: 'warn',
+      });
+    if (enabled && data.price.embedding?.budget?.remainingCny === 0)
+      items.push({
+        id: 'daily-budget',
+        title: '向量额度已用完',
+        body: '新条目可按关键词查找，向量索引等待额度。',
+        action: '查看',
+        icon: 'alert',
+        tone: 'warn',
+      });
     const held = {length: data.summary.pendingCount};
     if (held.length)
       items.push({
@@ -163,10 +207,14 @@ export async function mount() {
     }
     for (const q of data.splitQuality?.sources || []) {
       items.push({
-        id: 'recipe:' + q.subscriptionId,
-        title: `${q.label}：拆分模板需要复核`,
-        body: `最近 ${q.count} 篇，结构异常 ${q.low} 篇，人工标记 ${q.qualityIssues} 篇。`,
-        action: '查看模板',
+        id: 'recipe:' + q.subscriptionId + ':' + q.format,
+        title: q.missing
+          ? `${q.label}：有格式尚未配置模板`
+          : `${q.label}：拆分模板需要复核`,
+        body: q.missing
+          ? `最近 ${q.missing} 篇按单篇交给 AI 拆分。`
+          : `最近 ${q.count} 篇，匹配异常 ${q.low} 篇，人工标记 ${q.qualityIssues} 篇。`,
+        action: q.missing ? '配置模板' : '查看模板',
         icon: 'sources',
         tone: 'warn',
       });
@@ -518,7 +566,7 @@ export async function mount() {
     $('#dialog-eyebrow').textContent = '任务详情';
     dialog(
       taskTitle(t),
-      `<div class="dialog-meta"><span class="pill ai">${e(labels[taskState(t)] || taskState(t))}</span></div><ol class="task-timeline">${(t.state?.steps || []).map((s) => `<li class="${s.complete ? 'done' : ''}">${e({intake: '审核', split: '拆分', tags: '标注', relation: '联系', relations: '联系', recall: '候选检索', publish: '发布'}[s.kind] || s.kind)}</li>`).join('')}</ol><p>${e(t.state?.errorCode || '')}</p><div class="dialog-actions">${controls}${t.request?.snapshotId ? `<a class="primary-action" href="#/reading?doc=${t.request.snapshotId}">阅读文档</a>` : t.kind === 'report' ? '<a class="primary-action" href="#/database">查看报告</a>' : ''}</div>`,
+      `<div class="dialog-meta"><span class="pill ai">${e(labels[taskState(t)] || taskState(t))}</span></div><ol class="task-timeline">${(t.state?.steps || []).map((s) => `<li class="${s.complete ? 'done' : ''}">${e({intake: '审核', split: '拆分', tags: '标注', relation: '联系', relations: '联系', recall: '候选检索', publish: '发布'}[s.kind] || s.kind)}</li>`).join('')}</ol><p>${e(t.state?.errorCode || '')}</p>${t.state?.lastModelFailure ? `<p>最近一次模型错误 · ${e({intake: '审核', split: '拆分', tags: '标注', recall: '检索', relation: '联系'}[t.state.lastModelFailure.stage] || t.state.lastModelFailure.stage)} · ${e([t.state.lastModelFailure.code, t.state.lastModelFailure.detail].filter(Boolean).join(' / '))}</p>` : ''}<div class="dialog-actions">${controls}${t.request?.snapshotId ? `<a class="primary-action" href="#/reading?doc=${t.request.snapshotId}">阅读文档</a>` : t.kind === 'report' ? '<a class="primary-action" href="#/database">查看报告</a>' : ''}</div>`,
       (d) => {
         $$('[data-task-action]', d).forEach(
           (b) =>
@@ -553,10 +601,28 @@ export async function mount() {
     );
   }
   function showMessage(id) {
-    if (id === 'intake') location.assign('#/sources');
+    if (id === 'daily-budget' || id === 'daily-attention') {
+      const {summary, budget, items} = data.ingestion;
+      const errors = (items || [])
+        .filter((i) => i.status === 'attention')
+        .slice(0, 8)
+        .map(
+          (i) =>
+            `<p>${e(i.sourceLabel || '文档')} · ${e(i.errorCode || i.task?.errorCode || '待复核')}</p>`,
+        )
+        .join('');
+      dialog(
+        '自动入库',
+        `<p>今日已安排 ${summary?.admittedToday ?? 0} 份 · 等待 ${summary?.counts?.pending ?? 0} 份</p>
+        <p>${budget ? '日常预算剩余 ' + budget.remainingCny.toFixed(3) + ' 元' : '日常预算未配置'}</p>
+        ${errors}<a class="secondary-action" href="#/sources">查看来源</a>`,
+      );
+    } else if (id === 'intake') location.assign('#/sources');
     else if (id.startsWith('recipe:'))
       location.assign(
-        '#/sources?source=' + encodeURIComponent(id.slice(7)) + '&panel=recipe',
+        '#/sources?source=' +
+          encodeURIComponent(id.split(':')[1]) +
+          '&panel=recipe',
       );
     else if (id.startsWith('source:'))
       location.assign('#/sources?source=' + encodeURIComponent(id.slice(7)));

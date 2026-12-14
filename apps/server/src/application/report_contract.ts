@@ -1,3 +1,7 @@
+import {
+  claimReviewSchema,
+  reviewPassageSchema,
+} from '../modules/entries/claim_review.js';
 import {annotationFilterSchema} from '../modules/entries/structured_annotations.js';
 import {z} from 'zod';
 
@@ -41,12 +45,14 @@ export const reportSourceSchema = z
     publishedDate: date.optional(),
     publicationInferred: z.boolean().optional(),
     excerpt: z.string().max(1200),
+    excerptStart: z.number().int().nonnegative().optional(),
     frozenText: z
       .string()
       .max(24000)
       .refine((s) => Array.from(s).length <= 12000)
       .optional(),
     textTruncated: z.boolean().optional(),
+    claimReview: claimReviewSchema.optional(),
     keywords: z.array(z.string().max(120)).max(64),
     reason: z.string().max(500),
   })
@@ -76,6 +82,7 @@ export const reportStorySchema = z
             text: z.string().trim().min(1).max(600),
             sources: handles,
             role: z.enum(['finding', 'evidence', 'limitation']).optional(),
+            quotes: z.array(reviewPassageSchema).max(8).optional(),
           })
           .strict(),
       )
@@ -172,7 +179,11 @@ export interface ReportProvider {
       | 'receivedDate'
       | 'publishedDate'
       | 'publicationInferred'
-    > & {text: string; textTruncated?: boolean})[];
+    > & {
+      text: string;
+      textTruncated?: boolean;
+      claimReview?: ReportSource['claimReview'];
+    })[];
   }): Promise<ReportStory>;
 }
 export const reportEditSchema = z

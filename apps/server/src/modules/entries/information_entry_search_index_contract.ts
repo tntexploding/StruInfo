@@ -7,7 +7,7 @@ import type {
 export const INFORMATION_ENTRY_SEARCH_INDEX_VERSION =
   'struinfo.entry-search-index.v2' as const;
 export const INFORMATION_ENTRY_TERM_TOKENIZER_VERSION =
-  'struinfo.entry-terms.unicode-v1' as const;
+  'struinfo.entry-terms.unicode-v2' as const;
 export const INFORMATION_ENTRY_EMBEDDING_INPUT_MAXIMUM_UTF8_BYTES = 7_500;
 export const INFORMATION_ENTRY_EMBEDDING_BATCH_MAXIMUM = 32;
 export const INFORMATION_ENTRY_TERM_MAXIMUM_POSTINGS_PER_ENTRY = 4_096;
@@ -34,7 +34,9 @@ export interface InformationEntrySearchProjection {
   readonly entryRevision: number;
   readonly entryRevisionId: string;
   readonly projectionSha256: string;
-  readonly tokenizerVersion: typeof INFORMATION_ENTRY_TERM_TOKENIZER_VERSION;
+  readonly tokenizerVersion:
+    | typeof INFORMATION_ENTRY_TERM_TOKENIZER_VERSION
+    | 'struinfo.entry-terms.unicode-v1';
   readonly embeddingProvider?: string;
   readonly embeddingModel?: string;
   readonly embeddingChunkCount: number;
@@ -61,6 +63,11 @@ export interface InformationEntryLexicalCandidateRequest {
 
 export interface InformationEntrySearchIndexRefreshRequest {
   readonly limit: number;
+  readonly documents?: {
+    ids: readonly string[];
+    exclude: boolean;
+    deferIndexUpgrade?: boolean;
+  };
   readonly embeddingProvider?: string;
   readonly embeddingModel?: string;
 }

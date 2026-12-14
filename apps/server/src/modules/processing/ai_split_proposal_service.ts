@@ -1,3 +1,4 @@
+import {splitBoundaryIssue} from '../entries/source_split_recipe.js';
 import {
   splitReadingPackets,
   splitInputPackets,
@@ -120,11 +121,11 @@ export class AiSplitProposalService implements AiSplitProposalServicePort {
       20,
     );
   }
-  public async start(snapshotId: string, requestKey: string) {
-    const snapshot = await this.#loadPublicSnapshot(snapshotId);
-    if ((await this.#snapshotEntries(snapshotId)).length > 0) {
-      throw new AiSplitProposalServiceError('ai_snapshot_already_materialized');
-    }
+  async #input(
+    snapshot: NonNullable<
+      Awaited<ReturnType<EvidenceReadRepositoryPort['loadSnapshot']>>
+    >,
+  ) {
     const materialized = await materializeEvidenceSnapshot(
       snapshot,
       this.#dependencies.blobStore,
@@ -139,6 +140,90 @@ export class AiSplitProposalService implements AiSplitProposalServicePort {
       sectionFragments[0]?.nodeKind === 'document'
         ? sectionFragments[0]
         : undefined;
+    return {materialized, sectionFragments, packets, sections, whole};
+  }
+  async #propose(input: {
+    sections: readonly Readonly<AiSplitProposalSection>[];
+    packets: ReturnType<typeof splitInputPackets>;
+    whole: ReturnType<typeof orderedSectionFragments>[number] | undefined;
+  }) {
+    const {sections, packets, whole} = input;
+    const generated = await this.#dependencies.provider.proposeSplit(sections);
+    let nextOrdinal = 0;
+    for (const group of generated.groups) {
+      if (
+        !Number.isSafeInteger(group.startOrdinal) ||
+        !Number.isSafeInteger(group.endOrdinal) ||
+        group.startOrdinal !== nextOrdinal ||
+        group.endOrdinal < group.startOrdinal ||
+        group.endOrdinal >= sections.length
+      )
+        throw new AiSplitProposalServiceError('ai_provider_invalid_response');
+      nextOrdinal = group.endOrdinal + 1;
+    }
+    if (nextOrdinal !== sections.length)
+      throw new AiSplitProposalServiceError('ai_provider_invalid_response');
+    const payload = storedPayload(
+      this.#dependencies.provider,
+      generated.groups.map((group) => ({
+        titlePath: group.titlePath,
+        fragmentIds: whole
+          ? [whole.fragmentId]
+          : packets
+              .slice(group.startOrdinal, group.endOrdinal + 1)
+              .flatMap((packet) =>
+                packet.map((fragment) => fragment.fragmentId),
+              ),
+        ...(whole
+          ? {
+              fragmentRanges: [
+                {
+                  startCodePoint:
+                    packets[group.startOrdinal]?.[0]?.codePointRange.start ??
+                    -1,
+                  endCodePoint:
+                    packets[group.endOrdinal]?.at(-1)?.codePointRange.end ?? -1,
+                },
+              ],
+            }
+          : {}),
+      })),
+    );
+    return {generated, payload};
+  }
+  public async verifyPublishedSplit(
+    snapshotId: string,
+    beforeCall: () => Promise<void>,
+  ) {
+    const input = await this.#input(await this.#loadPublicSnapshot(snapshotId));
+    const baseline = [...(await this.#snapshotEntries(snapshotId))].sort(
+      (a, b) => a.value.documentOrder - b.value.documentOrder,
+    );
+    if (!baseline.length) return false;
+    await beforeCall();
+    const {payload} = await this.#propose(input);
+    const rows = prepareAiSplitInformationEntries(
+      input.materialized,
+      payload.entries,
+    );
+    return (
+      !!rows &&
+      rows.length === baseline.length &&
+      rows.every((r, i) => r.value.body === baseline[i]?.value.body) &&
+      !splitBoundaryIssue(
+        input.materialized.structures[0]?.normalizedText ?? '',
+        rows.map((r) => r.value.body),
+        rows.map((r) => r.value.titlePath),
+      )
+    );
+  }
+  public async start(snapshotId: string, requestKey: string) {
+    const snapshot = await this.#loadPublicSnapshot(snapshotId);
+    if ((await this.#snapshotEntries(snapshotId)).length > 0) {
+      throw new AiSplitProposalServiceError('ai_snapshot_already_materialized');
+    }
+    const input = await this.#input(snapshot);
+    const {sectionFragments} = input;
     const idempotencyKey = `ai-split:${snapshotId}:${requestKey}`;
     const runId = deriveProcessingRunId(
       this.#dependencies.workspaceId,
@@ -181,49 +266,7 @@ export class AiSplitProposalService implements AiSplitProposalServicePort {
       }),
     );
     try {
-      const generated =
-        await this.#dependencies.provider.proposeSplit(sections);
-      let nextOrdinal = 0;
-      for (const group of generated.groups) {
-        if (
-          !Number.isSafeInteger(group.startOrdinal) ||
-          !Number.isSafeInteger(group.endOrdinal) ||
-          group.startOrdinal !== nextOrdinal ||
-          group.endOrdinal < group.startOrdinal ||
-          group.endOrdinal >= sections.length
-        )
-          throw new AiSplitProposalServiceError('ai_provider_invalid_response');
-        nextOrdinal = group.endOrdinal + 1;
-      }
-      if (nextOrdinal !== sections.length)
-        throw new AiSplitProposalServiceError('ai_provider_invalid_response');
-      const payload = storedPayload(
-        this.#dependencies.provider,
-        generated.groups.map((group) => ({
-          titlePath: group.titlePath,
-          fragmentIds: whole
-            ? [whole.fragmentId]
-            : packets
-                .slice(group.startOrdinal, group.endOrdinal + 1)
-                .flatMap((packet) =>
-                  packet.map((fragment) => fragment.fragmentId),
-                ),
-          ...(whole
-            ? {
-                fragmentRanges: [
-                  {
-                    startCodePoint:
-                      packets[group.startOrdinal]?.[0]?.codePointRange.start ??
-                      -1,
-                    endCodePoint:
-                      packets[group.endOrdinal]?.at(-1)?.codePointRange.end ??
-                      -1,
-                  },
-                ],
-              }
-            : {}),
-        })),
-      );
+      const {generated, payload} = await this.#propose(input);
       const proposalId = deriveProcessingProposalId(runId, 0);
       const appended = await this.#dependencies.processing.appendSplitProposal({
         workspaceId: this.#dependencies.workspaceId,
@@ -376,6 +419,13 @@ export class AiSplitProposalService implements AiSplitProposalServicePort {
     return snapshot;
   }
   async #snapshotEntries(snapshotId: string) {
+    const repository = this.#dependencies.entries;
+    if (repository.loadCurrentEntriesForSnapshot)
+      return repository.loadCurrentEntriesForSnapshot(
+        this.#dependencies.workspaceId,
+        false,
+        snapshotId,
+      );
     const entries = await this.#dependencies.entries.loadCurrentEntries(
       this.#dependencies.workspaceId,
       false,

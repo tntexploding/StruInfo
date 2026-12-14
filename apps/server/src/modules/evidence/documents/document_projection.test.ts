@@ -6,6 +6,20 @@ import {
 } from './document_projection.js';
 
 describe('structured document projection', () => {
+  it('separates punctuation from a footnote without changing real images', async () => {
+    const html =
+      '<article><h1>Study</h1><p>Published the findings!<sup><a href="#note">1</a></sup></p><p><img alt="Plot" src="https://example.invalid/a.png"></p></article>';
+    const result = await projectStructuredDocument(
+      'html',
+      new TextEncoder().encode(html),
+    );
+    expect(result.status).toBe('projected');
+    if (result.status === 'projected') {
+      const body = new TextDecoder().decode(result.value.sourceUtf8);
+      expect(body).toContain('findings\\![1](#note)');
+      expect(body).toContain('![Plot](https://example.invalid/a.png)');
+    }
+  });
   it('admits bounded HTML scaffolding without expanding reading-text or PDF budgets', async () => {
     const html = new TextEncoder().encode(
       '<script>' +
@@ -142,6 +156,54 @@ describe('structured document projection', () => {
     expect(text).toContain('Supporting evidence.');
     expect(text).toContain('Evidence plot');
     expect(text).not.toMatch(/Site logo|Daily column|Site-wide menu/u);
+  });
+
+  it('selects the visible permalink block for the canonical article and its heading', async () => {
+    const html =
+      '<head><link rel="canonical" href="https://example.invalid/p/%7Ereader?a=1&amp;b=2">' +
+      '<meta property="og:title" content="A “reader” &amp; 中文"></head><h1>Site banner</h1>' +
+      '<aside><div data-permalink-context="/other"><h2>Other story</h2><p>Other.</p></div></aside>' +
+      '<div data-permalink-context="/p/~reader?a=1&amp;b=2"><h2>A "<em>reader</em>" &amp; 中文</h2>' +
+      '<p>First paragraph.</p><h2>Results</h2><figure><img src="/plot.png" alt="Plot"></figure>' +
+      '<p>Last paragraph with <a href="/ref">citation</a>.</p></div><p>Recommended articles.</p>';
+    const result = await projectStructuredDocument(
+      'html',
+      new TextEncoder().encode(html),
+    );
+    expect(result.status).toBe('projected');
+    if (result.status !== 'projected') return;
+    const body = new TextDecoder().decode(result.value.sourceUtf8);
+    for (const text of [
+      'First paragraph.',
+      'Results',
+      '![Plot](/plot.png)',
+      '[citation](/ref)',
+    ])
+      expect(body).toContain(text);
+    expect(body).not.toMatch(/Site banner|Other story|Recommended articles/u);
+  });
+
+  it('keeps ambiguous uploads complete and prefers an explicit reading body', async () => {
+    const head =
+      '<head><link rel="canonical" href="https://example.invalid/story"><meta property="og:title" content="Story"></head>';
+    const fragment =
+      '<div data-permalink-context="/story"><h2>Story</h2><p>Candidate.</p></div>';
+    const html = (body: string) =>
+      projectStructuredDocument('html', new TextEncoder().encode(head + body));
+    const upload = await html(
+      fragment + fragment + '<p>End of collection.</p>',
+    );
+    expect(
+      upload.status === 'projected' &&
+        new TextDecoder().decode(upload.value.sourceUtf8),
+    ).toContain('End of collection.');
+    const article = await html(
+      fragment + '<article><p>Authoritative reading body.</p></article>',
+    );
+    expect(
+      article.status === 'projected' &&
+        new TextDecoder().decode(article.value.sourceUtf8),
+    ).toBe('Authoritative reading body.\n');
   });
 
   it('selects a marked reading body around one heading while retaining figures and citations', async () => {

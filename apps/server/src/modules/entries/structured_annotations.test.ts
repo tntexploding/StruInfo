@@ -5,6 +5,7 @@ import {
   validateAnnotationEvidence,
   equivalentTermIds,
   annotationState,
+  unifyAnnotationTerms,
   type AnnotationVocabulary,
   type StructuredAnnotations,
 } from './structured_annotations.js';
@@ -100,6 +101,106 @@ function annotated(n = 2): CurrentInformationEntry {
   };
 }
 describe('structured annotations', () => {
+  it('limits generated label and supporting claim quotes to original body ranges', () => {
+    const body =
+      '😀 [study](/paper)\n\n[planet](/tag/planet)\n\nMercury orbits the Sun.';
+    const source = required(annotated().value.annotations);
+    const label = required(source.labels[0]);
+    const cite = (quote: string) => {
+      const start = Array.from(body.slice(0, body.indexOf(quote))).length;
+      return {start, end: start + Array.from(quote).length, quote};
+    };
+    const good = cite('Mercury orbits the Sun.'),
+      bad = cite('[planet](/tag/planet)');
+    const a = {
+      ...source,
+      origin: 'ai' as const,
+      labels: [{...label, evidence: good}],
+    };
+    expect(validateAnnotationEvidence(a, body)).toBe(true);
+    expect(
+      validateAnnotationEvidence(
+        {...a, labels: [{...label, evidence: bad}]},
+        body,
+      ),
+    ).toBe(false);
+    expect(
+      validateAnnotationEvidence(
+        {
+          ...a,
+          claims: [
+            {
+              statement: good.quote,
+              speaker: '',
+              stance: 'reports',
+              conditions: '',
+              time: '',
+              evidence: good,
+              supportingEvidence: [bad],
+            },
+          ],
+        },
+        body,
+      ),
+    ).toBe(false);
+  });
+  it('keeps a local tag and its citation when a proposed definition has no source', () => {
+    const original = required(annotated().value.annotations);
+    const label = required(original.labels[0]);
+    const local = {...label, term: term(44, 'the planet used in this example')};
+    const input = {...original, labels: [label, local]};
+    expect(
+      unifyAnnotationTerms({...input, origin: 'ai'}, vocabulary).labels,
+    ).toMatchObject([
+      label,
+      {term: {label: 'Mercury', meaning: ''}, evidence: {quote: 'Mercury'}},
+    ]);
+    expect(
+      unifyAnnotationTerms(input, vocabulary).labels.map((l) => l.term.meaning),
+    ).toEqual(['planet', local.term.meaning]);
+  });
+  it('registers only definitions quoted from the entry, with Unicode source offsets', () => {
+    const original = required(annotated().value.annotations);
+    const sample = required(original.labels[0]);
+    const check = (quote: string, meaning: string) => {
+      const body = '🛰 ' + quote;
+      const evidence = {start: 2, end: Array.from(body).length, quote};
+      const label = {
+        ...sample,
+        term: {...term(44, meaning), label: 'Helio'},
+        evidence,
+      };
+      const input = {...original, origin: 'ai' as const, labels: [label]};
+      const result = unifyAnnotationTerms(input, vocabulary);
+      expect(validateAnnotationEvidence(result, body)).toBe(true);
+      return {result, input, body};
+    };
+    const defined = check('Helio is a dialogue model.', 'dialogue model');
+    expect(defined.result.labels[0]).toMatchObject({
+      term: {meaning: 'dialogue model'},
+      definesTerm: true,
+    });
+    expect(
+      check('Helio 指的是对话模型。', '对话模型').result.labels[0],
+    ).toHaveProperty('definesTerm', true);
+    const local = check(
+      'We used Helio to list reptiles. Delta is a dialogue model.',
+      'dialogue model',
+    );
+    expect(local.result.labels[0]).not.toHaveProperty('definesTerm');
+    expect(
+      unifyAnnotationTerms(
+        {
+          ...local.input,
+          labels: [{...required(local.input.labels[0]), definesTerm: true}],
+        },
+        vocabulary,
+      ).labels[0],
+    ).not.toHaveProperty('definesTerm');
+    expect(
+      validateAnnotationEvidence(defined.result, '🛰 Another source entirely.'),
+    ).toBe(false);
+  });
   it('checks Unicode body ranges and does not accept missing or borrowed evidence', () => {
     const e = annotated(),
       a = required(e.value.annotations);

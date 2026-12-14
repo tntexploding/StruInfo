@@ -86,11 +86,18 @@ export class PostgresDocumentIntakeRepository implements DocumentIntakeRepositor
   public async publicSourceReceipts(
     sourceIds: string[],
     canonicalUri?: string,
+    includeReview = false,
   ) {
     const result = await this.pool.query(
       `SELECT s.snapshot_id, r.canonical_uri, d.state_text::jsonb #>> '{captureOrigin,subscriptionId}' AS subscription_id,
               d.state_text::jsonb #>> '{reception,channel}' AS channel,
               d.state_text::jsonb #>> '{reception,historyImportKey}' AS history_key
+              ${
+                includeReview
+                  ? `, d.state_text::jsonb->>'receipt' AS receipt,
+                d.state_text::jsonb->>'decision' AS decision, d.state_text::jsonb->>'reason' AS reason`
+                  : ''
+              }
        FROM struinfo.processing_document_intake d
        JOIN struinfo.snapshot s USING (workspace_id, snapshot_id)
        JOIN struinfo.resource r USING (workspace_id, resource_id)
@@ -110,6 +117,9 @@ export class PostgresDocumentIntakeRepository implements DocumentIntakeRepositor
       canonicalUri: String(row.canonical_uri),
       subscriptionId: String(row.subscription_id),
       channel: row.channel,
+      ...(typeof row.receipt === 'string' ? {receipt: row.receipt} : {}),
+      ...(typeof row.decision === 'string' ? {decision: row.decision} : {}),
+      ...(typeof row.reason === 'string' ? {reason: row.reason} : {}),
       ...(typeof row.history_key === 'string'
         ? {historyImportKey: row.history_key}
         : {}),

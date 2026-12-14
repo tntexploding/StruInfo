@@ -5,6 +5,7 @@ import {AiWorkQueue} from './ai_work_queue.js';
 import {isNoRelationRun} from '../modules/processing/ai_association_proposal.js';
 import {deriveProcessingRunId} from '../modules/processing/processing_identity.js';
 import {
+  AI_BUDGET_WAIT,
   AI_PRICE_WAIT,
   AI_OPERATIONS_PAUSED,
   isAiDispatchWait,
@@ -43,8 +44,17 @@ export class AgentTaskService {
       check: () => Promise<void>;
       checkOperations?: () => Promise<void>;
       canResume: (task: AgentTask) => boolean | Promise<boolean>;
-      withBudget?: (id: string, run: () => Promise<void>) => Promise<void>;
-      currentBudgetId?: () => Promise<string | undefined>;
+      withBudget?: (
+        id: string,
+        run: () => Promise<void>,
+        attribution: {
+          taskId: string;
+          automaticRetryAttempt: number;
+          ingestion?: boolean;
+        },
+      ) => Promise<void>;
+      currentBudgetId?: (ingestion: boolean) => Promise<string | undefined>;
+      requiredBudget?: () => number | undefined;
       executionSettings?: () => Promise<{
         maxConcurrentRequests: number;
         automaticRetryLimit: number;
@@ -131,7 +141,10 @@ export class AgentTaskService {
     }
     const sourceSplit = await this.actions.freezeSourceSplit(request);
     if (request.kind === 'document' && !request.budgetId) {
-      const budgetId = await this.priceGate?.currentBudgetId?.();
+      const daily = identity.kind === 'automation';
+      const budgetId = await this.priceGate?.currentBudgetId?.(daily);
+      if (daily && this.priceGate?.currentBudgetId && !budgetId)
+        throw new OperationError('rejected', 'ingestion_budget_unavailable');
       if (budgetId) request.budgetId = budgetId;
     }
     if (
@@ -399,7 +412,7 @@ export class AgentTaskService {
     authority: ExecutionAuthority,
     taskId: string,
     expectedVersion: number,
-    action: 'pause' | 'resume' | 'cancel',
+    action: 'pause' | 'resume' | 'cancel' | 'recover',
     regenerateSplit = false,
     reviewSplit?: 'current_recipe' | 'ai_once',
   ): Promise<Awaited<ReturnType<AgentTaskService['read']>>> {
@@ -430,8 +443,9 @@ export class AgentTaskService {
             task.state.supersededBy ||
             this.#running.has(taskId) ||
             step?.kind !== 'split' ||
-            step.runId ||
-            step.attempt !== 0 ||
+            (step.runId &&
+              step.sourceSplit?.reason !== 'recipe_boundary_mismatch') ||
+            (step.previousRunIds?.length ?? 0) >= 3 ||
             step.sourceSplit?.outcome !== 'review'
           )
             throw new OperationError('conflict', 'recipe_review_unavailable');
@@ -477,6 +491,14 @@ export class AgentTaskService {
               at: new Date().toISOString(),
             },
           };
+          if (step.runId) {
+            reviewed.previousRunIds = [
+              ...(step.previousRunIds ?? []),
+              step.runId,
+            ];
+            delete reviewed.runId;
+            delete reviewed.proposalId;
+          }
           await this.repository.saveState(this.workspaceId, taskId, {
             ...task.state,
             sourceSplit: {
@@ -509,6 +531,19 @@ export class AgentTaskService {
       throw new OperationError('conflict', 'task_superseded');
     if (task.state.status === 'succeeded' || task.state.status === 'cancelled')
       throw new OperationError('conflict', 'task_terminal');
+    const recovering = action === 'recover';
+    if (action === 'recover') {
+      if (
+        task.pauseRequested ||
+        task.cancelRequested ||
+        task.state.status === 'failed' ||
+        task.request.kind !== 'document' ||
+        !task.request.budgetId ||
+        task.actorKind !== 'owner'
+      )
+        throw new OperationError('conflict', 'history_task_changed');
+      action = 'resume';
+    }
     if (action === 'resume') {
       assertCurrentDocumentWorkflow(task);
       authority.require(
@@ -550,7 +585,11 @@ export class AgentTaskService {
       ))
     )
       throw new OperationError('conflict', 'stale_task_version');
-    this.launch(taskId);
+    this.launch(
+      taskId,
+      (recovering || task.actorKind === 'automation') &&
+        Boolean(task.state.automaticRetry?.notBefore),
+    );
     return this.read(authority, taskId);
   }
   private async replanSplit(
@@ -624,8 +663,56 @@ export class AgentTaskService {
       }
       let unsentAttempt: AgentTaskState | undefined;
       delete state.errorCode;
+      delete state.budgetRequiredNanoCny;
       const save = async () => {
         await this.repository.saveState(this.workspaceId, taskId, state);
+      };
+      const reserveAttempt = async (current: AgentTask) => {
+        if (!this.stopping()) await save();
+        if (!this.stopping()) return true;
+        state = {
+          ...requireOperationValue(unsentAttempt),
+          status: interruptionStatus(current),
+        };
+        await save();
+        return false;
+      };
+      const maintainRecipe = async (step?: AgentTaskStep) => {
+        if (
+          !step?.sourceSplit ||
+          task?.request.kind !== 'document' ||
+          task.actorKind === 'external_agent' ||
+          !state.sourceSplit?.processingProfile?.splitRouting?.autoCalibrate
+        )
+          return;
+        const beforeCall = async () => {
+          const live = requireOperationValue(
+            await this.repository.read(this.workspaceId, taskId),
+          );
+          if (
+            live.pauseRequested ||
+            live.cancelRequested ||
+            this.stopping() ||
+            (await this.checkAutomation(live))
+          )
+            throw new OperationError('rejected', 'ai_operations_paused');
+          if (
+            live.request.kind !== 'document' ||
+            state.calls >= live.request.maxModelCalls
+          )
+            throw new OperationError('rejected', 'model_call_budget_exhausted');
+          await this.priceGate?.check();
+          state = {...state, calls: state.calls + 1};
+          await save();
+        };
+        try {
+          await this.actions.maintainSourceSplit(step, beforeCall);
+        } catch {
+          state = {
+            ...state,
+            recipeMaintenanceIssue: 'recipe_calibration_unavailable',
+          };
+        }
       };
       try {
         if (
@@ -645,7 +732,7 @@ export class AgentTaskService {
           if (task.pauseRequested || this.stopping()) {
             state = {
               ...state,
-              status: task.cancelRequested ? 'cancelled' : 'paused',
+              status: interruptionStatus(task),
             };
             await save();
             return;
@@ -715,6 +802,7 @@ export class AgentTaskService {
             if (task.request.kind === 'document') {
               await this.actions.validateCompletion(task);
               await this.actions.publish(task);
+              await maintainRecipe(state.steps.find((s) => s.kind === 'split'));
             }
             state = {
               ...clearRetryWait(state),
@@ -752,7 +840,7 @@ export class AgentTaskService {
             if (currentTask.pauseRequested || this.stopping() || guard) {
               state = {
                 ...state,
-                status: currentTask.cancelRequested ? 'cancelled' : 'paused',
+                status: interruptionStatus(currentTask, guard),
                 ...(guard ? {errorCode: guard} : {}),
               };
               await save();
@@ -782,7 +870,7 @@ export class AgentTaskService {
                 calls: state.calls + 1,
                 steps: state.steps.map((s, i) => (i === index ? step : s)),
               };
-              await save();
+              if (!(await reserveAttempt(task))) return;
               const reviewedVersion = await this.actions.reviewIntake(task);
               if (reviewedVersion !== undefined)
                 step = {...step, receiptVersion: reviewedVersion};
@@ -806,7 +894,7 @@ export class AgentTaskService {
               if (current.pauseRequested || this.stopping() || receiptGuard) {
                 state = {
                   ...state,
-                  status: current.cancelRequested ? 'cancelled' : 'paused',
+                  status: interruptionStatus(current, receiptGuard),
                   ...(receiptGuard ? {errorCode: receiptGuard} : {}),
                 };
                 await save();
@@ -832,7 +920,7 @@ export class AgentTaskService {
               if (current.pauseRequested || this.stopping() || guard) {
                 state = {
                   ...state,
-                  status: current.cancelRequested ? 'cancelled' : 'paused',
+                  status: interruptionStatus(current, guard),
                   ...(guard ? {errorCode: guard} : {}),
                 };
                 await save();
@@ -856,8 +944,8 @@ export class AgentTaskService {
             task.request.kind === 'document' &&
             step.kind === 'split' &&
             state.sourceSplit &&
-            !step.runId &&
-            step.attempt === 0
+            (!step.runId || step.sourceSplit?.outcome === 'review') &&
+            (step.attempt === 0 || step.sourceSplit)
           ) {
             if (!step.sourceSplit) {
               step = {
@@ -871,14 +959,20 @@ export class AgentTaskService {
               await save();
               continue;
             }
-            if (step.sourceSplit.outcome === 'review')
+            if (step.sourceSplit.outcome === 'review') {
+              await maintainRecipe(step);
               throw new OperationError('rejected', step.sourceSplit.reason);
+            }
             if (step.sourceSplit.outcome === 'rule') {
-              await this.actions.applySourceSplit(task, step);
+              const fallback = await this.actions.applySourceSplit(task, step);
               state = {
                 ...state,
                 steps: state.steps.map((s, i) =>
-                  i === index ? {...step, complete: true} : s,
+                  i !== index
+                    ? s
+                    : fallback
+                      ? {...step, sourceSplit: fallback}
+                      : {...step, complete: true},
                 ),
               };
               await save();
@@ -951,12 +1045,16 @@ export class AgentTaskService {
                     : member,
                 ),
               };
-              await save();
+              if (!(await reserveAttempt(task))) return;
               const results = await this.actions.generateTagGroup(
                 [...reserved.values()],
                 keys,
               );
+              const failedRun = results.find(
+                ({run}) => !run.proposals.length,
+              )?.run;
               if (
+                failedRun ||
                 results.length !== tagGroup.length ||
                 results.some(
                   ({run: generated}, i) =>
@@ -967,10 +1065,9 @@ export class AgentTaskService {
                 throw new OperationError(
                   'rejected',
                   safeCode(
-                    results.find(
-                      ({run: generated}) => !generated.proposals.length,
-                    )?.run.errorCode ?? 'proposal_generation_incomplete',
+                    failedRun?.errorCode ?? 'proposal_generation_incomplete',
                   ),
+                  tagValidationDetail(failedRun?.currentStep),
                 );
               unsentAttempt = undefined;
               // The next loop loads the saved runs and checks pause/manual state
@@ -987,7 +1084,7 @@ export class AgentTaskService {
               calls: state.calls + (task.request.kind === 'document' ? 1 : 0),
               steps: state.steps.map((s, i) => (i === index ? step : s)),
             };
-            await save(); // Reserve the attempt before calling the model.
+            if (!(await reserveAttempt(task))) return;
             run = await this.actions.generate(task, step, key);
             proposal = run.proposals[0];
             noRelation =
@@ -998,6 +1095,7 @@ export class AgentTaskService {
               throw new OperationError(
                 'rejected',
                 safeCode(run.errorCode ?? 'proposal_generation_incomplete'),
+                tagValidationDetail(run.currentStep),
               );
             unsentAttempt = undefined;
           }
@@ -1017,7 +1115,7 @@ export class AgentTaskService {
           if (task.pauseRequested || this.stopping()) {
             state = {
               ...state,
-              status: task.cancelRequested ? 'cancelled' : 'paused',
+              status: interruptionStatus(task),
             };
             await save();
             return;
@@ -1034,7 +1132,11 @@ export class AgentTaskService {
             proposal?.splitPayload &&
             proposal.status !== 'accepted'
           ) {
-            const tags = await this.actions.tagCallEstimate(proposal);
+            const tags = await this.actions.tagCallEstimate(
+              proposal,
+              step,
+              state.sourceSplit,
+            );
             if (state.calls + tags > task.request.maxModelCalls)
               throw new OperationError(
                 'rejected',
@@ -1052,13 +1154,43 @@ export class AgentTaskService {
         }
       } catch (error) {
         if (isAiDispatchWait(error)) {
+          const required =
+            error.code === AI_BUDGET_WAIT
+              ? this.priceGate?.requiredBudget?.()
+              : undefined;
           state = {
             ...(unsentAttempt ?? state),
             status: 'paused',
             errorCode: error.code,
+            ...(required ? {budgetRequiredNanoCny: required} : {}),
           };
           await save();
           return;
+        }
+        if (
+          error instanceof OperationError &&
+          error.code === 'recipe_boundary_mismatch'
+        ) {
+          const pending = state.steps.find((s) => !s.complete);
+          if (
+            pending?.kind === 'split' &&
+            pending.sourceSplit &&
+            pending.sourceSplit.outcome !== 'review'
+          ) {
+            const review = {
+              ...pending,
+              sourceSplit: {
+                ...pending.sourceSplit,
+                outcome: 'review' as const,
+                reason: error.code,
+              },
+            };
+            state = {
+              ...state,
+              steps: state.steps.map((s) => (s === pending ? review : s)),
+            };
+            await maintainRecipe(review);
+          }
         }
         state = {
           ...state,
@@ -1083,6 +1215,24 @@ export class AgentTaskService {
                 : undefined,
           ),
         };
+        const failedStep = state.steps.find((s) => !s.complete);
+        if (
+          failedStep &&
+          state.errorCode &&
+          retryableModelFailure(state.errorCode)
+        ) {
+          const detail =
+            error instanceof OperationError &&
+            error.field &&
+            /^[a-zA-Z0-9_.:,;-]{1,120}$/u.test(error.field)
+              ? error.field
+              : undefined;
+          state.lastModelFailure = {
+            stage: failedStep.kind,
+            code: state.errorCode,
+            ...(detail ? {detail} : {}),
+          };
+        }
         const retry = state.automaticRetry;
         const retryLimit =
           (await this.priceGate?.executionSettings?.())?.automaticRetryLimit ??
@@ -1218,6 +1368,7 @@ export class AgentTaskService {
           const settings = await this.priceGate?.executionSettings?.();
           if (
             !current?.state.automaticRetry?.notBefore ||
+            Date.parse(current.state.automaticRetry.notBefore) > Date.now() ||
             current.pauseRequested ||
             current.cancelRequested ||
             current.state.automaticRetry.used >
@@ -1229,8 +1380,16 @@ export class AgentTaskService {
         if (task?.request.kind === 'document' && task.request.budgetId) {
           if (!this.priceGate?.withBudget)
             throw new OperationError('rejected', 'ai_batch_budget_paused');
-          await this.priceGate.withBudget(task.request.budgetId, () =>
-            this.execute(taskId),
+          await this.priceGate.withBudget(
+            task.request.budgetId,
+            () => this.execute(taskId),
+            {
+              taskId,
+              ...(task.actorKind === 'automation' ? {ingestion: true} : {}),
+              automaticRetryAttempt: automaticRetry
+                ? (task.state.automaticRetry?.used ?? 0)
+                : 0,
+            },
           );
         } else await this.execute(taskId);
       })
@@ -1255,6 +1414,19 @@ export class AgentTaskService {
         task.actorId === authority.identity.id)
     );
   }
+}
+// Keep scheduled work resumable on shutdown. Explicit holds keep precedence.
+function interruptionStatus(task: AgentTask, guard?: string) {
+  if (task.cancelRequested) return 'cancelled';
+  if (
+    !task.pauseRequested &&
+    !guard &&
+    task.request.kind === 'document' &&
+    (task.actorKind === 'automation' ||
+      (task.request.budgetId && task.requestKey.startsWith('history-')))
+  )
+    return 'queued';
+  return 'paused';
 }
 function safeCode(value: unknown) {
   return typeof value === 'string' && /^[a-z][a-z0-9_]{0,119}$/u.test(value)
@@ -1290,6 +1462,12 @@ export function taskNeedsRestart(task: AgentTask): boolean {
   );
 }
 
+function tagValidationDetail(step?: string) {
+  return step
+    ?.match(/^标签校验失败：([a-zA-Z0-9_.:,;-]{1,160})$/u)?.[1]
+    ?.slice(0, 120);
+}
+
 function retryableModelFailure(code: string | undefined): boolean {
   return [
     'ai_provider_timeout',
@@ -1297,6 +1475,7 @@ function retryableModelFailure(code: string | undefined): boolean {
     'ai_provider_invalid_response',
     'ai_provider_invalid_envelope',
     'ai_provider_invalid_json',
+    'ai_provider_incomplete_response',
     'ai_provider_invalid_schema',
     'proposal_generation_incomplete',
   ].includes(code ?? '');

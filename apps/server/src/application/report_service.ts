@@ -25,7 +25,7 @@ import {
   type ReportState,
 } from './report_contract.js';
 import {renderReportMarkdown, validateReportState} from './report_content.js';
-import {selectReportSources} from './report_selection.js';
+import {freezeReportReading, selectReportSources} from './report_selection.js';
 
 export class ReportService {
   readonly #running = new Map<string, Promise<void>>();
@@ -130,14 +130,24 @@ export class ReportService {
       12000,
       Math.floor(90000 / Math.max(1, selected.sources.length)),
     );
+    const reviewLimit =
+      request.composition === 'collection'
+        ? 0
+        : Math.min(3600, Math.floor(12000 / selected.sources.length));
     for (const source of selected.sources) {
       const entry = frozen.entries.get(source.entryId);
       if (entry?.revision !== source.revision)
         throw new OperationError('conflict', 'report_sources_changed');
-      Object.assign(source, {
-        frozenText: Array.from(entry.value.body).slice(0, limit).join(''),
-        textTruncated: Array.from(entry.value.body).length > limit,
-      });
+      Object.assign(
+        source,
+        freezeReportReading(
+          entry,
+          source.handle,
+          request.topics.join(' ') || source.title,
+          limit,
+          reviewLimit,
+        ),
+      );
     }
     const state: ReportState = {
       request,
@@ -334,6 +344,18 @@ export class ReportService {
         ...new Set(item.story.points.flatMap((p) => p.sources)),
       ].sort((a, b) => a - b);
       const old = report.state.items[index];
+      const original = old?.edited ?? old?.draft;
+      // Keep verified quotations only when a human retains the same text and sources.
+      for (const point of item.story.points) {
+        delete point.quotes;
+        const previous = original?.points.find(
+          (p) =>
+            p.text === point.text &&
+            p.sources.length === point.sources.length &&
+            p.sources.every((id) => point.sources.includes(id)),
+        );
+        if (previous?.quotes) point.quotes = previous.quotes;
+      }
       if (old) {
         // Preserve original model wording and its source group when correcting.
         if (sources.some((id) => !old.group.sources.includes(id)))
@@ -542,6 +564,12 @@ export class ReportService {
                       title: source?.title ?? entry.value.titlePath,
                       text: source?.frozenText ?? entry.value.body,
                       textTruncated: source?.textTruncated ?? false,
+                      ...(source?.excerptStart
+                        ? {excerptStart: source.excerptStart}
+                        : {}),
+                      ...(source?.claimReview
+                        ? {claimReview: source.claimReview}
+                        : {}),
                       ...(source?.receivedDate
                         ? {receivedDate: source.receivedDate}
                         : {}),

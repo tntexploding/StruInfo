@@ -1,5 +1,12 @@
 import {randomUUID} from 'node:crypto';
-import {appendFile, lstat, readFile, writeFile} from 'node:fs/promises';
+import {
+  appendFile,
+  lstat,
+  readFile,
+  rename,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
 import {join} from 'node:path';
 import {z} from 'zod';
 import {modelUsageScope} from './model_usage_scope.js';
@@ -19,6 +26,8 @@ const budgetSchema = z
     limitCny: z.number().nonnegative().max(10000),
     paused: z.boolean(),
     offPeakOnly: z.boolean().default(false),
+    expiresAt: z.iso.datetime().optional(),
+    deferIndexUpgrade: z.boolean().optional(),
     inputCnyPerMillion: z.number().positive().max(1000),
     cachedInputCnyPerMillion: z.number().nonnegative().max(1000),
     outputCnyPerMillion: z.number().nonnegative().max(1000),
@@ -40,8 +49,11 @@ const reservationSchema = z.object({
   id: z.uuid(),
   at: z.iso.datetime(),
   batchId: z.string(),
+  embeddingBatchId: z.string().optional(),
   model: z.string(),
   stage: z.string().max(100),
+  taskId: z.uuid().optional(),
+  automaticRetryAttempt: z.number().int().nonnegative().optional(),
   reservedNanoCny: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
 });
 const settlementSchema = z.object({
@@ -97,50 +109,70 @@ export class LocalModelUsageJournal implements ModelUsageJournal {
       ? undefined
       : budgetSchema.parse(JSON.parse(source));
   }
-  public budgetStatus() {
+  public budgetStatus(embeddingBatchId?: string) {
     return this.lock(async () => {
       const budget = await this.readBudget();
       if (budget === undefined) return null;
       if (budget.workspaceId !== this.workspaceId)
         throw new AiBudgetWaitError();
-      const rows = (await this.records()).filter(
-        (r) => r.record.batchId === budget.batchId,
-      );
+      const ledger = await this.records();
+      const rows = ledger.filter((r) => r.record.batchId === budget.batchId);
       const chargedNanoCny = rows.reduce((n, r) => n + r.amount, 0);
+      const batchSpentCny =
+        embeddingBatchId === undefined
+          ? undefined
+          : ledger.reduce(
+              (n, r) =>
+                n +
+                (r.record.embeddingBatchId === embeddingBatchId ? r.amount : 0),
+              0,
+            ) / 1e9;
+      const held = rows.reduce((n, r) => n + (r.settled ? 0 : r.amount), 0);
       return {
         batchId: budget.batchId,
-        paused: budget.paused || this.failedPauseBatch === budget.batchId,
+        paused: this.paused(budget),
+        ...(budget.deferIndexUpgrade ? {deferIndexUpgrade: true} : {}),
         model: budget.model,
         limitCny: budget.limitCny,
         spentCny: chargedNanoCny / 1e9,
-        remainingCny: Math.max(0, budget.limitCny - chargedNanoCny / 1e9),
+        ...(batchSpentCny === undefined ? {} : {batchSpentCny}),
+        ...(held ? {reservedCny: held / 1e9} : {}),
+        remainingCny:
+          Math.max(0, Math.floor(budget.limitCny * 1e9) - chargedNanoCny) / 1e9,
+        ...(budget.offPeakOnly && this.peakTime() ? {priceBlocked: true} : {}),
       };
     });
   }
+  private paused(budget: Budget) {
+    return (
+      budget.paused ||
+      this.failedPauseBatch === budget.batchId ||
+      (budget.expiresAt !== undefined &&
+        this.clock().getTime() >= Date.parse(budget.expiresAt))
+    );
+  }
+  private peakTime() {
+    return aiPriceWindow(
+      {revision: 0, enabled: true},
+      'deepseek-responses-v1',
+      this.clock(),
+    ).blocked;
+  }
   public reserve(request: string): Promise<ModelUsageTicket | undefined> {
     return this.lock(async () => {
+      const scope = modelUsageScope.getStore();
       const budget = await this.readBudget();
       if (budget === undefined) {
-        if (modelUsageScope.getStore()) throw new AiBudgetWaitError();
+        if (scope) throw new AiBudgetWaitError();
         return undefined;
       }
       if (
         budget.workspaceId !== this.workspaceId ||
-        (!this.embedding &&
-          modelUsageScope.getStore() &&
-          modelUsageScope.getStore()?.batchId !== budget.batchId) ||
-        budget.paused ||
-        this.failedPauseBatch === budget.batchId
+        (!this.embedding && scope && scope.batchId !== budget.batchId) ||
+        this.paused(budget)
       )
         throw new AiBudgetWaitError();
-      if (
-        budget.offPeakOnly &&
-        aiPriceWindow(
-          {revision: 0, enabled: true},
-          'deepseek-responses-v1',
-          this.clock(),
-        ).blocked
-      )
+      if (budget.offPeakOnly && this.peakTime())
         throw new AiPriceWindowClosedError();
       const input = this.embedding
         ? z
@@ -169,8 +201,28 @@ export class LocalModelUsageJournal implements ModelUsageJournal {
       const used = records
         .filter((r) => r.record.batchId === budget.batchId)
         .reduce((sum, r) => sum + r.amount, 0);
-      if (used + reservedNanoCny > Math.floor(budget.limitCny * 1e9))
+      const scoped =
+        this.embedding && scope?.embeddingLimitCny !== undefined
+          ? scope
+          : undefined;
+      const batchUsed = scoped
+        ? records.reduce(
+            (sum, r) =>
+              sum +
+              (r.record.embeddingBatchId === scoped.batchId ? r.amount : 0),
+            0,
+          )
+        : 0;
+      if (
+        used + reservedNanoCny > Math.floor(budget.limitCny * 1e9) ||
+        (scoped &&
+          batchUsed + reservedNanoCny >
+            Math.floor((scoped.embeddingLimitCny ?? 0) * 1e9))
+      ) {
+        if (scope && (!this.embedding || scoped))
+          scope.requiredNanoCny = reservedNanoCny;
         throw new AiBudgetWaitError();
+      }
       const record: Reservation = {
         kind: 'reserved',
         id: randomUUID(),
@@ -178,11 +230,18 @@ export class LocalModelUsageJournal implements ModelUsageJournal {
         batchId: budget.batchId,
         model: budget.model,
         stage: 'text' in input ? input.text.format.name : 'embedding',
+        ...(scoped ? {embeddingBatchId: scoped.batchId} : {}),
+        ...(!this.embedding && scope?.taskId
+          ? {
+              taskId: scope.taskId,
+              automaticRetryAttempt: scope.automaticRetryAttempt ?? 0,
+            }
+          : {}),
         reservedNanoCny,
       };
       await this.append(record);
       if (!this.embedding)
-        await modelUsageScope.getStore()?.record?.({
+        await scope?.record?.({
           id: record.id,
           batchId: record.batchId,
           reservedNanoCny: record.reservedNanoCny,
@@ -280,24 +339,43 @@ export class LocalModelUsageJournal implements ModelUsageJournal {
           this.failedPauseBatch = undefined;
           return;
         }
-        const source = await safeRead(this.budgetPath, 16_384);
-        if (source === undefined) return;
-        const current = budgetSchema.parse(JSON.parse(source));
-        if (
-          current.workspaceId === this.workspaceId &&
-          current.batchId === ticket.record.batchId &&
-          !current.paused
-        ) {
-          this.failedPauseBatch = current.batchId;
-          await writeFile(
-            this.budgetPath,
-            JSON.stringify({...current, paused: true}) + '\n',
-            {encoding: 'utf8', mode: 0o600, flush: true},
-          );
-          this.failedPauseBatch = undefined;
-        }
+        await this.pauseCurrent(ticket.record.batchId);
       }
     });
+  }
+  public pauseBatch(batchId: string) {
+    return this.lock(() => this.pauseCurrent(batchId));
+  }
+  private async pauseCurrent(batchId: string) {
+    const current = await this.readBudget();
+    if (
+      this.embedding ||
+      current?.workspaceId !== this.workspaceId ||
+      current.batchId !== batchId ||
+      current.paused
+    )
+      return;
+    this.failedPauseBatch = batchId;
+    const temp = this.budgetPath + '.' + randomUUID() + '.tmp';
+    try {
+      await writeFile(temp, JSON.stringify({...current, paused: true}) + '\n', {
+        encoding: 'utf8',
+        mode: 0o600,
+        flag: 'wx',
+        flush: true,
+      });
+      const latest = await this.readBudget();
+      if (!latest || JSON.stringify(latest) !== JSON.stringify(current)) {
+        await unlink(temp);
+        this.failedPauseBatch = undefined;
+        return;
+      }
+      await rename(temp, this.budgetPath);
+      this.failedPauseBatch = undefined;
+    } catch (error) {
+      await unlink(temp).catch(() => undefined);
+      throw error;
+    }
   }
   private async records() {
     const text = await safeRead(this.journalPath, 32 * 1024 * 1024);

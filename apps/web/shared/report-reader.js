@@ -1,3 +1,4 @@
+import {claimQuotes} from './claim-quotes.js';
 import {escape as e, icon} from '../data.js';
 import {reports, attempt} from '../runtime/api.js';
 import {download} from '../runtime/documents.js';
@@ -31,7 +32,7 @@ export function showReportReader(
       const story = i.edited || i.draft;
       if (!story) return '';
       const handles = new Set(story.points.flatMap((p) => p.sources));
-      return `<section><h3>${e(story.title)}</h3>${story.points.map((p) => `<p>${e(p.text)} <small>${p.sources.map((n) => '[' + e(n) + ']').join(' ')}</small></p>`).join('')}${sources
+      return `<section><h3>${e(story.title)}</h3>${story.points.map((p) => `<p>${e(p.text)} <small>${p.sources.map((n) => '[' + e(n) + ']').join(' ')}</small></p>${claimQuotes(p.quotes, sources)}`).join('')}${sources
         .filter((source) => handles.has(source.handle))
         .map(citation)
         .join('')}</section>`;

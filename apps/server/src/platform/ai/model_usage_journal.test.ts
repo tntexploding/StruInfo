@@ -2,7 +2,10 @@ import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {afterEach, describe, expect, it, vi} from 'vitest';
-import {LocalModelUsageJournal} from './model_usage_journal.js';
+import {
+  LocalModelUsageJournal,
+  type ModelUsageBudget,
+} from './model_usage_journal.js';
 import {priceAwareFetch} from './price_aware_fetch.js';
 import {modelUsageScope} from './model_usage_scope.js';
 import type {TopicUsage} from '../../modules/entries/content_topics.js';
@@ -50,6 +53,66 @@ afterEach(async () => {
 });
 
 describe('bounded model usage journal', () => {
+  it('stops at the end of an authorization, including after restart', async () => {
+    const {root, budgetPath} = await fixture();
+    const expiresAt = '2030-01-01T00:00:00.000Z';
+    const budget = JSON.parse(
+      await readFile(budgetPath, 'utf8'),
+    ) as ModelUsageBudget;
+    await writeFile(
+      budgetPath,
+      JSON.stringify({...budget, expiresAt, deferIndexUpgrade: true}),
+    );
+    const after = new LocalModelUsageJournal(
+      root,
+      workspaceId,
+      () => new Date(expiresAt),
+    );
+    expect(await after.budgetStatus()).toMatchObject({
+      paused: true,
+      deferIndexUpgrade: true,
+    });
+    await expect(after.reserve(request)).rejects.toMatchObject({
+      code: 'ai_batch_budget_paused',
+    });
+  });
+  it('counts embedding reservations against both limits after restart', async () => {
+    const {root, budgetPath} = await fixture(0.012);
+    const make = () =>
+      new LocalModelUsageJournal(root, workspaceId, undefined, {
+        readBudget: async () => ({
+          ...(JSON.parse(
+            await readFile(budgetPath, 'utf8'),
+          ) as ModelUsageBudget),
+          batchId: 'embedding',
+        }),
+        pause: () => Promise.resolve(),
+      });
+    const reserve = (
+      batchId: string,
+      embeddingLimitCny: number,
+      text = 'embedding',
+    ) =>
+      modelUsageScope.run({batchId, embeddingLimitCny}, () =>
+        make().reserve(
+          JSON.stringify({model: 'synthetic-model', input: [text]}),
+        ),
+      );
+    const first = await reserve('one', 0.003);
+    expect(first?.record.embeddingBatchId).toBe('one');
+    await expect(reserve('one', 0.003)).rejects.toMatchObject({
+      code: 'ai_batch_budget_paused',
+    });
+    await reserve('two', 0.003);
+    const status = await make().budgetStatus('one');
+    expect(status?.batchSpentCny).toBe(
+      (first?.record.reservedNanoCny ?? 0) / 1e9,
+    );
+    expect(status?.spentCny).toBeGreaterThan(status?.batchSpentCny ?? 0);
+    await expect(reserve('three', 1, 'a'.repeat(14000))).rejects.toMatchObject({
+      code: 'ai_batch_budget_paused',
+    });
+  });
   it('requires the selected existing budget and reports one scoped reservation/settlement', async () => {
     const {store} = await fixture();
     const record = vi.fn<(usage: TopicUsage) => Promise<void>>(() =>
@@ -61,11 +124,20 @@ describe('bounded model usage journal', () => {
       ),
     ).rejects.toMatchObject({code: 'ai_batch_budget_paused'});
     await modelUsageScope.run(
-      {batchId: 'synthetic-pilot', record},
+      {
+        batchId: 'synthetic-pilot',
+        taskId: workspaceId,
+        automaticRetryAttempt: 1,
+        record,
+      },
       async () => {
         const ticket = await store.reserve(request);
         expect(ticket).toBeDefined();
         if (!ticket) throw new Error('ticket');
+        expect(ticket.record).toMatchObject({
+          taskId: workspaceId,
+          automaticRetryAttempt: 1,
+        });
         await store.settle(
           ticket,
           200,
@@ -134,6 +206,33 @@ describe('bounded model usage journal', () => {
     expect(text).not.toContain('Synthetic source');
     await store.settle(ticket, 200);
     expect(await readFile(journalPath, 'utf8')).toBe(text);
+  });
+  it('reports the required reservation, releases only settled money and closes only the matching budget', async () => {
+    const {store} = await fixture(0.009);
+    const scope: {batchId: string; requiredNanoCny?: number} = {
+      batchId: 'synthetic-pilot',
+    };
+    const first = await store.reserve(request);
+    if (!first) throw new Error('missing reservation');
+    await expect(
+      modelUsageScope.run(scope, () => store.reserve(request)),
+    ).rejects.toMatchObject({code: 'ai_batch_budget_paused'});
+    expect(scope.requiredNanoCny).toBe(first.record.reservedNanoCny);
+    await store.settle(
+      first,
+      200,
+      Buffer.from(
+        JSON.stringify({usage: {input_tokens: 10, output_tokens: 1}}),
+      ),
+    );
+    await store.pauseBatch('different-batch');
+    expect(await store.budgetStatus()).toMatchObject({paused: false});
+    expect(await store.reserve(request)).toBeDefined();
+    await store.pauseBatch(scope.batchId);
+    expect(await store.budgetStatus()).toMatchObject({paused: true});
+    await expect(store.reserve(request)).rejects.toMatchObject({
+      code: 'ai_batch_budget_paused',
+    });
   });
   it('serializes concurrent reservations and retains crash-time reservations after restart', async () => {
     const {root, store} = await fixture(0.009);

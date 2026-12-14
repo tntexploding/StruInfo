@@ -159,7 +159,7 @@ export const agentCommandSchemas = {
     .object({
       snapshotId: id,
       expectedVersion: z.number().int().min(0),
-      action: z.enum(['block', 'admit', 'reset']),
+      action: z.enum(['block', 'admit', 'reset', 'hold']),
       reason: z.string().trim().min(1).max(500),
     })
     .strict(),

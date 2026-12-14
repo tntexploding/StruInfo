@@ -18,6 +18,12 @@ import {
 import type {ExecutionAuthority} from './execution_authority.js';
 import type {AgentTask} from './agent_task_contract.js';
 
+interface DailyBudget {
+  batchId: string;
+  paused: boolean;
+  remainingCny: number;
+  model: string;
+}
 export class IngestionService {
   public constructor(
     private readonly workspaceId: string,
@@ -27,6 +33,7 @@ export class IngestionService {
     private readonly subscriptions: () => Promise<
       readonly {subscriptionId: string; isPrivate: boolean}[]
     >,
+    private readonly readBudget?: () => Promise<DailyBudget | null>,
   ) {}
 
   public async status(
@@ -34,10 +41,11 @@ export class IngestionService {
     query: IngestionStatusQuery = {limit: 50},
   ) {
     this.authorize(authority, false);
-    const [policy, items, summary] = await Promise.all([
+    const [policy, items, summary, budget] = await Promise.all([
       this.repository.policy(),
       this.repository.list(false, query.limit + 1, query.after, query.status),
       this.repository.summary?.(),
+      this.readBudget?.(),
     ]);
     const page = items.slice(0, query.limit);
     const last = page.at(-1);
@@ -68,6 +76,17 @@ export class IngestionService {
     return {
       policy,
       modelConfigured: Boolean(this.model()),
+      ...(this.readBudget
+        ? {
+            budget: budget
+              ? {
+                  paused: budget.paused,
+                  remainingCny: budget.remainingCny,
+                  matchesModel: budget.model === policy.settings.model,
+                }
+              : null,
+          }
+        : {}),
       ...(summary ? {summary} : {}),
       items: details,
       ...(items.length > query.limit && last
@@ -167,6 +186,8 @@ export class IngestionService {
     if (task.actorId !== INGESTION_ACTOR_ID || task.request.kind !== 'document')
       return 'ingestion_authority_invalid';
     const item = await this.repository.read(task.request.snapshotId);
+    if (this.readBudget && !task.request.budgetId)
+      return 'ingestion_budget_changed';
     if (!item || task.requestKey !== ingestionTaskKey(item.snapshotId))
       return 'ingestion_authority_invalid';
     if (!['pending', 'running'].includes(item.status))
@@ -200,9 +221,10 @@ export class IngestionService {
       const items = this.repository.dispatchCandidates
         ? await this.repository.dispatchCandidates(25)
         : await this.repository.list(true, 25);
+      const budget = items.length ? await this.readBudget?.() : undefined;
       for (const item of items) {
         try {
-          await this.advance(item);
+          await this.advance(item, budget);
         } catch (error) {
           const current = await this.repository.read(item.snapshotId);
           if (current && ['pending', 'running'].includes(current.status))
@@ -219,7 +241,15 @@ export class IngestionService {
       }
     });
   }
-  private async advance(item: IngestionItem) {
+  private async advance(item: IngestionItem, budget?: DailyBudget | null) {
+    const available =
+      budget === undefined ||
+      Boolean(
+        budget &&
+        !budget.paused &&
+        budget.model === item.policy.settings.model &&
+        budget.remainingCny > 0,
+      );
     const current = await this.repository.policy();
     const ready =
       current.settings.enabled &&
@@ -249,8 +279,28 @@ export class IngestionService {
             task.state.errorCode ?? '',
           ) ||
             (task.state.status === 'paused' &&
+              task.state.errorCode !== 'ai_batch_budget_paused' &&
               task.state.automaticRetry?.notBefore)) &&
           !task.pauseRequested
+        )
+          return;
+        if (
+          budget &&
+          task.request.kind === 'document' &&
+          task.request.budgetId !== budget.batchId
+        )
+          throw new OperationError('conflict', 'ingestion_budget_changed');
+        const waiting =
+          task.state.status === 'paused' &&
+          task.state.errorCode === 'ai_batch_budget_paused';
+        if (
+          !task.pauseRequested &&
+          (waiting || ['running', 'queued'].includes(task.state.status)) &&
+          (!available ||
+            (waiting &&
+              budget &&
+              Math.floor(budget.remainingCny * 1e9) <
+                (task.state.budgetRequiredNanoCny ?? 1)))
         )
           return;
         const blocked = await this.guard(task);
@@ -262,6 +312,7 @@ export class IngestionService {
           !blocked &&
           (!task.pauseRequested || item.status === 'pending') &&
           (item.status === 'pending' ||
+            waiting ||
             ['queued', 'running'].includes(task.state.status) ||
             [
               'ingestion_paused',
@@ -303,7 +354,7 @@ export class IngestionService {
       !ingestionScopeMatches(current.settings, item.origin)
     )
       throw new OperationError('conflict', 'ingestion_scope_removed');
-    if (!ready) return;
+    if (!ready || !available) return;
     if (item.policy.settings.model !== current.settings.model)
       throw new OperationError('conflict', 'ingestion_model_changed');
     if (

@@ -170,7 +170,9 @@ describe.skipIf(!port)('P1 disposable PostgreSQL publication', () => {
     for (const pool of pools.toReversed()) await pool.end();
   });
 
-  async function fixture() {
+  async function fixture(
+    markdown = '# Synthetic guide\n\nConfirmed alpha knowledge.\n',
+  ) {
     const w = randomUUID(),
       repo = createPostgresRepositories(runtime);
     await repo.processingRuns.createRun({
@@ -289,7 +291,7 @@ describe.skipIf(!port)('P1 disposable PostgreSQL publication', () => {
     const imported = await capture.importText(owner, {
       requestKey: 'p1',
       title: 'P1 synthetic guide',
-      markdown: '# Synthetic guide\n\nConfirmed alpha knowledge.\n',
+      markdown,
     });
     const snapshotId = imported.snapshotId;
     const sourceSplit = new SourceSplitService({
@@ -444,8 +446,10 @@ describe.skipIf(!port)('P1 disposable PostgreSQL publication', () => {
     ).toHaveLength(1);
   });
 
-  it('unified tags persist once and feed vocabulary, published search and manual editing', async () => {
-    const f = await fixture();
+  it('keeps a local tag searchable and editable without adding a dictionary definition', async () => {
+    const f = await fixture(
+      '# Synthetic guide\n\nConfirmed alpha knowledge.\n\nBeacon is a dialogue model.\n',
+    );
     const entry = required((await f.prepare()).entries[0]);
     const vocabulary = await loadAnnotationVocabulary(
       f.w,
@@ -456,21 +460,35 @@ describe.skipIf(!port)('P1 disposable PostgreSQL publication', () => {
       vocabulary.dimensions.find((d) => d.role === 'issue'),
     );
     const quote = 'Confirmed alpha knowledge.';
+    const ref =
+      'D' +
+      String(
+        vocabulary.dimensions.filter((d) => d.enabled).indexOf(dimension) + 1,
+      );
+    const passages = annotationModelSubject(entry).passages;
     const decoded = decodeAnnotationResponse(
       {
         status: 'complete',
         note: '',
         labels: [
           {
-            dimensionId: dimension.id,
-            termId: null,
+            ref,
             label: 'Alpha knowledge',
             meaning: 'Synthetic alpha subject',
             wording: 'alpha knowledge',
             primary: true,
+            evidenceId: required(passages.find((p) => p.text.includes(quote)))
+              .id,
+          },
+          {
+            ref,
+            label: 'Beacon',
+            meaning: 'dialogue model',
+            wording: '',
+            primary: false,
             evidenceId: required(
-              annotationModelSubject(entry).passages.find((p) =>
-                p.text.includes(quote),
+              passages.find((p) =>
+                p.text.includes('Beacon is a dialogue model.'),
               ),
             ).id,
           },
@@ -508,7 +526,21 @@ describe.skipIf(!port)('P1 disposable PostgreSQL publication', () => {
       preferences,
       f.repo.informationEntries,
     );
-    expect(catalog.terms).toEqual(decoded.labels.map((l) => l.term));
+    expect(catalog.terms).toEqual([required(decoded.labels[1]).term]);
+    expect(decoded.labels).toMatchObject([
+      {term: {label: 'Alpha knowledge', meaning: ''}},
+      {term: {label: 'Beacon', meaning: 'dialogue model'}, definesTerm: true},
+    ]);
+    const filters = await f
+      .commands(f.owner)
+      .execute('annotation_vocabulary', {view: 'filters'});
+    expect(filters).toHaveProperty(
+      'vocabulary.terms',
+      expect.arrayContaining([
+        {...required(decoded.labels[0]).term, meaning: ''},
+        {...required(decoded.labels[1]).term, meaning: ''},
+      ]),
+    );
     expect(
       (await preferences.load(f.w)).annotationVocabulary?.terms ?? [],
     ).toEqual([]);
@@ -518,7 +550,7 @@ describe.skipIf(!port)('P1 disposable PostgreSQL publication', () => {
       textFields: ['tags'],
       includePrivate: false,
       limit: 20,
-      annotationFilter: {termIds: [required(catalog.terms[0]).id]},
+      annotationFilter: {termIds: [required(decoded.labels[0]).term.id]},
     });
     expect(found.totalCount).toBe(1);
     const label = required(decoded.labels[0]);
@@ -626,8 +658,13 @@ describe.skipIf(!port)('P1 disposable PostgreSQL publication', () => {
           note: '',
           labels: [
             {
-              dimensionId: dimension.id,
-              termId: null,
+              ref:
+                'D' +
+                String(
+                  vocabulary.dimensions
+                    .filter((d) => d.enabled)
+                    .indexOf(dimension) + 1,
+                ),
               label: 'Knowledge',
               meaning: 'Synthetic subject',
               wording: 'knowledge',

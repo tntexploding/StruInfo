@@ -19,6 +19,23 @@ const RESOURCE_ID = '22222222-2222-4222-8222-222222222222';
 const SNAPSHOT_ID = '33333333-3333-4333-8333-333333333333';
 
 describe('complete InformationEntry search', () => {
+  it('keeps the unabridged text searchable only by explicit field selection', () => {
+    const row = currentEntry('00000000-0000-4000-8000-000000000001', {
+      body: '# Digest and side story\n\n# Today’s links\n\n- [Research](#one)\n- [Side story](#two)\n\n# Research ( permalink )\n\nWe observe superconductivity.\n\n## Copyright\n\nUnrelatedcatalogue',
+      titlePath: 'Research',
+      contentKeywords: [],
+    });
+    const find = (text: string, textFields?: string[]) => {
+      const request = decodeEntrySearchBody({text, textFields});
+      if (!request) throw new Error('invalid fixture');
+      return searchCurrentInformationEntries([row], request).items.length;
+    };
+    expect(find('unrelatedcatalogue')).toBe(0);
+    expect(find('side story', ['body'])).toBe(0);
+    expect(find('superconductivity')).toBe(1);
+    expect(find('side story', ['original'])).toBe(1);
+    expect(find('unrelatedcatalogue', ['title', 'original', 'tags'])).toBe(1);
+  });
   it('does not reward a weaker vector result for having no lexical match', () => {
     const relevant = currentEntry('00000000-0000-4000-8000-000000000001', {
       titlePath: 'Needle',

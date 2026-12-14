@@ -167,7 +167,17 @@ export class DocumentIntakeService {
           const current = await this.record(root);
           if ((current?.version ?? 0) !== item.expectedVersion)
             throw new OperationError('conflict', 'stale_intake_version');
-          if (action !== 'accept' || !current?.value.receipt)
+          const resolvingPublishedHold =
+            action === 'reject' &&
+            current?.value.receipt === 'pending' &&
+            current.value.decision === 'held' &&
+            current.value.origin === 'manual' &&
+            current.value.publication?.confirmedAt &&
+            !current.value.publication.draft;
+          if (
+            !resolvingPublishedHold &&
+            (action !== 'accept' || !current?.value.receipt)
+          )
             await this.deps.assertBodyChangeAllowed(
               current ? intakeSnapshotIds(current) : [root],
             );
@@ -199,6 +209,7 @@ export class DocumentIntakeService {
             delete value.policy;
             delete value.model;
           }
+          if (resolvingPublishedHold) value.decision = 'blocked';
           if (action === 'accept') {
             value.decision = 'admitted';
             value.origin = 'manual';
@@ -237,7 +248,7 @@ export class DocumentIntakeService {
   public async control(
     snapshotId: string,
     expectedVersion: number,
-    action: 'block' | 'admit' | 'reset',
+    action: 'block' | 'admit' | 'reset' | 'hold',
     reason: string,
   ) {
     assertOperationVersion(expectedVersion, 'expectedVersion', 0);
@@ -245,6 +256,32 @@ export class DocumentIntakeService {
     const root = record?.snapshotId ?? snapshotId;
     if ((record?.version ?? 0) !== expectedVersion)
       throw new OperationError('conflict', 'stale_intake_version');
+    if (action === 'hold') {
+      const value = record?.value;
+      if (
+        value?.origin !== 'model' ||
+        value.receiptOrigin !== 'model' ||
+        value.decision !== 'admitted' ||
+        value.receipt !== 'accepted' ||
+        value.publication?.origin !== 'internal_ai' ||
+        !value.publication.confirmedAt ||
+        value.publication.draft
+      )
+        throw new OperationError('conflict', 'intake_not_auto_published');
+      const held: IntakeRecordValue = {
+        ...value,
+        receipt: 'pending',
+        decision: 'held',
+        origin: 'manual',
+        reason,
+      };
+      delete held.receiptOrigin;
+      delete held.receiptTaskId;
+      delete held.manualReviewNote;
+      if (!(await this.deps.repository.save(root, expectedVersion, held)))
+        throw new OperationError('conflict', 'stale_intake_version');
+      return this.deps.repository.read(root);
+    }
     const value: IntakeRecordValue = {
       ...(record?.value ?? pending),
       decision:

@@ -186,6 +186,61 @@ describe('public source history reader', () => {
       '2023-12-02T00:00:00.000Z',
     );
   });
+  it('holds a historical article when its declared reading block cannot be verified', async () => {
+    const head =
+      '<head><link rel="canonical" href="/article"><meta property="og:title" content="C++ in practice"></head>';
+    const block = (path: string, heading: string) =>
+      '<section data-permalink-context="' +
+      path +
+      '"><h2>' +
+      heading +
+      '</h2><p>A complete public article with enough reading text for capture.</p></section>';
+    const correct = block('/article', 'C++ in practice');
+    const item = {
+      id: 'permalink-article',
+      subscriptionId: 'sample-site',
+      url: 'https://example.invalid/article',
+      title: 'C++ in practice',
+      access: 'public' as const,
+    };
+    const read = (body: string) =>
+      reader(
+        vi
+          .fn<typeof fetch>()
+          .mockResolvedValue(response(head + body, 'text/html')),
+      ).article(item);
+    const result = await read(correct + '<p>Newsletter recommendation.</p>');
+    expect(result.document.canonicalUri).toBe(item.url);
+    expect(new TextDecoder().decode(result.document.rawSourceBytes)).toContain(
+      'Newsletter recommendation.',
+    );
+    expect(new TextDecoder().decode(result.document.sourceUtf8)).not.toContain(
+      'Newsletter recommendation.',
+    );
+    for (const ambiguous of [
+      correct + correct,
+      block('/other', item.title),
+      block('/article', 'C# in practice'),
+      correct.replace(/<p>.*?<\/p>/u, '<p>&nbsp;<br></p>'),
+      correct.replace('<p>', '<p><span hidden>').replace('</p>', '</span></p>'),
+      correct.replace('<p>', '<aside><p>').replace('</p>', '</p></aside>'),
+    ])
+      await expect(read(ambiguous)).rejects.toThrow(
+        'history_article_identity_unverified',
+      );
+    const differentPage = reader(
+      vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(response(head + correct, 'text/html')),
+    );
+    await expect(
+      differentPage.article({
+        ...item,
+        url: 'https://example.invalid/different-article',
+      }),
+    ).rejects.toThrow('history_article_identity_unverified');
+  });
+
   it('reads an explicit visible publication label without using update or body dates', () => {
     expect(
       articleMetadata('<div>发布日期：<a href="/edit">2022/3/4</a></div>', BASE)

@@ -49,7 +49,7 @@
    <label class="sample-field"><span>搜索方式</span><select name="retrievalMode"><option value="hybrid">综合搜索</option><option value="lexical">文字搜索</option><option value="semantic">内容相似</option></select></label>
    <details class="nested-options" id="matching-details"><summary>文字匹配<span data-icon="chevron"></span></summary><div class="filter-fields">
     <label class="sample-field"><span>匹配方式</span><select name="textMode"><option value="substring">包含文字</option><option value="exact">精确一致</option><option value="fuzzy">近似匹配</option></select></label>
-    <fieldset class="inline-checks"><legend>搜索字段</legend><label><input type="checkbox" name="textFields" value="title" checked>标题</label><label><input type="checkbox" name="textFields" value="body" checked>正文</label><label><input type="checkbox" name="textFields" value="tags" checked>标签</label></fieldset>
+    <fieldset class="inline-checks"><legend>搜索字段</legend><label><input type="checkbox" name="textFields" value="title" checked>标题</label><label><input type="checkbox" name="textFields" value="body" checked>正文</label><label><input type="checkbox" name="textFields" value="tags" checked>标签</label><label><input type="checkbox" name="textFields" value="original">全文（含附栏）</label></fieldset>
    </div></details>
   </div>
   <label class="sample-field" id="web-query-field" hidden><span>公开搜索词</span><input id="web-query" name="webQuery" maxlength="128" placeholder="输入用于联网的关键词"><small>库内筛选只对库内资料生效。</small></label>

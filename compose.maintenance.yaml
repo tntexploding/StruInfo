@@ -1,7 +1,7 @@
 name: struinfo
 
 x-struinfo-maintenance: &struinfo-maintenance
-  image: ${STRUIINFO_IMAGE:-struinfo:0.5.1}
+  image: ${STRUIINFO_IMAGE:-struinfo:0.5.2}
   init: true
   read_only: true
   cap_drop:

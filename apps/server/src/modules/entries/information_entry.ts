@@ -766,18 +766,30 @@ function normalizeFixedOrOther<Keyword extends string>(
   return Object.freeze({keyword, customName: normalizedCustomName});
 }
 
+const ENTRY_TITLE_LIMIT = 200;
+
+function titleControl(character: string) {
+  const code = character.charCodeAt(0);
+  return code <= 0x1f || code === 0x7f;
+}
+
+export function generatedEntryTitle(value: string): string {
+  const clean = Array.from(value.normalize('NFC'), (c) =>
+    titleControl(c) ? ' ' : c,
+  ).join('');
+  return Array.from(clean.trim())
+    .slice(0, ENTRY_TITLE_LIMIT)
+    .join('')
+    .trimEnd();
+}
+
 function normalizeSplitTitle(value: string): string | undefined {
   if (typeof value !== 'string') return undefined;
   const normalized = value.trim().normalize('NFC');
   if (
     normalized.length === 0 ||
-    Array.from(normalized).length > 200 ||
-    Array.from(normalized).some((character) => {
-      const codePoint = character.codePointAt(0);
-      return (
-        codePoint !== undefined && (codePoint <= 0x1f || codePoint === 0x7f)
-      );
-    })
+    Array.from(normalized).length > ENTRY_TITLE_LIMIT ||
+    Array.from(normalized).some(titleControl)
   ) {
     return undefined;
   }
@@ -790,7 +802,5 @@ export function deriveInformationEntryTitlePath(body: string): string {
     .map((candidate) => candidate.trim())
     .find((candidate) => candidate !== '');
   if (line === undefined) return '';
-  return Array.from(line.replace(/^#{1,6}\s+/u, ''))
-    .slice(0, 200)
-    .join('');
+  return generatedEntryTitle(line.replace(/^#{1,6}\s+/u, ''));
 }

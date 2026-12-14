@@ -363,6 +363,57 @@ describe('bounded Agent tasks', () => {
     expect(bounded.request).toMatchObject({maxEntries: 20});
     await f.done(bounded.taskId);
   });
+  it('routes a rejected rule to the default model and pauses a bad proposal before writing', async () => {
+    const f = fixture();
+    f.actions.freezeSourceSplit.mockResolvedValue({
+      engine: SOURCE_SPLIT_ENGINE,
+      catalogRevision: 1,
+      recipes: [],
+    });
+    f.actions.decideSourceSplit.mockResolvedValue({
+      outcome: 'rule',
+      reason: 'recipe_ready',
+    });
+    f.actions.applySourceSplit.mockResolvedValue({
+      outcome: 'ai',
+      reason: 'recipe_coverage_invalid',
+    });
+    const generate = requireOperationValue(
+      f.actions.generate.getMockImplementation(),
+    );
+    f.actions.generate.mockImplementationOnce(async (task, step) => {
+      const run = await generate(task, step);
+      return {
+        ...run,
+        proposals: run.proposals.map((p) => ({
+          ...p,
+          splitPayload: {entries: []},
+        })),
+      } as unknown as ProcessingRun;
+    });
+    f.actions.tagCallEstimate.mockRejectedValueOnce(
+      new OperationError('rejected', 'recipe_boundary_mismatch'),
+    );
+    const task = await f.service.start(owner, 'synthetic-mismatch', {
+      kind: 'document',
+      snapshotId: S,
+      maxEntries: 4,
+      maxModelCalls: 4,
+    });
+    const result = await f.done(task.taskId);
+    expect(result.state).toMatchObject({
+      status: 'paused',
+      calls: 1,
+      errorCode: 'recipe_boundary_mismatch',
+    });
+    expect(
+      result.state.steps.find((s) => s.kind === 'split')?.sourceSplit?.outcome,
+    ).toBe('review');
+    expect(f.actions.applySourceSplit).toHaveBeenCalledOnce();
+    expect(f.actions.generate).toHaveBeenCalledOnce();
+    expect(f.actions.accept).not.toHaveBeenCalled();
+    expect(f.actions.publish).not.toHaveBeenCalled();
+  });
   it.each(['rule', 'review', 'ai'] as const)(
     'freezes source rules and handles %s without losing task gates or budgets',
     async (outcome) => {
@@ -696,6 +747,7 @@ describe('bounded Agent tasks', () => {
     const f = fixture(undefined, {
       check: () => Promise.resolve(),
       canResume: () => true,
+      requiredBudget: () => 8_000_000,
     });
     f.actions.generate.mockImplementationOnce(async (_task, step) => {
       await Promise.resolve();
@@ -718,6 +770,7 @@ describe('bounded Agent tasks', () => {
       status: 'paused',
       calls: 0,
       errorCode: AI_BUDGET_WAIT,
+      budgetRequiredNanoCny: 8_000_000,
       steps: [{attempt: 0, complete: false}],
     });
     await vi.waitFor(async () => {
@@ -1553,6 +1606,97 @@ describe('owner configured document execution', () => {
     maxEntries: 4,
     maxRelations: 0,
   };
+  it('resumes drained daily work with its own budget and original progress', async () => {
+    const auto = ExecutionAuthority.automation(W, 'new-materials-policy');
+    const price = {
+      ...gate(1, 1),
+      currentBudgetId: (daily: boolean) =>
+        Promise.resolve(daily ? 'daily' : 'old'),
+      withBudget: vi.fn(
+        async (
+          id: string,
+          run: () => Promise<void>,
+          meta: {ingestion?: boolean},
+        ) => {
+          expect(id).toBe('daily');
+          expect(meta.ingestion).toBe(true);
+          await run();
+        },
+      ),
+    };
+    const guard = () => Promise.resolve(undefined);
+    const f = fixture(guard, price);
+    f.actions.guard.mockImplementationOnce(() => {
+      f.service.stop();
+      return Promise.resolve(undefined);
+    });
+    const task = await f.service.start(auto, 'ingest-test', document);
+    await vi.waitFor(() => {
+      expect(f.actions.guard).toHaveBeenCalled();
+    });
+    await f.service.drain();
+    const saved = requireOperationValue(f.rows.get(task.taskId));
+    expect(saved.state).toMatchObject({status: 'queued', calls: 0});
+    const next = new AgentTaskService(
+      W,
+      f.repository,
+      f.actions as unknown as AgentTaskActions,
+      guard,
+      price,
+    );
+    await next.control(auto, saved.taskId, saved.version, 'resume');
+    expect((await f.done(saved.taskId)).state.status).toBe('succeeded');
+    expect(f.actions.publish).toHaveBeenCalledOnce();
+    await next.drain();
+  });
+  it('keeps a history task queued on drain and charges the interrupted retry to the same budget', async () => {
+    const attempts: number[] = [];
+    const price = {
+      ...gate(1, 1),
+      withBudget: (
+        id: string,
+        run: () => Promise<void>,
+        meta: {automaticRetryAttempt: number},
+      ) => {
+        expect(id).toBe('pilot-all');
+        attempts.push(meta.automaticRetryAttempt);
+        return run();
+      },
+    };
+    const f = fixture(undefined, price);
+    f.actions.guard.mockImplementationOnce(() => {
+      f.service.stop();
+      return Promise.resolve(undefined);
+    });
+    const task = await f.service.start(owner, 'history-pilot', {
+      ...document,
+      budgetId: 'pilot-all',
+    });
+    await vi.waitFor(() => {
+      expect(f.actions.guard).toHaveBeenCalled();
+    });
+    await f.service.drain();
+    const queued = requireOperationValue(f.rows.get(task.taskId));
+    expect(queued.state).toMatchObject({status: 'queued', calls: 0});
+    queued.state.automaticRetry = {
+      limit: 1,
+      used: 1,
+      notBefore: new Date(Date.now() - 1000).toISOString(),
+    };
+    const next = new AgentTaskService(
+      W,
+      f.repository,
+      f.actions as unknown as AgentTaskActions,
+      undefined,
+      price,
+    );
+    await next.control(owner, task.taskId, queued.version, 'recover');
+    await f.done(task.taskId);
+    expect(f.rows.get(task.taskId)?.state.status).toBe('succeeded');
+    expect(attempts).toEqual([0, 1]);
+    expect(f.actions.publish).toHaveBeenCalledOnce();
+    await next.drain();
+  });
   it('runs independent documents up to configured concurrency', async () => {
     const f = fixture(undefined, gate(2, 0));
     const release: (() => void)[] = [];

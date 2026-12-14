@@ -3,6 +3,7 @@ import {MAXIMUM_AI_SPLIT_ENTRIES} from '../processing/ai_split_proposal.js';
 
 export const sourceSplitRoutingSchema = z
   .object({
+    autoCalibrate: z.boolean().optional(),
     samplesPerFormat: z.number().int().min(2).max(12).default(3),
     sampleLimit: z.number().int().min(2).max(96).default(24),
     minimumScore: z.number().min(1).max(100).default(80),

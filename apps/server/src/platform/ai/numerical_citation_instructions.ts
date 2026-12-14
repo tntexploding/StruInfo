@@ -1,0 +1,5 @@
+export const numericalCitationInstructions =
+  'Check every numerical statement against the original text in both directions. Verify the number, its subject, denominator, units and period. Preserve any comparison baseline, adjustment or exception that changes its meaning. A saved claim is a draft interpretation. Use the source to correct or narrow it. When ambiguity remains, quote a short exact source sentence with its scope, or omit the figure. Apply the same check to the headline, answer and supporting points.';
+
+export const reviewPassageInstructions =
+  'When present, claimReview contains prior claims and original passages from the same source, including adjacent definitions and linked notes. For each numerical point from a marked source, return the exact refs used from the reading text or claimReview in quoteRefs. If a passage only gives a heading or a pronoun, include the passage identifying its subject. Cite only material needed for that statement and also give the source handle. Use [] for a qualitative point or an unmarked source. An excerpt boundary cannot establish that a fact or formula is absent.';

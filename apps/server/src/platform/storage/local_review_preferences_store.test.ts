@@ -58,6 +58,42 @@ describe('LocalReviewPreferencesStore', () => {
     expect((await store.load(WORKSPACE_A)).quickTags).toEqual(['keep']);
   });
 
+  it('waits for a replacement before reading a temporarily missing bind-mount path', async () => {
+    const {store} = createStore();
+    await store.save(WORKSPACE_A, ['before']);
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      enter = resolve;
+    });
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const rename = filesystem.rename;
+    const inspect = filesystem.lstat;
+    let replacing = false;
+    vi.spyOn(filesystem, 'rename').mockImplementationOnce(async (from, to) => {
+      replacing = true;
+      enter();
+      await blocked;
+      await rename(from, to);
+      replacing = false;
+    });
+    vi.spyOn(filesystem, 'lstat').mockImplementationOnce(async (path) => {
+      if (replacing)
+        throw Object.assign(new Error('missing during rename'), {
+          code: 'ENOENT',
+        });
+      return inspect(path);
+    });
+    const saving = store.save(WORKSPACE_A, ['after']);
+    await entered;
+    const reading = store.load(WORKSPACE_A);
+    release();
+    await saving;
+    expect((await reading).quickTags).toEqual(['after']);
+  });
+
   it('rejects reads during restore without waiting for its database callback', async () => {
     const {store} = createStore();
     const before = await store.save(WORKSPACE_A, ['before']);

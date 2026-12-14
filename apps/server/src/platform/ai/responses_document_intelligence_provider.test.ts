@@ -34,6 +34,36 @@ const response = (value: unknown) =>
 describe.each(['openai-responses-v1', 'deepseek-responses-v1'] as const)(
   '%s shared processing instructions',
   (providerKey) => {
+    it('points review to the body of a mixed issue and retains blocked decisions', async () => {
+      const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
+        response(
+          observed({
+            completeness: 'complete',
+            contentKind: 'event_notice',
+            decision: 'hold',
+            reason: 'Registration.',
+          }),
+        ),
+      );
+      const provider = new ResponsesDocumentIntelligenceProvider(
+        {...config, providerKey},
+        fetcher,
+      );
+      const column =
+        '## Topic A\n- [Measurement](https://example.invalid/a) reached 32.\n## Topic B\n- [Trial](https://example.invalid/b) lasted two days.';
+      const result = await provider.reviewIntake({
+        text:
+          '# Invite\nRegister now.\n# Science\n' +
+          column +
+          '\n# Tools\n' +
+          column,
+        preparation: 'received',
+        policy: intakePolicySchema.parse({blockedKinds: ['event_notice']}),
+      });
+      expect(fetcher.mock.calls[0]?.[1]?.body).toContain('editorialSections');
+      expect(result.decision).toBe('hold');
+      expect(result.reason).toContain('独立栏目');
+    });
     it('reviews concise news as complete events without long-form or tagging requirements', async () => {
       const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
         response(
@@ -127,6 +157,51 @@ describe.each(['openai-responses-v1', 'deepseek-responses-v1'] as const)(
   },
 );
 describe('closed document intelligence adapter', () => {
+  it('classifies vacancies under the saved promotion policy and holds conflicting source evidence', async () => {
+    const vacancy =
+      '# We’re looking for a writer\n\n## Key responsibilities\n\nDocument the synthetic instruments.\n\n## How to apply\n\nSend your application.';
+    const review = async (
+      text: string,
+      contentKind: string,
+      blocked: boolean,
+    ) =>
+      new ResponsesDocumentIntelligenceProvider(config, () =>
+        Promise.resolve(
+          response(
+            observed({
+              completeness: 'complete',
+              contentKind,
+              decision: 'admit',
+              reason: '观察到的主要用途。',
+            }),
+          ),
+        ),
+      ).reviewIntake({
+        text,
+        preparation: 'received',
+        policy: intakePolicySchema.parse({
+          blockedKinds: blocked ? ['promotion'] : [],
+        }),
+      });
+    expect(await review(vacancy, 'recruitment', true)).toMatchObject({
+      contentKind: 'promotion',
+      decision: 'hold',
+    });
+    expect(await review(vacancy, 'recruitment', false)).toMatchObject({
+      contentKind: 'promotion',
+      decision: 'admit',
+    });
+    const conflict = await review(vacancy, 'other', true);
+    expect(conflict.decision).toBe('hold');
+    expect(conflict.reason).toContain('与模型分类冲突');
+    const tutorial =
+      '# How our new instrument measures airflow\n\nThe calibration offsets come from three independent readings.\n\n' +
+      vacancy;
+    expect(await review(tutorial, 'article', true)).toMatchObject({
+      contentKind: 'article',
+      decision: 'admit',
+    });
+  });
   it('returns only an editable bounded recipe and refuses executable fields', async () => {
     const draft = {
       name: '合成周刊方案',
@@ -190,7 +265,10 @@ describe('closed document intelligence adapter', () => {
     );
     await expect(
       provider.suggestSplitRecipe({text: 'Synthetic sample.'}),
-    ).rejects.toMatchObject({code: 'ai_provider_invalid_response'});
+    ).rejects.toMatchObject({
+      code: 'ai_provider_invalid_schema',
+      field: 'settings:unrecognized_keys',
+    });
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
   it('applies actual policy instead of accepting an invented model restriction', async () => {
@@ -427,7 +505,7 @@ it.each([
       excludedTopics: input.policy.excludedTopics,
     });
     expect(JSON.parse(request.input)).not.toHaveProperty('policy');
-    expect(request.text.format.name).toBe('document_intake_v13');
+    expect(request.text.format.name).toBe('document_intake_v15');
     expect(request.instructions).toContain('news roundup');
     expect(request.instructions).toContain('feed teaser');
   },

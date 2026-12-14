@@ -13,11 +13,24 @@ import type {
 } from '../modules/subscriptions/source_history.js';
 import {
   historyIdentity,
+  historyIndexDocuments,
+  hasIndexBudget,
   historyUrl,
 } from '../modules/subscriptions/source_history.js';
 import {OperationError} from './operation_error.js';
 import {
+  AI_BUDGET_WAIT,
+  isAiDispatchWait,
+} from '../modules/processing/ai_price_policy.js';
+import {
+  reconcileSourceHistory,
+  type PublicHistoryReceipt,
+} from './source_history_reconciliation.js';
+import {
   advanceHistoryTasks,
+  currentHistoryJob,
+  historyGate,
+  historyGroupIds,
   pauseHistoryTasks,
   type HistoryTaskPorts,
 } from './source_history_processing.js';
@@ -50,7 +63,14 @@ const selection = z
   .refine(ordered);
 export const historySchemas = {
   history_items: z
-    .object({sessionId: z.uuid(), offset: z.number().int().min(0).default(0)})
+    .object({
+      sessionId: z.uuid(),
+      offset: z.number().int().min(0).default(0),
+      view: z.literal('directory').optional(),
+      subscriptionId: z.uuid().optional(),
+      limit: z.number().int().min(1).max(500).optional(),
+      filter: z.enum(['all', 'attention', 'excluded', 'held']).optional(),
+    })
     .strict(),
   history_status: z.object({sessionId: z.uuid().optional()}).strict(),
   history_run: z.discriminatedUnion('action', [
@@ -60,6 +80,14 @@ export const historySchemas = {
         action: z.literal('process'),
         planId: z.uuid(),
         budgetId: batchKey,
+        embeddingLimitCny: z.number().positive().max(10000).optional(),
+        groups: z
+          .object({
+            sizes: z.array(z.number().int().min(1).max(5000)).min(1).max(5000),
+            orderHash: z.string().regex(/^[a-f0-9]{64}$/u),
+          })
+          .strict()
+          .optional(),
         retryFailed: z.boolean().default(false),
         maxModelCalls: z.number().int().min(1).max(64).optional(),
         legacyEntryLimit: z.number().int().min(1).max(64).optional(),
@@ -190,14 +218,10 @@ interface Dependencies {
       }
     >
   >;
-  publicReceipts: (sourceIds: string[]) => Promise<
-    readonly {
-      subscriptionId: string;
-      canonicalUri: string;
-      snapshotId: string;
-      historyImportKey?: string;
-    }[]
-  >;
+  publicReceipts: (
+    sourceIds: string[],
+    includeReview?: boolean,
+  ) => Promise<readonly PublicHistoryReceipt[]>;
   sources: () => Promise<readonly ReviewSourceSubscription[]>;
   reader: SourceHistoryReader;
   importArticle: (
@@ -269,23 +293,26 @@ export class SourceHistoryService {
       const sessions = sessionId
         ? [this.session(sessionId)]
         : [...this.sessions.values()];
+      const limits = sessionId
+        ? await this.deps.tasks?.limits().catch(() => undefined)
+        : undefined;
       return {
         ...(sessionId && this.deps.tasks
           ? {
-              budget: await this.deps.tasks.limits().then(
-                (v) => v.budget,
-                () => null,
-              ),
+              budget: limits?.budget ?? null,
+              embeddingRemainingCny: limits?.embeddingRemainingCny,
             }
           : {}),
-        sessions: sessions
-          .filter((s) =>
-            [...s.sources.keys()].every((id) =>
-              configured.some((c) => c.subscriptionId === id && !c.isPrivate),
-            ),
-          )
-          .sort((a, b) => b.touched - a.touched)
-          .map((s) => this.progress(s, Boolean(sessionId))),
+        sessions: await Promise.all(
+          sessions
+            .filter((s) =>
+              [...s.sources.keys()].every((id) =>
+                configured.some((c) => c.subscriptionId === id && !c.isPrivate),
+              ),
+            )
+            .sort((a, b) => b.touched - a.touched)
+            .map((s) => this.progress(s, Boolean(sessionId))),
+        ),
       };
     }
     if (name === 'history_restore' && 'articles' in value) {
@@ -384,7 +411,18 @@ export class SourceHistoryService {
     if (name === 'history_items') {
       for (const sourceId of session.sources.keys())
         await this.currentSource(session, sourceId);
-      const {offset} = historySchemas.history_items.parse(input),
+      const request = historySchemas.history_items.parse(input);
+      if (request.view === 'directory') {
+        const sources = [...session.sources.keys()].filter(
+          (id) => !request.subscriptionId || request.subscriptionId === id,
+        );
+        return reconcileSourceHistory(
+          session,
+          await this.deps.publicReceipts(sources, true),
+          request,
+        );
+      }
+      const {offset} = request,
         plan = session.plan;
       const selected = [...(plan?.ids ?? [])];
       const items = selected.slice(offset, offset + 25).map((id) => ({
@@ -408,12 +446,15 @@ export class SourceHistoryService {
       return {
         offset,
         total: selected.length,
-        items: items.map((item) => ({
-          ...item,
-          ...('snapshotId' in item && item.snapshotId
-            ? {document: states?.get(item.snapshotId)}
-            : {}),
-        })),
+        items: items.map((item) => {
+          if (!('snapshotId' in item) || !item.snapshotId) return item;
+          const document = states?.get(item.snapshotId);
+          return {
+            ...item,
+            document,
+            ...(item.job ? {job: currentHistoryJob(item.job, document)} : {}),
+          };
+        }),
       };
     }
     if (name === 'history_run') {
@@ -458,23 +499,45 @@ export class SourceHistoryService {
           const plan = session.plan;
           if (plan?.id !== run.planId)
             throw new OperationError('conflict', 'history_selection_changed');
-          plan.background = true;
           if (run.action === 'process') {
             const limits = await this.deps.tasks?.limits();
+            const prior = plan.processing;
+            const resumeIndex = prior?.textFinished && !run.retryFailed;
             if (
-              limits?.budget?.batchId !== run.budgetId ||
-              limits.budget.model !== limits.model ||
-              limits.budget.paused ||
-              limits.budget.remainingCny <= 0
+              !limits ||
+              (!resumeIndex &&
+                historyGate(limits, run.budgetId) === 'budget_wait')
             )
               throw new OperationError('rejected', 'history_budget_required');
-            const prior = plan.processing;
+            if (
+              run.embeddingLimitCny !== undefined &&
+              (!this.deps.tasks?.indexStatus ||
+                (!prior?.embedding &&
+                  limits.embeddingRemainingCny === undefined))
+            )
+              throw new OperationError('rejected', 'embedding_disabled');
             if (
               (prior && prior.budgetId !== run.budgetId) ||
               (session.batchKey && session.batchKey !== run.budgetId)
             )
               throw new OperationError('conflict', 'history_budget_changed');
+            const groups = run.groups;
+            if (
+              groups &&
+              (!session.batchKey?.endsWith('-all') ||
+                !this.deps.tasks?.pauseBudget ||
+                groups.sizes.reduce((a, b) => a + b, 0) !== plan.ids.size ||
+                groups.orderHash !==
+                  createHash('sha256')
+                    .update([...plan.ids].join('\n'))
+                    .digest('hex') ||
+                (prior &&
+                  prior.groups?.sizes.join(',') !== groups.sizes.join(',')))
+            )
+              throw new OperationError('conflict', 'history_selection_changed');
             if (run.retryFailed) {
+              if (prior) delete prior.textFinished;
+              if (prior?.groups) prior.groups.index = 0;
               for (const row of plan.results.values())
                 if (
                   row.job?.finished &&
@@ -488,6 +551,7 @@ export class SourceHistoryService {
             plan.processing = {
               ...(prior ?? {
                 budgetId: run.budgetId,
+                ...(groups ? {groups: {sizes: groups.sizes, index: 0}} : {}),
                 maxModelCalls: Math.min(
                   run.maxModelCalls ?? limits.maxModelCalls,
                   limits.maxModelCalls,
@@ -496,14 +560,30 @@ export class SourceHistoryService {
                   ? {legacyEntryLimit: run.legacyEntryLimit}
                   : {}),
               }),
+              ...(this.deps.tasks?.indexStatus &&
+              (prior?.embedding || limits.embeddingRemainingCny !== undefined)
+                ? {
+                    embedding: {
+                      ...prior?.embedding,
+                      limitCny:
+                        run.embeddingLimitCny ??
+                        prior?.embedding?.limitCny ??
+                        limits.embeddingRemainingCny ??
+                        0,
+                    },
+                  }
+                : {}),
               state: 'running',
             };
           } else if (run.retryFailed) {
+            if (plan.processing) delete plan.processing.textFinished;
+            if (plan.processing?.groups) plan.processing.groups.index = 0;
             if (plan.processing?.state === 'finished')
               plan.processing.state = 'paused';
             for (const [id, row] of plan.results)
               if (row.status === 'failed') plan.results.delete(id);
           }
+          plan.background = true;
         }
         session.work = run.action;
         delete session.problem;
@@ -612,6 +692,13 @@ export class SourceHistoryService {
       const plan = {
         id: randomUUID(),
         ids,
+        text: request.text,
+        ...(request.perSourceLimit
+          ? {perSourceLimit: request.perSourceLimit}
+          : {}),
+        ...(request.subscriptionIds
+          ? {subscriptionIds: request.subscriptionIds}
+          : {}),
         from: request.from,
         to: request.to,
         results: new Map<string, HistoryItemResult>(),
@@ -666,7 +753,10 @@ export class SourceHistoryService {
       const request = historySchemas.history_select.parse(input);
       const counts = new Map<string, number>();
       const selected = rows.filter((a) => {
-        if (existing.has(this.receiptKey(a.subscriptionId, a.url)))
+        if (
+          a.access === 'restricted' ||
+          existing.has(this.receiptKey(a.subscriptionId, a.url))
+        )
           return false;
         const count = counts.get(a.subscriptionId) ?? 0;
         if (
@@ -894,13 +984,18 @@ export class SourceHistoryService {
         source.pageFingerprints.has(fingerprint);
       if (paginated) source.pageFingerprints.add(fingerprint);
       if (repeated) source.limited = true;
-      for (const next of source.limited ? [] : result.next)
+      for (const next of source.limited ? [] : result.next) {
         if (
-          !source.seen.has(next.url) &&
-          !source.queue.some((p) => p.url === next.url) &&
-          source.queue.length < 5000
+          source.seen.has(next.url) ||
+          source.queue.some((p) => p.url === next.url)
         )
-          source.queue.push(next);
+          continue;
+        if (source.queue.length >= 5000) {
+          source.limited = true;
+          break;
+        }
+        source.queue.push(next);
+      }
     } catch (error) {
       const code =
         error instanceof Error ? error.message : 'history_read_failed';
@@ -977,7 +1072,8 @@ export class SourceHistoryService {
       ...session.sources.keys(),
     ])) {
       try {
-        map.set(this.receiptKey(row.subscriptionId, row.canonicalUri), row);
+        const key = this.receiptKey(row.subscriptionId, row.canonicalUri);
+        if (!map.has(key)) map.set(key, row);
       } catch {
         /* Older receipts may contain non-URL addresses. */
       }
@@ -1006,6 +1102,7 @@ export class SourceHistoryService {
       results: HistoryItemResult[] = [];
     const changed: HistoryArticle[] = [];
     for (const id of [...new Set(ids)]) {
+      let stage = 'history_source_lookup_failed';
       try {
         const item = this.item(session, id),
           source = await this.currentSource(session, item.subscriptionId);
@@ -1028,6 +1125,7 @@ export class SourceHistoryService {
           });
           continue;
         }
+        stage = 'history_article_read_failed';
         const result = await this.deps.reader.article(item);
         this.enrich(item, result);
         changed.push(item);
@@ -1044,6 +1142,10 @@ export class SourceHistoryService {
           duplicate = existing.get(
             this.receiptKey(item.subscriptionId, canonical),
           );
+        const redirect =
+          canonical === historyIdentity(item.url)
+            ? {}
+            : {resolvedUrl: canonical};
         if (duplicate) {
           results.push({
             id,
@@ -1052,10 +1154,12 @@ export class SourceHistoryService {
                 ? 'imported'
                 : 'existing',
             snapshotId: duplicate.snapshotId,
+            ...redirect,
           });
           continue;
         }
         const historyImportKey = plan.id + ':' + id;
+        stage = 'history_import_write_failed';
         const imported = await this.deps.importArticle(
           source,
           result.document,
@@ -1073,6 +1177,7 @@ export class SourceHistoryService {
           id,
           status: imported.outcome === 'created' ? 'imported' : 'existing',
           snapshotId: imported.snapshotId,
+          ...redirect,
         });
       } catch (error) {
         results.push({
@@ -1081,9 +1186,10 @@ export class SourceHistoryService {
           code:
             error instanceof OperationError
               ? error.code
-              : error instanceof Error && error.message.startsWith('history_')
+              : error instanceof Error &&
+                  /^history_[a-z0-9_]{1,96}$/u.test(error.message)
                 ? error.message
-                : 'history_import_failed',
+                : stage,
         });
       }
     }
@@ -1094,9 +1200,18 @@ export class SourceHistoryService {
     await this.save(session, changed);
     return {results};
   }
-  private progress(session: Session, detail: boolean) {
+  private async progress(session: Session, detail: boolean) {
     const plan = session.plan,
       results = [...(plan?.results.values() ?? [])];
+    const flagged = results.filter(
+      (r) => r.job?.taskId && r.job.finished && r.job.reason,
+    );
+    const refs = flagged.flatMap(({snapshotId, job}) =>
+      snapshotId && job?.taskId ? [{id: snapshotId, taskId: job.taskId}] : [],
+    );
+    const current = refs.length
+      ? await this.deps.documentProgress?.(refs)
+      : undefined;
     return {
       sessionId: session.id,
       ...(session.batchKey ? {batchKey: session.batchKey} : {}),
@@ -1110,8 +1225,13 @@ export class SourceHistoryService {
             planId: plan.id,
             processing: plan.processing,
             submitted: results.filter((r) => r.job?.taskId).length,
-            taskAttention: results.filter(
-              (r) => r.job?.taskId && r.job.finished && r.job.reason,
+            taskAttention: flagged.filter(
+              (r) =>
+                r.job &&
+                currentHistoryJob(
+                  r.job,
+                  r.snapshotId ? current?.get(r.snapshotId) : undefined,
+                ).reason,
             ).length,
             submissionFailures: results.filter(
               (r) =>
@@ -1172,47 +1292,40 @@ export class SourceHistoryService {
               return;
             }
           } else if (session.plan) {
-            if (
-              session.work === 'process' &&
-              this.deps.tasks &&
-              session.plan.processing &&
-              session.plan.results.size < session.plan.ids.size
-            ) {
-              const limits = await this.deps.tasks.limits();
-              if (
-                !limits.allowed ||
-                limits.budget?.batchId !== session.plan.processing.budgetId ||
-                limits.budget.paused ||
-                limits.budget.remainingCny <= 0
-              ) {
-                session.plan.processing.wait = limits.allowed
-                  ? 'budget_wait'
-                  : 'dispatch_wait';
+            const policy =
+              session.work === 'process' ? session.plan.processing : undefined;
+            const pending = (
+              policy ? historyGroupIds(session.plan) : [...session.plan.ids]
+            )
+              .filter((id) => !session.plan?.results.has(id))
+              .slice(0, 8);
+            if (session.work === 'process' && (!policy || !this.deps.tasks))
+              throw new OperationError('conflict', 'history_selection_changed');
+            if (pending.length && policy && this.deps.tasks) {
+              const gate = historyGate(
+                await this.deps.tasks.limits(),
+                policy.budgetId,
+              );
+              if (gate) {
+                policy.wait = gate;
                 waiting.add(session.id);
                 await this.save(session);
                 return;
               }
+              delete policy.wait;
             }
-            const pending = [...session.plan.ids]
-              .filter((id) => !session.plan?.results.has(id))
-              .slice(0, 8);
             if (pending.length) {
               await this.import(session, pending, session.plan);
               return;
             }
-            if (
-              session.work === 'process' &&
-              session.plan.processing &&
-              this.deps.tasks
-            ) {
+            if (policy && this.deps.tasks) {
               for (const id of session.sources.keys())
                 await this.currentSource(session, id);
-              const policy = session.plan.processing;
-              const state = await advanceHistoryTasks(
-                session,
-                this.deps.tasks,
-                () => this.save(session),
-              );
+              const state = policy.textFinished
+                ? 'finished'
+                : await advanceHistoryTasks(session, this.deps.tasks, () =>
+                    this.save(session),
+                  );
               if (state !== 'finished') {
                 if (state !== 'again') waiting.add(session.id);
                 if (state === 'again') delete policy.wait;
@@ -1220,11 +1333,68 @@ export class SourceHistoryService {
                 await this.save(session);
                 return;
               }
-              policy.state = 'finished';
               delete policy.wait;
+              if (policy.groups && !policy.textFinished) {
+                if (policy.groups.index + 1 < policy.groups.sizes.length) {
+                  policy.groups.index++;
+                  await this.save(session);
+                  return;
+                }
+                if (
+                  session.batchKey !== policy.budgetId ||
+                  !this.deps.tasks.pauseBudget
+                )
+                  throw new OperationError(
+                    'conflict',
+                    'history_budget_changed',
+                  );
+                await this.save(session);
+                await this.deps.tasks.pauseBudget(policy.budgetId);
+              }
+              if (policy.embedding) {
+                if (!this.deps.tasks.indexStatus)
+                  throw new OperationError(
+                    'rejected',
+                    'search_index_refresh_unavailable',
+                  );
+                policy.textFinished = true;
+                const index = await this.deps.tasks.indexStatus(
+                  policy.budgetId,
+                  historyIndexDocuments(session.plan),
+                  session.id,
+                );
+                policy.embedding.remainingEntries = index.pending;
+                policy.embedding.spentCny = index.spentCny;
+                if (index.pending > 0) {
+                  policy.wait = index.paused
+                    ? 'embedding_paused'
+                    : hasIndexBudget(policy.embedding.limitCny, index)
+                      ? 'index_wait'
+                      : 'embedding_budget_wait';
+                  waiting.add(session.id);
+                  await this.save(session);
+                  return;
+                }
+              }
+              policy.state = 'finished';
             }
           }
         } catch (error) {
+          if (
+            session.work === 'process' &&
+            session.plan?.processing &&
+            (isAiDispatchWait(error) ||
+              (error instanceof OperationError &&
+                ['service_stopping', 'task_queue_unavailable'].includes(
+                  error.code,
+                )))
+          ) {
+            session.plan.processing.wait =
+              error.code === AI_BUDGET_WAIT ? 'budget_wait' : 'dispatch_wait';
+            waiting.add(session.id);
+            await this.save(session);
+            return;
+          }
           if (
             error instanceof OperationError &&
             error.code === 'history_checkpoint_failed'

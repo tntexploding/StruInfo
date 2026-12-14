@@ -6,11 +6,12 @@ import {decodeEmbeddings} from './openai_information_entry_embedding_provider.js
 import {OperationError} from '../../application/operation_error.js';
 
 export const ALIYUN_EMBEDDING_MODEL = 'qwen3.7-text-embedding';
+export const ALIYUN_EMBEDDING_PROVIDER = 'aliyun-embeddings-1024-v1';
 export const ALIYUN_EMBEDDING_DIMENSIONS = 1024;
 
 /** Batched public-text embeddings; the shared index owns scheduling and checkpoints. */
 export class AliyunInformationEntryEmbeddingProvider implements InformationEntryEmbeddingProviderPort {
-  readonly providerKey = 'aliyun-embeddings-1024-v1';
+  readonly providerKey = ALIYUN_EMBEDDING_PROVIDER;
   readonly model = ALIYUN_EMBEDDING_MODEL;
   // Bound the whole index batch by UTF-8 bytes, without splitting a paid call internally.
   readonly maximumBatchSize = Math.min(

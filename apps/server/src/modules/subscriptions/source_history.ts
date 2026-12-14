@@ -83,6 +83,7 @@ export interface HistoryItemResult {
   id: string;
   status: 'imported' | 'existing' | 'failed';
   snapshotId?: string;
+  resolvedUrl?: string;
   code?: string;
   job?: {
     receiptVersion?: number;
@@ -94,7 +95,10 @@ export interface HistoryItemResult {
 }
 export interface HistoryProcessing {
   budgetId: string;
+  embedding?: {limitCny: number; spentCny?: number; remainingEntries?: number};
+  textFinished?: boolean;
   maxModelCalls: number;
+  groups?: {sizes: number[]; index: number};
   state: 'running' | 'paused' | 'finished';
   wait?: string;
   legacyEntryLimit?: number;
@@ -120,6 +124,9 @@ export interface HistorySession {
     background?: boolean;
     processing?: HistoryProcessing;
     ids: Set<string>;
+    text?: string;
+    perSourceLimit?: number;
+    subscriptionIds?: string[];
     from: string | undefined;
     to: string | undefined;
     results: Map<string, HistoryItemResult>;
@@ -132,4 +139,28 @@ export interface HistoryCheckpointStore {
     changed: readonly HistoryArticle[],
   ): Promise<void>;
   remove(id: string): Promise<void>;
+}
+
+export function hasIndexBudget(
+  limitCny: number,
+  balance: {spentCny: number; remainingCny: number; requiredNanoCny?: number},
+) {
+  const required = Math.max(1, balance.requiredNanoCny ?? 0);
+  return (
+    Math.round(balance.remainingCny * 1e9) >= required &&
+    Math.floor(limitCny * 1e9) - Math.round(balance.spentCny * 1e9) >= required
+  );
+}
+
+/** A receipt version is checkpointed before dispatch so publication can never
+ * race a worker into charging the unscoped queue. Exclude unrelated receipts. */
+export function historyIndexDocuments(
+  plan: NonNullable<HistorySession['plan']>,
+) {
+  return [...plan.results.values()].flatMap((row) =>
+    row.snapshotId &&
+    (row.job?.taskId || (row.job?.receiptVersion && !row.job.finished))
+      ? [row.snapshotId]
+      : [],
+  );
 }

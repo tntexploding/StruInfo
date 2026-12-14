@@ -1,4 +1,5 @@
 import {z} from 'zod';
+import {publicationContentRanges} from '../processing/publication_context.js';
 import {deriveUuidV5} from './information_entry_identity.js';
 
 const label = z.string().trim().min(1).max(120);
@@ -114,6 +115,47 @@ export function withDefaultAnnotationDimensions(
 }
 const termText = (text: string) =>
   text.trim().normalize('NFKC').toLowerCase().replace(/\s+/gu, ' ');
+
+/** Only a definition quoted from the same entry can teach a new public sense. */
+export function sourceDefinesAnnotationTerm(
+  term: Pick<AnnotationTerm, 'label' | 'meaning'>,
+  quote: string,
+): boolean {
+  const meaning = term.meaning.trim();
+  if (
+    !meaning ||
+    !quote.includes(meaning) ||
+    termText(meaning) === termText(term.label) ||
+    /\b(?:I|we|our|my)\b|(?:这个|该|本)(?:项目|文章|实验|测试|案例)|\bthis (?:article|project|study|example|test)\b/iu.test(
+      meaning,
+    )
+  )
+    return false;
+  const gloss = (text: string) =>
+    text
+      .trim()
+      .replace(/^(?:an? |一[种类门])/iu, '')
+      .replace(/[.!?。！？;；]$/u, '');
+  const sentences = quote.split(/(?<=[.!?;])\s+|(?<=[。！？；])|[\r\n]+/u);
+  return sentences.some((sentence) => {
+    const text = sentence.trim();
+    const name = text.slice(0, term.label.length);
+    if (
+      /^[A-Z]{2,5}$/u.test(term.label)
+        ? name !== term.label
+        : termText(name) !== termText(term.label)
+    )
+      return false;
+    const tail = text.slice(name.length);
+    const predicate =
+      /^(?:\s+is (?=an? )|\s+(?:means|denotes|stands for|refers to|is defined as)\s+|\s*(?:是(?=一[种类门])|是指|指的是|定义为))/iu.exec(
+        tail,
+      );
+    return (
+      !!predicate && gloss(tail.slice(predicate[0].length)) === gloss(meaning)
+    );
+  });
+}
 export function annotationTermIdentity(
   t: Pick<AnnotationTerm, 'dimensionId' | 'label' | 'meaning'>,
 ) {
@@ -137,10 +179,22 @@ export function unifyAnnotationTerms(
   a: StructuredAnnotations,
   vocabulary: AnnotationVocabulary,
 ): StructuredAnnotations {
-  const labels = a.labels.map((l) => ({
-    ...l,
-    term: canonicalAnnotationTerm(l.term, vocabulary),
-  }));
+  const labels = a.labels.map((l) => {
+    if ('legacy' in l) return l;
+    let term = canonicalAnnotationTerm(l.term, vocabulary);
+    const definesTerm = sourceDefinesAnnotationTerm(term, l.evidence.quote);
+    if (
+      a.origin === 'ai' &&
+      term.meaning &&
+      !definesTerm &&
+      !vocabulary.terms.includes(term)
+    )
+      term = canonicalAnnotationTerm({...term, meaning: ''}, vocabulary);
+    const local = {...l, term};
+    if (definesTerm) local.definesTerm = true;
+    else delete local.definesTerm;
+    return local;
+  });
   return {
     ...a,
     labels: labels.filter(
@@ -169,6 +223,7 @@ export const annotationDraftSchema = z
             wording: label,
             primary: z.boolean(),
             evidence: annotationEvidenceSchema,
+            definesTerm: z.literal(true).optional(),
           })
           .strict(),
       )
@@ -183,6 +238,10 @@ export const annotationDraftSchema = z
             conditions: z.string().trim().max(400),
             time: z.string().trim().max(160),
             evidence: annotationEvidenceSchema,
+            supportingEvidence: z
+              .array(annotationEvidenceSchema)
+              .max(2)
+              .optional(),
           })
           .strict(),
       )
@@ -198,7 +257,7 @@ export const storedAnnotationDraftSchema = annotationDraftSchema.extend({
       z.union([
         annotationDraftSchema.shape.labels.element,
         annotationDraftSchema.shape.labels.element
-          .omit({evidence: true})
+          .omit({evidence: true, definesTerm: true})
           .extend({
             legacy: z
               .object({
@@ -251,6 +310,21 @@ export function validateAnnotationEvidence(
 ): boolean {
   const points = Array.from(body);
   const dimensions = new Set(value.dimensions.map((d) => d.id));
+  // Stored evidence uses Unicode code points. Markdown offsets use UTF-16 units.
+  let offset = 0,
+    point = 0;
+  const position = (end: number) => {
+    if (end === body.length) return points.length;
+    while (offset < end) offset += points[point++]?.length ?? 1;
+    return point;
+  };
+  const ranges =
+    value.origin === 'manual'
+      ? undefined
+      : publicationContentRanges(body).map((r) => ({
+          start: position(r.start),
+          end: position(r.end),
+        }));
   return (
     new Set(value.labels.map((l) => l.term.id)).size === value.labels.length &&
     !(
@@ -261,10 +335,17 @@ export function validateAnnotationEvidence(
       (l) =>
         dimensions.has(l.dimensionId) && l.term.dimensionId === l.dimensionId,
     ) &&
-    [...value.labels.filter((l) => 'evidence' in l), ...value.claims].every(
-      ({evidence: e}) =>
+    [
+      ...value.labels.filter((l) => 'evidence' in l).map((l) => l.evidence),
+      ...value.claims.flatMap((c) => [
+        c.evidence,
+        ...(c.supportingEvidence ?? []),
+      ]),
+    ].every(
+      (e) =>
         e.start < e.end &&
         e.end <= points.length &&
+        (!ranges || ranges.some((r) => r.start <= e.start && e.end <= r.end)) &&
         points.slice(e.start, e.end).join('') === e.quote,
     )
   );

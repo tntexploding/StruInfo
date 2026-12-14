@@ -319,6 +319,55 @@ describe('document intake decisions', () => {
     await f.service.receive([{snapshotId: S, expectedVersion: 3}], 'reset');
     expect(f.rows.get(S)?.value.receipt).toBe('pending');
   });
+  it.each(['accept', 'reject'] as const)(
+    'can %s a published AI decision returned for human review, preserving the publication',
+    async (action) => {
+      const f = fixture();
+      const publication = {
+        origin: 'internal_ai' as const,
+        confirmedAt: '2026-01-01T00:00:00.000Z',
+        entries: [{entryId: P, revision: 1}],
+      };
+      await f.repository.save(S, 0, {
+        decision: 'admitted',
+        receipt: 'accepted',
+        origin: 'model',
+        receiptOrigin: 'model',
+        reason: 'AI review',
+        preparation: 'received',
+        publication,
+      });
+      const held = await f.service.control(
+        S,
+        1,
+        'hold',
+        'Owner requested review',
+      );
+      expect(held?.value).toMatchObject({
+        decision: 'held',
+        receipt: 'pending',
+        publication,
+      });
+      expect(await f.service.needsReview(S, policy)).toBe(false);
+      f.assertBodyChangeAllowed.mockRejectedValue(
+        new OperationError('conflict', 'intake_body_already_processed'),
+      );
+      const result = await f.service.receive(
+        [{snapshotId: S, expectedVersion: 2}],
+        action,
+      );
+      expect(result.failed).toEqual([]);
+      expect(result.records[0]?.value).toMatchObject({
+        decision: action === 'accept' ? 'admitted' : 'blocked',
+        receipt: action === 'accept' ? 'accepted' : 'rejected',
+        receiptOrigin: 'manual',
+        publication,
+      });
+      await expect(
+        f.service.control(S, 3, 'hold', 'Second review'),
+      ).rejects.toMatchObject({code: 'intake_not_auto_published'});
+    },
+  );
   it('reports partial success, rejects stale decisions and cannot hide processed or private documents', async () => {
     const f = fixture();
     await f.service.receive([{snapshotId: S, expectedVersion: 0}], 'reset');

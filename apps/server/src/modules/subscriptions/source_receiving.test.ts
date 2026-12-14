@@ -10,6 +10,20 @@ import {
 const source: SourceScheduleInput = {enabled: true, intervalMinutes: 60};
 const now = '2026-10-24T03:00:00.000Z';
 describe('source receiving schedules', () => {
+  it('stops automatic checks at the cutoff even with a pending page', () => {
+    const scheduled = {
+      ...source,
+      receiving: {...DEFAULT_SOURCE_RECEIVING, checkUntil: now},
+      checkState: {failures: 0, hasMore: true},
+    };
+    expect(sourceSchedule(scheduled, '2026-10-24T02:59:59.000Z').reason).toBe(
+      'due',
+    );
+    expect(sourceSchedule(scheduled, now)).toEqual({
+      nextCheckAt: null,
+      reason: 'disabled',
+    });
+  });
   it('filters a source by configured title/address scope without changing the content', () => {
     const settings = {
       ...DEFAULT_SOURCE_RECEIVING,

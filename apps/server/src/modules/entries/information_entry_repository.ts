@@ -47,7 +47,10 @@ export interface InformationEntryEmptySnapshotMaterializeResult {
 
 export interface InformationEntryRepositoryPort {
   /** Distinct current public terms; no article bodies. */
-  loadAnnotationTerms?(workspaceId: string): Promise<AnnotationTerm[]>;
+  loadAnnotationTerms?(
+    workspaceId: string,
+    scope?: 'definitions',
+  ): Promise<AnnotationTerm[]>;
   loadDocumentEntryCounts?(
     workspaceId: string,
     includePrivate: boolean,

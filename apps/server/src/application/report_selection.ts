@@ -1,3 +1,5 @@
+import {entryContent, entryExcerpt} from '../modules/entries/entry_content.js';
+import {prepareClaimReview} from '../modules/entries/claim_review.js';
 import {entryTagWords} from '../modules/entries/entry_tags.js';
 import type {CurrentInformationEntry} from '../modules/entries/index.js';
 import type {IntakeRecord} from './document_intake_contract.js';
@@ -5,6 +7,34 @@ import {intakeTargetSnapshot} from './document_intake_contract.js';
 import type {EvidenceSnapshotSummary} from '../modules/evidence/evidence_read_repository.js';
 import type {ReportRequest, ReportSource} from './report_contract.js';
 import {OperationError} from './operation_error.js';
+
+export function freezeReportReading(
+  entry: CurrentInformationEntry,
+  handle: number,
+  focus: string,
+  limit: number,
+  reviewLimit = 3600,
+) {
+  const {excerpt, start, truncated} = entryExcerpt(
+    entry,
+    limit,
+    undefined,
+    focus,
+  );
+  const claimReview = prepareClaimReview(
+    entry,
+    String(handle),
+    focus,
+    {start, end: start + Array.from(excerpt).length},
+    reviewLimit,
+  );
+  return {
+    frozenText: excerpt,
+    ...(start ? {excerptStart: start} : {}),
+    textTruncated: truncated,
+    ...(claimReview ? {claimReview} : {}),
+  };
+}
 
 export function reportPeriod(request: ReportRequest) {
   const day = new Date(request.date + 'T00:00:00.000Z');
@@ -112,12 +142,11 @@ export function selectReportSources(
       !request.sources.some((t) => sourceText.includes(fold(t)))
     )
       continue;
+    const content = entryContent(entry);
     const text = fold(
-      [
-        entry.value.titlePath,
-        entry.value.body,
-        ...entryTagWords(entry.value),
-      ].join(' '),
+      [content.titlePath, content.body, ...entryTagWords(entry.value)].join(
+        ' ',
+      ),
     );
     const matching = request.topics.filter((t) => text.includes(fold(t)));
     if (request.topics.length && !matching.length) continue;
@@ -128,7 +157,7 @@ export function selectReportSources(
       duplicateCount++;
       continue;
     }
-    const body = fold(entry.value.body).replace(/\s+/gu, ' ').trim();
+    const body = fold(content.body).replace(/\s+/gu, ' ').trim();
     if (seenBodies.has(body)) {
       duplicateCount++;
       continue;
@@ -154,7 +183,7 @@ export function selectReportSources(
         revision: entry.revision,
         snapshotId: entry.snapshotId,
         intakeSnapshotId: intake.snapshotId,
-        title: entry.value.titlePath,
+        title: content.titlePath,
         sourceKey: entry.sourceKey,
         ...(entry.canonicalUri ? {url: entry.canonicalUri} : {}),
         date,
@@ -162,7 +191,7 @@ export function selectReportSources(
         ...(publishedDate
           ? {publishedDate, publicationInferred: publication?.inferred ?? false}
           : {}),
-        excerpt: entry.value.body.slice(0, 1200),
+        excerpt: content.body.slice(0, 1200),
         keywords: entryTagWords(entry.value).slice(0, 64),
         reason: (
           '本周期已放行' +

@@ -55,6 +55,12 @@ export function splitSourceTitle(
     .join('\n');
   const lines = withoutPublicationContext(text).split('\n');
   const proposedKey = titleKey(group.titlePath);
+  // A printed speaker credit often shares the first line with the quotation.
+  const opening = lines.find((line) => line.trim()) ?? '';
+  const speaker =
+    /^\s*>\s*(?:\*\*)?([\p{Lu}][\p{Lu}\p{M}’'.-]*(?:[ \t]+[\p{Lu}][\p{Lu}\p{M}’'.-]*){1,5})(?:\*\*)?[ \t]*,[ \t]+(?=\p{Ll})/u.exec(
+      opening,
+    )?.[1];
   const candidates: {
     text: string;
     level: number;
@@ -85,7 +91,9 @@ export function splitSourceTitle(
     if (
       heading &&
       bodyStarted &&
-      /^(?:table|summary table|tables|附表|汇总表)$/iu.test(heading)
+      /^(?:table|summary table|tables|附表|汇总表|related(?: articles| stories| reading)?|recommended reading|相关推荐|相关阅读|延伸阅读)\s*[:：]?$/iu.test(
+        heading,
+      )
     )
       continue;
     const namedLink =
@@ -165,6 +173,22 @@ export function splitSourceTitle(
   const linked = candidates.find(
     (candidate) => candidate.level === 0 && candidate.leading,
   );
+  if (speaker && !heading?.leading) {
+    if (titleKey(speaker) === proposedKey) return group.titlePath;
+    // The credit establishes the identity. A preceding introduction may give
+    // the same name in mixed case, preserving spellings such as McKay.
+    const sameName = new RegExp(
+      '(?<![\\p{L}\\p{M}])' +
+        speaker.replaceAll('.', '\\.') +
+        '(?![\\p{L}\\p{M}])',
+      'giu',
+    );
+    for (const section of sections.slice(0, group.startOrdinal)) {
+      for (const [name] of section.text.matchAll(sameName))
+        if (/\p{Lu}/u.test(name) && /\p{Ll}/u.test(name)) return name;
+    }
+    return speaker;
+  }
   // An item immediately below its column heading takes precedence when its
   // own URL follows or the proposed title matches that source line exactly.
   const columnItem =

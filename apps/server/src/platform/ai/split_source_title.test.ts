@@ -10,6 +10,49 @@ const sections = [
     text: 'Moonrock profiler\n[Details](https://example.invalid/b)\n\nMeasures memory usage.',
   },
 ];
+it('preserves the written casing of a credited speaker introduced before their contribution', () => {
+  const sections = [
+    {ordinal: 0, text: 'The panel includes Mara McKay and Robin Li.'},
+    {
+      ordinal: 1,
+      text: '> MARA MCKAY, researcher at the institute My measurements use a different method.\n\n## Related:\n\nMore from the publication.',
+    },
+  ];
+  expect(
+    splitSourceTitle(sections, {
+      startOrdinal: 1,
+      endOrdinal: 1,
+      titlePath: 'Related:',
+    }),
+  ).toBe('Mara McKay');
+});
+
+it('uses the printed speaker even if a related-reading widget supplies the only heading', () => {
+  const text =
+    '> MARA LIN , researcher at a synthetic institute Our approach uses a different model.\n\n## Related:\n\n[Another article](https://example.invalid/other)\n\nThe argument continues here.';
+  for (const [suggested, expected] of [
+    ['Mara Lin', 'Mara Lin'],
+    ['Related:', 'MARA LIN'],
+  ] as const)
+    expect(
+      splitSourceTitle([{ordinal: 0, text}], {
+        startOrdinal: 0,
+        endOrdinal: 0,
+        titlePath: suggested,
+      }),
+    ).toBe(expected);
+  expect(
+    splitSourceTitle(
+      [
+        {
+          ordinal: 0,
+          text: '## Related work\n\nTwo prior studies used a different technique.',
+        },
+      ],
+      {startOrdinal: 0, endOrdinal: 0, titlePath: 'Earlier experiments'},
+    ),
+  ).toBe('Related work');
+});
 it('keeps an item name backed by the opening prose instead of its shared category', () => {
   expect(
     splitSourceTitle(

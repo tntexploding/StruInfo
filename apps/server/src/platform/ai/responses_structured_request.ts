@@ -17,10 +17,11 @@ export async function requestStructuredResponse<T extends z.ZodType>(
   formatErrors: 'generic' | 'detailed' = 'generic',
   limits: {maximumInputCodePoints?: number; maximumOutputTokens?: number} = {},
 ): Promise<z.infer<T>> {
-  const formatFailure = (code: string) =>
+  const formatFailure = (code: string, field?: string) =>
     new OperationError(
       'rejected',
       formatErrors === 'detailed' ? code : 'ai_provider_invalid_response',
+      formatErrors === 'detailed' ? field : undefined,
     );
   const source = JSON.stringify(input);
   if (Array.from(source).length > (limits.maximumInputCodePoints ?? 160_000))
@@ -58,10 +59,10 @@ export async function requestStructuredResponse<T extends z.ZodType>(
   if (!response.ok)
     throw new OperationError('rejected', 'ai_provider_rejected');
   if (Number(response.headers.get('content-length') ?? 0) > 1_048_576)
-    throw new OperationError('rejected', 'ai_provider_invalid_response');
+    throw formatFailure('ai_provider_invalid_envelope', 'response_size');
   const text = await response.text();
   if (Buffer.byteLength(text) > 1_048_576)
-    throw new OperationError('rejected', 'ai_provider_invalid_response');
+    throw formatFailure('ai_provider_invalid_envelope', 'response_size');
   let raw: unknown;
   try {
     raw = JSON.parse(text) as unknown;
@@ -97,6 +98,19 @@ export async function requestStructuredResponse<T extends z.ZodType>(
     throw formatFailure('ai_provider_invalid_json');
   }
   const parsed = schema.safeParse(payload);
-  if (!parsed.success) throw formatFailure('ai_provider_invalid_schema');
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    const path = issue?.path
+      .filter(
+        (key) =>
+          typeof key === 'number' ||
+          /^[a-zA-Z][a-zA-Z0-9]{0,32}$/u.test(String(key)),
+      )
+      .join('.');
+    throw formatFailure(
+      'ai_provider_invalid_schema',
+      [path, issue?.code].filter(Boolean).join(':').slice(0, 120),
+    );
+  }
   return parsed.data;
 }

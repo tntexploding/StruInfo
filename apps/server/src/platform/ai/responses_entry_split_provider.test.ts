@@ -29,6 +29,474 @@ const SECTIONS: readonly Readonly<AiSplitProposalSection>[] = Object.freeze([
   Object.freeze({ordinal: 2, text: 'Synthetic public section C.'}),
 ]);
 
+it('lets AI group related references under one heading without treating a link roundup as one article', async () => {
+  const texts = [
+    '# A weekend’s worth of links',
+    'Weather stations collected hourly readings. [one](https://example.invalid/1)',
+    'The second station confirmed them. [two](https://example.invalid/2)',
+    'The public library opened a new wing. [three](https://example.invalid/3)',
+  ];
+  const rows = texts.map((text, ordinal) => ({ordinal, text}));
+  let whole = false;
+  const fetcher = vi.fn<OpenAiFetch>(() =>
+    Promise.resolve(
+      responseEnvelope({
+        documentMode: whole ? 'whole' : 'independent_entries',
+        summary: 'Two topics',
+        groups: (whole ? [0] : [0, 3]).map((startOrdinal) => ({
+          startOrdinal,
+          titlePath: startOrdinal ? 'Library' : 'Stations',
+          role: 'content',
+          context: 'self',
+        })),
+      }),
+    ),
+  );
+  const provider = new ResponsesEntrySplitProvider(BASE_CONFIG, fetcher);
+  expect(
+    (await provider.proposeSplit(rows)).groups.map((g) => g.titlePath),
+  ).toEqual(['Stations', 'Library']);
+  expect(fetcher.mock.calls[0]?.[1]?.body).toContain(
+    'independent link commentaries',
+  );
+  whole = true;
+  await expect(provider.proposeSplit(rows)).rejects.toBeInstanceOf(
+    AiSplitProposalProviderError,
+  );
+});
+it('attaches flattened publication links using the full page index', async () => {
+  const texts = [
+    '# Annual reading',
+    '# Contents\n\n- [Reviews](#reviews): the books.\n- [Archive](https://example.invalid/page#old): previous years.\n- [Colophon](#footer)',
+    '# Reviews ( permalink )\n\nThe author compares two accounts of a voyage in winter.\n\nThe second book describes their route on the return journey.',
+    'Archive ([permalink](https://example.invalid/page#old)) #3yrsago Earlier coverage [item](https://example.invalid/a)',
+    'Colophon ([permalink](https://example.invalid/page#footer)) Contact and copyright.',
+  ];
+  const fetcher = vi.fn<OpenAiFetch>(() =>
+    Promise.resolve(
+      responseEnvelope({
+        documentMode: 'independent_entries',
+        summary: 'Reading with archive',
+        groups: [0, 3, 4].map((startOrdinal) => ({
+          titlePath: startOrdinal ? 'Archive' : 'Reviews',
+          startOrdinal,
+          role: 'content',
+          context: 'self',
+        })),
+      }),
+    ),
+  );
+  const result = await new ResponsesEntrySplitProvider(
+    BASE_CONFIG,
+    fetcher,
+  ).proposeSplit(texts.map((text, ordinal) => ({text, ordinal})));
+  expect(result.groups).toMatchObject([{startOrdinal: 0, endOrdinal: 4}]);
+});
+
+it('retains an index of dated pointers even when the model proposes separate stories', async () => {
+  const texts = [
+    '# Field archive',
+    'This page is an index of our articles.',
+    '### Inlet tests',
+    'Brief notes on the inlet measurements.',
+    '1 May 2025',
+    '### Mirrors',
+    'A report on mirror polishing.',
+    '3 Apr 2025',
+    '### Gears',
+    'A guide to related gear designs.',
+    '2 Mar 2025',
+  ];
+  const fetcher = vi.fn<OpenAiFetch>(() =>
+    Promise.resolve(
+      responseEnvelope({
+        documentMode: 'independent_entries',
+        summary: 'Candidates',
+        groups: [0, 2, 5, 8].map((startOrdinal) => ({
+          titlePath: 'Section',
+          startOrdinal,
+          role: 'content',
+          context: 'self',
+        })),
+      }),
+    ),
+  );
+  const result = await new ResponsesEntrySplitProvider(
+    BASE_CONFIG,
+    fetcher,
+  ).proposeSplit(texts.map((text, ordinal) => ({ordinal, text})));
+  expect(result.groups).toEqual([
+    {titlePath: 'Field archive', startOrdinal: 0, endOrdinal: texts.length - 1},
+  ]);
+  expect(
+    parsedRequest(fetcher.mock.calls[0]?.[1]?.body).text.format.schema
+      .properties.groups,
+  ).toMatchObject({maxItems: 1});
+});
+
+it.each(['opening', 'between', 'closing'] as const)(
+  'attaches the %s timecode directory even when the model proposes every link',
+  async (position) => {
+    const navigation = [
+      '## Chapters',
+      'The chapter list:',
+      '- [00:00](https://example.invalid/audio?id=7): Opening remarks',
+      '- [03:00](https://example.invalid/audio?id=7&t=180s): Measuring the current',
+    ];
+    const first =
+      '## Calibration\n\nThe thermocouple is calibrated against a reference.';
+    const second =
+      '## Field results\n\nThe field readings change with altitude.';
+    const texts =
+      position === 'opening'
+        ? [...navigation, first, second]
+        : position === 'between'
+          ? [first, ...navigation, second]
+          : [first, second, ...navigation];
+    const provider = new ResponsesEntrySplitProvider(BASE_CONFIG, () =>
+      Promise.resolve(
+        responseEnvelope({
+          documentMode: 'independent_entries',
+          summary: 'Two reports',
+          groups: texts.map((_, startOrdinal) => ({
+            startOrdinal,
+            titlePath: 'Candidate ' + String(startOrdinal),
+            role: 'content',
+            context: 'self',
+          })),
+        }),
+      ),
+    );
+    const result = await provider.proposeSplit(
+      texts.map((text, ordinal) => ({ordinal, text})),
+    );
+    expect(result.groups.map((g) => [g.startOrdinal, g.endOrdinal])).toEqual([
+      [0, texts.indexOf(second) - 1],
+      [texts.indexOf(second), texts.length - 1],
+    ]);
+  },
+);
+
+it('keeps a timed transcript whole when the model requests one reading entry', async () => {
+  const texts = [
+    '# A field interview',
+    '- [00:00](https://example.invalid/play?id=8): Instrument choice',
+    'The engineer explains why the sensor needs calibration.',
+    '- [02:00](https://example.invalid/play?id=8&t=120s): Test results',
+    'The operator reports that the readings stabilize after five minutes.',
+  ];
+  const provider = new ResponsesEntrySplitProvider(BASE_CONFIG, () =>
+    Promise.resolve(
+      responseEnvelope({
+        documentMode: 'whole',
+        summary: 'A continuous interview',
+        groups: [
+          {
+            startOrdinal: 0,
+            titlePath: 'A field interview',
+            role: 'content',
+            context: 'self',
+          },
+        ],
+      }),
+    ),
+  );
+  const result = await provider.proposeSplit(
+    texts.map((text, ordinal) => ({ordinal, text})),
+  );
+  expect(result.groups).toEqual([
+    {startOrdinal: 0, endOrdinal: 4, titlePath: 'A field interview'},
+  ]);
+});
+
+it.each([1, 2, 3])(
+  'folds a proposed cut at archive packet %i into the preceding article',
+  async (cut) => {
+    const texts = [
+      '# Field notes\n\nWe tested a flow meter.',
+      '![Shelf](https://example.invalid/shelf)',
+      '## Past issues',
+      '#5yrsago A test [https://example.invalid/a](https://example.invalid/a)',
+      '## Another trial\n\nWe measured a different instrument.',
+    ];
+    const provider = new ResponsesEntrySplitProvider(BASE_CONFIG, () =>
+      Promise.resolve(
+        responseEnvelope({
+          documentMode: 'independent_entries',
+          summary: 'Field notes',
+          groups: [
+            [0, 'Field notes'],
+            [cut, 'Past issues'],
+            [4, 'Another trial'],
+          ].map(([startOrdinal, titlePath]) => ({
+            startOrdinal,
+            titlePath,
+            role: 'content',
+            context: 'self',
+          })),
+        }),
+      ),
+    );
+    const result = await provider.proposeSplit(
+      texts.map((text, ordinal) => ({text, ordinal})),
+    );
+    expect(result.groups).toEqual([
+      {startOrdinal: 0, endOrdinal: 3, titlePath: 'Field notes'},
+      {startOrdinal: 4, endOrdinal: 4, titlePath: 'Another trial'},
+    ]);
+  },
+);
+
+it.each(['whole', 'independent_entries'])(
+  'selects body articles in an issue when the model proposes %s',
+  async (mode) => {
+    const texts = [
+      '# Weekly measurements\n\nIn this issue:\n- Comparing instruments\n- Field results',
+      '## Workshop (Sponsored)\n\nRegister for the workshop.',
+      '## Comparing instruments\n\nThe two instruments share a calibration procedure.',
+      '## Video tour\n\n[Subscribe to our YouTube channel](https://example.invalid/video)',
+      '## Field results\n\nIndependent trials included a sponsored study of noise.',
+      '## Latest articles\n\nHere is what you missed as a paid subscriber.',
+    ];
+    const proposed = mode === 'whole' ? [0] : [0, 1, 2, 3, 4, 5];
+    const provider = new ResponsesEntrySplitProvider(BASE_CONFIG, () =>
+      Promise.resolve(
+        responseEnvelope({
+          documentMode: mode,
+          summary: 'Weekly measurements',
+          groups: proposed.map((ordinal) => ({
+            startOrdinal: ordinal,
+            titlePath: 'Suggested heading',
+          })),
+        }),
+      ),
+    );
+    const result = await provider.proposeSplit(
+      texts.map((text, ordinal) => ({ordinal, text})),
+    );
+    expect(result.groups).toEqual([
+      {startOrdinal: 0, endOrdinal: 3, titlePath: 'Comparing instruments'},
+      {startOrdinal: 4, endOrdinal: 5, titlePath: 'Field results'},
+    ]);
+  },
+);
+
+it('uses the document heading when collection framing leaves one full-length article', async () => {
+  const provider = new ResponsesEntrySplitProvider(BASE_CONFIG, () =>
+    Promise.resolve(
+      responseEnvelope({
+        summary: 'Technical article and opening sponsor',
+        documentMode: 'independent_entries',
+        groups: [
+          {
+            titlePath: 'Sponsored workshop',
+            startOrdinal: 0,
+            role: 'content',
+            context: 'self',
+          },
+        ],
+      }),
+    ),
+  );
+  const result = await provider.proposeSplit([
+    {
+      ordinal: 0,
+      text: '# Storage under load\n\n## Sponsored workshop\n\nAn advertisement.',
+    },
+    {
+      ordinal: 1,
+      text: 'The authors describe the storage engine and its design.',
+    },
+  ]);
+  expect(result.groups).toEqual([
+    {titlePath: 'Storage under load', startOrdinal: 0, endOrdinal: 1},
+  ]);
+});
+
+it('recovers independent caption, URL and explanation paragraphs without publishing category headings alone', async () => {
+  const run = (texts: string[]) =>
+    new ResponsesEntrySplitProvider(BASE_CONFIG, () =>
+      Promise.resolve(
+        responseEnvelope({
+          documentMode: 'whole',
+          summary: 'Roundup',
+          groups: [{titlePath: 'Roundup', startOrdinal: 0}],
+        }),
+      ),
+    ).proposeSplit(texts.map((text, ordinal) => ({text, ordinal})));
+  const rows = [
+    '# Roundup',
+    '## Instruments',
+    'Alpha meter\n [https://example.invalid/a](https://example.invalid/a)\n The recording keeps individual readings.',
+    '## Reading',
+    'Beta handbook\n [https://example.invalid/b](https://example.invalid/b)\n Each chapter contains worked examples.',
+  ];
+  expect((await run(rows)).groups).toEqual([
+    {startOrdinal: 0, endOrdinal: 2, titlePath: 'Alpha meter'},
+    {startOrdinal: 3, endOrdinal: 4, titlePath: 'Beta handbook'},
+  ]);
+  const list = [
+    '# Directory',
+    '## Learning',
+    '- [Alpha](https://example.invalid/a)：Shows every individual reading.',
+    '- [Beta](https://example.invalid/b)：Compares the recorded readings.',
+  ];
+  expect((await run(list)).groups).toEqual([
+    {startOrdinal: 0, endOrdinal: 2, titlePath: 'Alpha'},
+    {startOrdinal: 3, endOrdinal: 3, titlePath: 'Beta'},
+  ]);
+  expect(
+    (
+      await run([
+        '# References',
+        ...list.slice(2).map((s) => s.split('：')[0] ?? s),
+      ])
+    ).groups,
+  ).toHaveLength(1);
+  expect(
+    (await run(rows.map((s) => s.split('\n').slice(0, 2).join('\n')))).groups,
+  ).toHaveLength(1);
+  expect(
+    (
+      await run([
+        '# Essay',
+        'A substantive account with several original measurements.',
+        ...rows.slice(1),
+      ])
+    ).groups[0],
+  ).toMatchObject({startOrdinal: 0, endOrdinal: 1, titlePath: 'Essay'});
+});
+it('uses the same opening cover boundary in the model hints and the accepted groups', async () => {
+  const rows = [
+    '# Weekly notes',
+    '![Cover](https://example.invalid/cover.jpg)',
+    'Cover photo: Sunset on the lake.',
+    '## Instruments',
+    'First meter\n [https://example.invalid/a](https://example.invalid/a)\n The meter records pressure.',
+    '## Books',
+    'Field guide\n [https://example.invalid/b](https://example.invalid/b)\n The guide explains calibration.',
+  ];
+  const fetcher = vi.fn<OpenAiFetch>(() =>
+    Promise.resolve(
+      responseEnvelope({
+        summary: 'Two recommendations',
+        groups: [
+          {startOrdinal: 4, titlePath: 'First meter'},
+          {startOrdinal: 6, titlePath: 'Field guide'},
+        ],
+      }),
+    ),
+  );
+  const provider = new ResponsesEntrySplitProvider(BASE_CONFIG, fetcher);
+  const run = (texts: string[]) =>
+    provider.proposeSplit(texts.map((text, ordinal) => ({text, ordinal})));
+  expect((await run(rows)).groups).toEqual([
+    {startOrdinal: 0, endOrdinal: 4, titlePath: 'First meter'},
+    {startOrdinal: 5, endOrdinal: 6, titlePath: 'Field guide'},
+  ]);
+  expect(
+    JSON.parse(parsedRequest(fetcher.mock.calls[0]?.[1]?.body).input),
+  ).toMatchObject({editorialNoteStarts: [0, 5]});
+  rows[2] =
+    (rows[2] ?? '') + '\nThe first field trial measured a pressure drop.';
+  await expect(run(rows)).rejects.toMatchObject({
+    code: 'ai_provider_invalid_response',
+  });
+});
+
+it('pairs each unlinked caption with its commentary when model titles are a paragraph ahead', async () => {
+  const texts = [
+    '# Digest',
+    'A link\n [https://example.invalid/a](https://example.invalid/a)\n A review of the first instrument.',
+    'B link\n [https://example.invalid/b](https://example.invalid/b)\n A review of the second instrument.',
+    '## Field notes',
+    'Lunch in the garden!',
+    'Harbour film\n The crew filmed boats arriving during the morning.',
+    'Studio membership\n Our membership was approved after a second application.',
+  ];
+  const modelCuts = [
+    [0, 'A link'],
+    [2, 'B link'],
+    [3, 'Field notes / Harbour film'],
+    [5, 'Field notes / Studio membership'],
+  ] as const;
+  const provider = new ResponsesEntrySplitProvider(BASE_CONFIG, () =>
+    Promise.resolve(
+      responseEnvelope({
+        documentMode: 'independent_entries',
+        summary: 'Digest',
+        groups: modelCuts.map(([startOrdinal, titlePath]) => ({
+          startOrdinal,
+          titlePath,
+          role: 'content',
+          context: 'self',
+        })),
+      }),
+    ),
+  );
+  const result = await provider.proposeSplit(
+    texts.map((text, ordinal) => ({text, ordinal})),
+  );
+  expect(result.groups.slice(-3)).toEqual([
+    {startOrdinal: 3, endOrdinal: 4, titlePath: 'Lunch in the garden!'},
+    {startOrdinal: 5, endOrdinal: 5, titlePath: 'Harbour film'},
+    {startOrdinal: 6, endOrdinal: 6, titlePath: 'Studio membership'},
+  ]);
+});
+
+it('keeps the lead essay and recovers only independently annotated items in a reading column', async () => {
+  const texts = [
+    '# Synthetic field notes',
+    'The same measurement is explained in three steps.',
+    'Elsewhere on the web',
+    'A researcher on [calibrating a sensor](https://example.invalid/a)',
+    '> The average error fell once the baseline was measured.',
+    '◆ ◆ ◆',
+    'I tried [a clock simulator](https://example.invalid/b). Its drift grows with temperature.',
+    'Next post:',
+    '[More notes](https://example.invalid/next)',
+  ];
+  const provider = new ResponsesEntrySplitProvider(BASE_CONFIG, () =>
+    Promise.resolve(
+      responseEnvelope({
+        documentMode: 'whole',
+        summary: 'One essay with links.',
+        groups: [{titlePath: 'Synthetic field notes', startOrdinal: 0}],
+      }),
+    ),
+  );
+  const run = (rows: string[]) =>
+    provider.proposeSplit(rows.map((text, ordinal) => ({ordinal, text})));
+  const result = await run(texts);
+  expect(
+    (await run([...texts.slice(0, 1), '~~~md', ...texts.slice(2), '~~~']))
+      .groups,
+  ).toHaveLength(1);
+  expect(result.groups).toEqual([
+    {titlePath: 'Synthetic field notes', startOrdinal: 0, endOrdinal: 1},
+    {titlePath: 'calibrating a sensor', startOrdinal: 2, endOrdinal: 4},
+    {titlePath: 'a clock simulator', startOrdinal: 5, endOrdinal: 8},
+  ]);
+  expect(
+    (
+      await run([
+        ...texts.slice(0, 2),
+        'Elsewhere on the web',
+        '[A](https://example.invalid/a)',
+        '◆ ◆ ◆',
+        '[B](https://example.invalid/b)',
+      ])
+    ).groups,
+  ).toHaveLength(1);
+  expect(
+    (
+      await run(
+        texts.map((s) => (s === 'Elsewhere on the web' ? '## Experiment' : s)),
+      )
+    ).groups,
+  ).toHaveLength(1);
+});
+
 it('moves a trailing category heading to its following reading item', async () => {
   const provider = new ResponsesEntrySplitProvider(BASE_CONFIG, () =>
     Promise.resolve(
@@ -377,8 +845,7 @@ describe.each([
             : '独立合集：1 条；相邻上下文合并 1 处。Preserve context',
         groups: [
           {
-            titlePath:
-              documentMode === 'whole' ? 'Synthetic experiment' : 'Procedure',
+            titlePath: 'Synthetic experiment',
             startOrdinal: 0,
             endOrdinal: 2,
           },
