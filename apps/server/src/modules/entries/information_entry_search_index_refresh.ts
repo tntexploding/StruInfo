@@ -8,6 +8,7 @@ import {
   INFORMATION_ENTRY_EMBEDDING_BATCH_MAXIMUM,
   InformationEntryRetrievalServiceError,
   type InformationEntrySearchIndexRefreshProgress,
+  type InformationEntrySearchIndexRefreshRequest,
   type InformationEntrySearchIndexRepositoryPort,
   type InformationEntryEmbeddingProviderPort,
   type InformationEntrySearchProjection,
@@ -32,6 +33,7 @@ interface SearchIndexRefreshDependencies {
 export async function refreshInformationEntrySearchIndex(
   dependencies: Readonly<SearchIndexRefreshDependencies>,
   limit: number,
+  documents?: InformationEntrySearchIndexRefreshRequest['documents'],
 ): Promise<Readonly<InformationEntrySearchIndexRefreshProgress>> {
   const loadBatch = dependencies.index.loadRefreshBatch?.bind(
     dependencies.index,
@@ -62,13 +64,15 @@ export async function refreshInformationEntrySearchIndex(
   }
   const provider = dependencies.embeddingProvider;
   limit = Math.min(limit, provider?.maximumBatchSize ?? limit);
-  const scope =
-    provider === undefined
-      ? {}
-      : {
+  const scope = {
+    ...(documents ? {documents} : {}),
+    ...(provider
+      ? {
           embeddingProvider: provider.providerKey,
           embeddingModel: provider.model,
-        };
+        }
+      : {}),
+  };
   const batch = await loadBatch(dependencies.workspaceId, {limit, ...scope});
   const entries = await loadEntries(
     dependencies.workspaceId,

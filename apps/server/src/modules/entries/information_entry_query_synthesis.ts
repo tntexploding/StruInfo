@@ -1,3 +1,5 @@
+import {entryExcerpt} from './entry_content.js';
+import {prepareClaimReview, selectedReviewPassages} from './claim_review.js';
 import {entryTagWords} from './entry_tags.js';
 import {searchCurrentInformationEntries} from './information_entry_search.js';
 import type {InformationEntryAssociationRepositoryPort} from './information_entry_association_repository.js';
@@ -13,6 +15,7 @@ import {
   InformationEntryQuerySynthesisServiceError,
   type InformationEntryQuerySynthesisClaim,
   type InformationEntryQuerySynthesisEvidence,
+  type InformationEntryQuerySynthesisProviderEvidence,
   type InformationEntryQuerySynthesisProviderPort,
   type InformationEntryQuerySynthesisProviderResult,
   type InformationEntryQuerySynthesisRequest,
@@ -63,10 +66,7 @@ export class InformationEntryQuerySynthesisService implements InformationEntryQu
       }
       throw error;
     }
-    const accepted = acceptProviderResult(
-      generated,
-      new Set(evidence.map((item) => item.handle)),
-    );
+    const accepted = acceptProviderResult(generated, evidence);
     return Object.freeze({
       requestId: request.requestId,
       querySha256,
@@ -74,7 +74,7 @@ export class InformationEntryQuerySynthesisService implements InformationEntryQu
       model: this.model,
       promptVersion: this.promptVersion,
       ...accepted,
-      evidence,
+      evidence: evidence.map(publicSynthesisEvidence),
     });
   }
   public async retrieve(
@@ -125,6 +125,7 @@ export class InformationEntryQuerySynthesisService implements InformationEntryQu
             : [],
         ),
       ),
+      request.question,
     );
     return {querySha256: search.querySha256, evidence};
   }
@@ -136,6 +137,7 @@ export function prepareInformationEntryQuerySynthesisEvidence(
     string,
     Readonly<{start: number; end: number}>
   > = new Map(),
+  question = '',
 ): readonly Readonly<InformationEntryQuerySynthesisEvidence>[] {
   const selected = entries.slice(
     0,
@@ -153,24 +155,37 @@ export function prepareInformationEntryQuerySynthesisEvidence(
         Math.max(1, selected.length),
     ),
   );
+  let reviewRoom = 6_000;
   return Object.freeze(
     selected.map((entry, index) => {
-      const body = Array.from(entry.value.body);
-      const passage = passages.get(entry.entryId);
-      // Embedding ranges use JS string offsets; excerpt limits use Unicode code points.
-      const start = passage
-        ? Array.from(entry.value.body.slice(0, passage.start)).length
-        : 0;
-      const excerpt = body.slice(start, start + excerptLimit).join('');
+      const {titlePath, excerpt, start, truncated} = entryExcerpt(
+        entry,
+        excerptLimit,
+        passages.get(entry.entryId)?.start,
+        question,
+      );
+      const handle = 'E' + String(index + 1).padStart(2, '0');
+      const end = start + Array.from(excerpt).length;
+      const claimReview = prepareClaimReview(
+        entry,
+        handle,
+        question,
+        {start, end},
+        Math.min(2800, reviewRoom),
+      );
+      if (claimReview)
+        reviewRoom -= Array.from(JSON.stringify(claimReview)).length;
       return Object.freeze({
-        handle: `E${String(index + 1).padStart(2, '0')}`,
+        handle,
+        ...(claimReview ? {claimReview} : {}),
         entryId: entry.entryId,
         entryRevision: entry.revision,
         snapshotId: entry.snapshotId,
         fragmentIds: Object.freeze([...entry.value.fragmentIds]),
-        titlePath: entry.value.titlePath,
+        titlePath,
         excerpt,
-        truncated: body.length > excerptLimit,
+        ...(start ? {excerptStart: start} : {}),
+        truncated,
         contentKeywords: Object.freeze(entryTagWords(entry.value)),
         ...(entry.value.typeKeyword === undefined
           ? {}
@@ -190,13 +205,27 @@ export function prepareInformationEntryQuerySynthesisEvidence(
   );
 }
 
-function providerEvidence(
-  evidence: Readonly<InformationEntryQuerySynthesisEvidence>,
+export function publicSynthesisEvidence<
+  T extends InformationEntryQuerySynthesisProviderEvidence,
+>(evidence: T) {
+  const {claimReview, ...source} = evidence;
+  void claimReview;
+  return source;
+}
+
+export function providerEvidence(
+  evidence: Readonly<InformationEntryQuerySynthesisProviderEvidence>,
 ) {
   return Object.freeze({
     handle: evidence.handle,
+    ...(evidence.origin ? {origin: evidence.origin} : {}),
+    ...(evidence.url ? {url: evidence.url} : {}),
+    ...(evidence.retrievedAt ? {retrievedAt: evidence.retrievedAt} : {}),
+    ...(evidence.contentKind ? {contentKind: evidence.contentKind} : {}),
     titlePath: evidence.titlePath,
     excerpt: evidence.excerpt,
+    ...(evidence.claimReview ? {claimReview: evidence.claimReview} : {}),
+    ...(evidence.excerptStart ? {excerptStart: evidence.excerptStart} : {}),
     truncated: evidence.truncated,
     contentKeywords: evidence.contentKeywords,
     ...(evidence.typeKeyword === undefined
@@ -208,7 +237,10 @@ function providerEvidence(
 
 export function acceptProviderResult(
   value: Readonly<InformationEntryQuerySynthesisProviderResult>,
-  handles: ReadonlySet<string>,
+  evidence: readonly Pick<
+    InformationEntryQuerySynthesisEvidence,
+    'handle' | 'claimReview' | 'excerpt' | 'excerptStart'
+  >[],
 ): Readonly<{
   answer: string;
   evidenceStatus: InformationEntryQuerySynthesisProviderResult['evidenceStatus'];
@@ -224,6 +256,7 @@ export function acceptProviderResult(
       'ai_provider_invalid_response',
     );
   }
+  const handles = new Set(evidence.map((s) => s.handle));
   if (
     (value.evidenceStatus !== 'insufficient' && value.claims.length === 0) ||
     value.claims.some(
@@ -241,12 +274,25 @@ export function acceptProviderResult(
     answer: value.answer,
     evidenceStatus: value.evidenceStatus,
     claims: Object.freeze(
-      value.claims.map((claim) =>
-        Object.freeze({
+      value.claims.map((claim) => {
+        let quotes;
+        try {
+          quotes = selectedReviewPassages(
+            claim.quoteRefs ?? [],
+            evidence,
+            claim.evidenceRefs,
+          );
+        } catch {
+          throw new InformationEntryQuerySynthesisServiceError(
+            'ai_query_invalid_citations',
+          );
+        }
+        return Object.freeze({
           statement: claim.statement,
           evidenceRefs: Object.freeze([...claim.evidenceRefs]),
-        }),
-      ),
+          ...(quotes.length ? {quotes} : {}),
+        });
+      }),
     ),
     limitations: Object.freeze([...value.limitations]),
   });

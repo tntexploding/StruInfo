@@ -21,9 +21,17 @@ export interface BatchManifest {
   from: string;
   to: string;
   batchSize: number;
+  groupSizes?: number[];
   sources: BatchSource[];
   articles: (Candidate & {batch: number})[];
-  excluded: {id: string; url: string; subscriptionId: string; reason: string}[];
+  excluded: {
+    id: string;
+    url: string;
+    subscriptionId: string;
+    reason: string;
+    title?: string;
+    publishedAt?: string;
+  }[];
   reserve: Candidate[];
   task: {
     maxEntries?: number;
@@ -113,6 +121,8 @@ export function prepareManifest(input: PreparationInput): BatchManifest {
         id: row.id,
         url: row.url,
         subscriptionId: row.subscriptionId,
+        title: row.title,
+        ...(row.publishedAt ? {publishedAt: row.publishedAt} : {}),
         reason,
       });
     else {
@@ -204,14 +214,30 @@ export function validateManifest(m: BatchManifest): void {
     m.sources.length > 32
   )
     throw new Error('invalid_batch_sources');
+  if (
+    m.groupSizes !== undefined &&
+    (m.format !== 'struinfo.historical-batch.v2' ||
+      !Array.isArray(m.groupSizes) ||
+      m.groupSizes.some(
+        (size) => !Number.isInteger(size) || size < 1 || size > m.batchSize,
+      ) ||
+      m.groupSizes.reduce((sum, size) => sum + size, 0) !== m.articles.length)
+  )
+    throw new Error('invalid_batch_groups');
+  let batch = 1,
+    end = m.groupSizes?.[0] ?? m.batchSize;
   for (const [index, a] of m.articles.entries()) {
+    if (index === end) {
+      batch++;
+      end += m.groupSizes?.[batch - 1] ?? m.batchSize;
+    }
     const identity = historyIdentity(a.url);
     if (
       !/^[a-f0-9]{64}$/u.test(a.id) ||
       ids.has(a.id) ||
       seen.has(identity) ||
       !m.sources.some((s) => s.subscriptionId === a.subscriptionId) ||
-      a.batch !== Math.floor(index / m.batchSize) + 1 ||
+      a.batch !== batch ||
       !a.publishedAt ||
       a.publishedAt.slice(0, 10) < m.from ||
       a.publishedAt.slice(0, 10) > m.to ||

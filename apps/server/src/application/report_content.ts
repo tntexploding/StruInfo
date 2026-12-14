@@ -1,3 +1,4 @@
+import {selectedReviewPassages} from '../modules/entries/claim_review.js';
 import {reportPeriod} from './report_selection.js';
 import type {
   ReportRecord,
@@ -10,6 +11,7 @@ import {OperationError} from './operation_error.js';
 export function validateStory(
   story: ReportStory,
   allowed: ReadonlySet<number>,
+  sources: readonly ReportSource[],
 ) {
   for (const point of story.points) {
     if (
@@ -17,6 +19,29 @@ export function validateStory(
       point.sources.some((id) => !allowed.has(id))
     )
       throw new OperationError('invalid_input', 'invalid_report_citation');
+    const saved = point.quotes;
+    if (saved?.length) {
+      try {
+        const exact = selectedReviewPassages(
+          saved.map((p) => p.ref),
+          sources,
+          point.sources,
+        );
+        if (
+          saved.some((p, i) => {
+            const original = exact[i];
+            return (
+              original?.quote !== p.quote ||
+              original.start !== p.start ||
+              original.end !== p.end
+            );
+          })
+        )
+          throw new Error('Stale quotation');
+      } catch {
+        throw new OperationError('invalid_input', 'invalid_report_citation');
+      }
+    }
   }
 }
 export function validateReportState(state: ReportState) {
@@ -47,8 +72,8 @@ export function validateReportState(state: ReportState) {
     )
       throw new OperationError('invalid_input', 'invalid_report_group');
     item.group.sources.forEach((id) => grouped.add(id));
-    if (item.draft) validateStory(item.draft, allowed);
-    if (item.edited) validateStory(item.edited, allowed);
+    if (item.draft) validateStory(item.draft, allowed, state.sources);
+    if (item.edited) validateStory(item.edited, allowed, state.sources);
   }
   for (const group of state.otherGroups ?? []) {
     if (
@@ -113,6 +138,10 @@ export function renderReportMarkdown(report: ReportRecord) {
             ? ' ' + point.sources.map((id) => '[' + String(id) + ']').join(' ')
             : ''),
         '',
+        ...(point.quotes ?? []).flatMap((p) => [
+          '> [' + p.ref.slice(0, p.ref.indexOf('.')) + '] ' + plain(p.quote),
+          '',
+        ]),
       );
     }
     lines.push(

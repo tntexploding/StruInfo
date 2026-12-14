@@ -18,7 +18,7 @@ const W = '00000000-0000-4000-8000-000000000001',
   SUB = '00000000-0000-4000-8000-000000000003',
   OTHER = '00000000-0000-4000-8000-000000000004';
 const owner = ExecutionAuthority.owner(W);
-function fixture() {
+function fixture(budget?: ConstructorParameters<typeof IngestionService>[5]) {
   let policy: IngestionPolicy = structuredClone(EMPTY_INGESTION_POLICY);
   const items = new Map<string, IngestionItem>(),
     tasks = new Map<string, AgentTask>();
@@ -121,6 +121,7 @@ function fixture() {
         {subscriptionId: SUB, isPrivate: false},
         {subscriptionId: OTHER, isPrivate: true},
       ]),
+    budget,
   );
   const enable = () =>
     service.savePolicy(owner, policy.revision, {
@@ -154,6 +155,42 @@ function fixture() {
   };
 }
 describe('new-material ingestion policy and queue', () => {
+  it('waits before admission and resumes only a funded daily checkpoint', async () => {
+    const budget = {
+      batchId: 'daily',
+      model: 'synthetic-model',
+      paused: true,
+      remainingCny: 1,
+    };
+    const f = fixture(() => Promise.resolve(budget));
+    await f.enable();
+    f.add();
+    await f.service.poll();
+    expect(f.items.get(S)?.admittedAt).toBeUndefined();
+    budget.paused = false;
+    await f.service.poll();
+    const task = requireOperationValue(f.tasks.get(S));
+    if (task.request.kind !== 'document') throw Error();
+    f.tasks.set(S, {
+      ...task,
+      request: {...task.request, budgetId: 'daily'},
+      state: {
+        ...task.state,
+        status: 'paused',
+        errorCode: 'ai_batch_budget_paused',
+        budgetRequiredNanoCny: 500000,
+      },
+    });
+    budget.remainingCny = 0.0001;
+    await f.service.poll();
+    expect(f.taskPort.resume).not.toHaveBeenCalled();
+    budget.remainingCny = 0.01;
+    await f.service.poll();
+    expect(f.taskPort.resume).toHaveBeenCalledOnce();
+    budget.batchId = 'other';
+    await f.service.poll();
+    expect(f.items.get(S)?.errorCode).toBe('ingestion_budget_changed');
+  });
   it('allows queue takeover even when task cancellation races with progress', async () => {
     const f = fixture();
     await f.enable();

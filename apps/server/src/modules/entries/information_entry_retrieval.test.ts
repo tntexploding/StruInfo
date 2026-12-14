@@ -288,6 +288,39 @@ describe('InformationEntryRetrievalService', () => {
     expect(fixture.replacements).toBe(1);
   });
 
+  it('keeps complete index counts when the embedding allowance runs out', async () => {
+    const fixture = harness();
+    await fixture.service.rebuild();
+    const embed = vi.fn();
+    const service = new InformationEntryRetrievalService({
+      workspaceId: WORKSPACE_ID,
+      entries: fixture.entryRepository,
+      associations: fixture.associationRepository,
+      index: fixture.indexRepository,
+      embeddingProvider: {
+        providerKey: 'synthetic-embedding-v1',
+        model: 'synthetic-2d',
+        embed,
+      },
+      embeddingEnabled: () => Promise.resolve(false),
+    });
+    expect(await service.status()).toMatchObject({
+      embeddedProjectionCount: 2,
+      semanticSearchReady: false,
+      semanticSearchAvailable: false,
+    });
+    const result = await service.search({
+      text: 'Alpha',
+      retrievalMode: 'hybrid',
+      limit: 5,
+      includePrivate: false,
+      onlyPrivate: false,
+    });
+    expect(result.retrievalFallback).toBe('embedding_unavailable');
+    expect(result.items.length).toBeGreaterThan(0);
+    expect(embed).not.toHaveBeenCalled();
+  });
+
   it('ranks semantic results and keeps lexical-only evidence in hybrid mode', async () => {
     const fixture = harness();
     await fixture.service.rebuild();

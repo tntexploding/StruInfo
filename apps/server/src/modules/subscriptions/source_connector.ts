@@ -235,6 +235,7 @@ export type SourceConnectorImportResult =
   | Readonly<{
       status: 'failed';
       documentIndex: number;
+      detail?: string;
       code:
         | 'validation_failed'
         | 'conflict'
@@ -422,6 +423,9 @@ export async function importSourceConnectorDocuments(
         status: 'failed' as const,
         documentIndex,
         code: imported.status,
+        ...(imported.status === 'validation_failed'
+          ? {detail: imported.code}
+          : {}),
       });
     }
     importedDocuments.push({

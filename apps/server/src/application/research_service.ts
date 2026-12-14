@@ -1,7 +1,11 @@
 import {z} from 'zod';
 import {randomUUID} from 'node:crypto';
 import type {InformationEntryQuerySynthesisService} from '../modules/entries/information_entry_query_synthesis.js';
-import {acceptProviderResult} from '../modules/entries/information_entry_query_synthesis.js';
+import {
+  acceptProviderResult,
+  publicSynthesisEvidence,
+  providerEvidence,
+} from '../modules/entries/information_entry_query_synthesis.js';
 import type {
   InformationEntryQuerySynthesisProviderPort,
   InformationEntryQuerySynthesisProviderEvidence,
@@ -350,8 +354,11 @@ export class ResearchService {
     await this.visibleAnswer({evidence});
     await this.deps.checkAllowed();
     const result = acceptProviderResult(
-      await this.deps.answer.synthesize(q.question, evidence),
-      new Set(evidence.map((e) => e.handle)),
+      await this.deps.answer.synthesize(
+        q.question,
+        evidence.map(providerEvidence),
+      ),
+      evidence,
     );
     return {
       ...result,
@@ -362,7 +369,7 @@ export class ResearchService {
           ? ['部分网页只提供摘要，未读取正文。']
           : []),
       ],
-      evidence,
+      evidence: evidence.map(publicSynthesisEvidence),
     };
   }
   async execute(a: ExecutionAuthority, name: string, input: unknown) {

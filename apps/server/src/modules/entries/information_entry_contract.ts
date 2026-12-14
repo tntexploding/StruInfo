@@ -34,6 +34,10 @@ export const ENTRY_CHUNK_MODES = ['split', 'whole'] as const;
 export const ENTRY_ANNOTATION_ORIGINS = ['manual', 'rule', 'ai'] as const;
 export const ENTRY_TEXT_SEARCH_MODES = ['exact', 'substring', 'fuzzy'] as const;
 export const ENTRY_TEXT_SEARCH_FIELDS = ['title', 'body', 'tags'] as const;
+export const ENTRY_SEARCH_FIELD_CHOICES = [
+  ...ENTRY_TEXT_SEARCH_FIELDS,
+  'original',
+] as const;
 export const ENTRY_RETRIEVAL_MODES = ['lexical', 'semantic', 'hybrid'] as const;
 
 export type EntryTypeKeyword = (typeof ENTRY_TYPE_KEYWORDS)[number];
@@ -41,7 +45,7 @@ export type EntryDomainKeyword = (typeof ENTRY_DOMAIN_KEYWORDS)[number];
 export type EntryChunkMode = (typeof ENTRY_CHUNK_MODES)[number];
 export type EntryAnnotationOrigin = (typeof ENTRY_ANNOTATION_ORIGINS)[number];
 export type EntryTextSearchMode = (typeof ENTRY_TEXT_SEARCH_MODES)[number];
-export type EntryTextSearchField = (typeof ENTRY_TEXT_SEARCH_FIELDS)[number];
+export type EntryTextSearchField = (typeof ENTRY_SEARCH_FIELD_CHOICES)[number];
 export type EntryRetrievalMode = (typeof ENTRY_RETRIEVAL_MODES)[number];
 export type EntryAssessmentScore = 1 | 2 | 3 | 4 | 5;
 

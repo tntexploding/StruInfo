@@ -2,7 +2,7 @@ import {entryTagWords} from '../../modules/entries/entry_tags.js';
 import {sourceProcessingInstructions} from '../../application/source_processing_scope.js';
 import {documentProcessingInstructions} from '../../modules/processing/document_processing_standard.js';
 import {parseResponseJson} from './response_json.js';
-import {entryTagSubject} from './entry_tag_subject.js';
+import {entryContent} from '../../modules/entries/entry_content.js';
 import {
   relationPassages,
   resolveRelationEvidence,
@@ -267,7 +267,7 @@ function providerEntry(
   entry: Readonly<CurrentInformationEntry>,
   endpoint: 'A' | 'B',
 ) {
-  const subject = entryTagSubject(entry);
+  const subject = entryContent(entry);
   const passages = relationPassages(subject.body, endpoint);
   return {
     titlePath: subject.titlePath,

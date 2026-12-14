@@ -2,20 +2,20 @@ import {NodeTimerScheduler, type TimerScheduler} from './deadline.js';
 import type {RuntimeResource} from './runtime_resource.js';
 import type {RuntimeLogger} from '../logging/structured_logger.js';
 
-/** The same durable queue covers manual uploads and every subscription connector. */
-export class IngestionScheduler implements RuntimeResource {
-  public readonly name = 'ingestion-scheduler';
+/** Each worker schedules its next poll only after the previous one has settled. */
+export class BackgroundScheduler implements RuntimeResource {
   private accepting = true;
   private handle: unknown;
   private active: Promise<void> = Promise.resolve();
   public constructor(
-    private readonly poll: () => Promise<void>,
+    public readonly name: 'ingestion-scheduler' | 'embedding-scheduler',
+    private readonly poll: () => Promise<boolean>,
     private readonly logger: RuntimeLogger,
     private readonly timer: TimerScheduler = new NodeTimerScheduler(),
   ) {
     this.schedule(1000);
   }
-  private schedule(ms = 60_000) {
+  private schedule(ms: number) {
     if (!this.accepting) return;
     this.handle = this.timer.set(() => {
       this.handle = undefined;
@@ -23,14 +23,22 @@ export class IngestionScheduler implements RuntimeResource {
     }, ms);
   }
   private async run() {
+    let delay = 60_000;
     try {
-      await this.poll();
+      const hasMore = await this.poll();
+      if (hasMore) delay = 0;
     } catch {
-      this.logger.write('warn', 'ingestion_poll_failed', {
-        code: 'ingestion_unavailable',
-      });
+      if (this.name === 'embedding-scheduler') {
+        this.logger.write('warn', 'embedding_refresh_failed', {
+          code: 'embedding_refresh_unavailable',
+        });
+      } else {
+        this.logger.write('warn', 'ingestion_poll_failed', {
+          code: 'ingestion_unavailable',
+        });
+      }
     } finally {
-      this.schedule();
+      this.schedule(delay);
     }
   }
   public stopAccepting() {

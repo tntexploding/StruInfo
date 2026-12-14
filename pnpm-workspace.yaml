@@ -22,6 +22,8 @@ allowBuilds:
 
 # Security repair for GHSA-x5fp-wj9c-mxmx and GHSA-4mjr-xmp4-gh2g.
 overrides:
+  # Keep the MCP and tooling dependency on the patched 7.x line.
+  cross-spawn: 7.1.1
   qs: 6.16.1
   # GHSA-wc9g-mqfw-jrwm, GHSA-qfvm-cv95-jqjf, GHSA-535w-7cp7-47q4, GHSA-qvfw-j98x-7q72.
   multer: 2.5.0
@@ -33,7 +35,7 @@ overrides:
   # GHSA-6j4f-fj2g-mc7p and GHSA-68fv-2mgg-jv7q.
   brace-expansion: 5.0.12
   # GHSA-g3hv-75wg-m249: bound glob pattern amplification in build tools.
-  minimatch: 11.0.1
+  minimatch: 11.0.13
   source-map-js: 1.2.2
 
   # October 28 security reconciliation: MCP/Vite direct pins and constrained parsers.

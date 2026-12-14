@@ -65,7 +65,7 @@ const MAXIMUM_PREFERENCES_FILE_BYTES = 512 * 1024;
 /** Workspace-scoped personal UI preferences under the external data root. */
 export class LocalReviewPreferencesStore implements ReviewPreferencesStore {
   readonly #preferencesRoot: string;
-  readonly #writeTails = new Map<string, Promise<void>>();
+  readonly #accessTails = new Map<string, Promise<void>>();
   readonly #restoreAttempts = new Map<string, {active: boolean}>();
 
   public constructor(preferencesRoot: string) {
@@ -76,9 +76,13 @@ export class LocalReviewPreferencesStore implements ReviewPreferencesStore {
     validateWorkspaceId(workspaceId);
     const attempt = this.#restoreAttempts.get(workspaceId);
     this.#assertRestoreAvailable(workspaceId, attempt);
-    const preferences = await this.#loadUnlocked(workspaceId);
-    this.#assertRestoreAvailable(workspaceId, attempt);
-    return preferences;
+    // Windows bind mounts can briefly hide the target during a rename.
+    return this.#withWorkspaceAccess(workspaceId, async () => {
+      this.#assertRestoreAvailable(workspaceId, attempt);
+      const preferences = await this.#loadUnlocked(workspaceId);
+      this.#assertRestoreAvailable(workspaceId, attempt);
+      return preferences;
+    });
   }
 
   async #loadUnlocked(
@@ -151,7 +155,7 @@ export class LocalReviewPreferencesStore implements ReviewPreferencesStore {
     validateWorkspaceId(workspaceId);
     const attempt = this.#restoreAttempts.get(workspaceId);
     this.#assertRestoreAvailable(workspaceId, attempt);
-    return this.#serializeWrite(workspaceId, () => {
+    return this.#withWorkspaceAccess(workspaceId, () => {
       this.#assertRestoreAvailable(workspaceId, attempt);
       return this.#saveUnlocked(
         workspaceId,
@@ -178,7 +182,7 @@ export class LocalReviewPreferencesStore implements ReviewPreferencesStore {
     validateWorkspaceId(workspaceId);
     const attempt = this.#restoreAttempts.get(workspaceId);
     this.#assertRestoreAvailable(workspaceId, attempt);
-    return this.#serializeWrite(workspaceId, async () => {
+    return this.#withWorkspaceAccess(workspaceId, async () => {
       this.#assertRestoreAvailable(workspaceId, attempt);
       const current = await this.#loadUnlocked(workspaceId);
       const update = updater(current);
@@ -200,7 +204,7 @@ export class LocalReviewPreferencesStore implements ReviewPreferencesStore {
     if (replacement.workspaceId !== workspaceId) throw invalid();
     const previousAttempt = this.#restoreAttempts.get(workspaceId);
     this.#assertRestoreAvailable(workspaceId, previousAttempt);
-    return this.#serializeWrite(workspaceId, async () => {
+    return this.#withWorkspaceAccess(workspaceId, async () => {
       this.#assertRestoreAvailable(workspaceId, previousAttempt);
       const attempt = {active: true};
       this.#restoreAttempts.set(workspaceId, attempt);
@@ -351,24 +355,24 @@ export class LocalReviewPreferencesStore implements ReviewPreferencesStore {
     }
   }
 
-  async #serializeWrite<T>(
+  async #withWorkspaceAccess<T>(
     workspaceId: string,
     operation: () => Promise<T>,
   ): Promise<T> {
-    const previous = this.#writeTails.get(workspaceId) ?? Promise.resolve();
+    const previous = this.#accessTails.get(workspaceId) ?? Promise.resolve();
     let release: () => void = () => undefined;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
     const tail = previous.catch(() => undefined).then(() => gate);
-    this.#writeTails.set(workspaceId, tail);
+    this.#accessTails.set(workspaceId, tail);
     await previous.catch(() => undefined);
     try {
       return await operation();
     } finally {
       release();
-      if (this.#writeTails.get(workspaceId) === tail) {
-        this.#writeTails.delete(workspaceId);
+      if (this.#accessTails.get(workspaceId) === tail) {
+        this.#accessTails.delete(workspaceId);
       }
     }
   }

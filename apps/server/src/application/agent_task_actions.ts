@@ -97,6 +97,17 @@ export class AgentTaskActions {
       requireOperationValue(task.state.sourceSplit),
     );
   }
+  public async maintainSourceSplit(
+    step: AgentTaskStep,
+    beforeCall: () => Promise<void>,
+  ) {
+    if (step.sourceSplit)
+      await this.deps.sourceSplit?.maintain(
+        step.targetId,
+        step.sourceSplit,
+        beforeCall,
+      );
+  }
   public async applySourceSplit(task: AgentTask, step: AgentTaskStep) {
     const request = task.request;
     if (request.kind !== 'document')
@@ -106,12 +117,12 @@ export class AgentTaskActions {
         (r) => r.recipeId === step.sourceSplit?.recipeId,
       ),
     );
-    await requireOperationValue(this.deps.sourceSplit).apply(
-      step.targetId,
-      recipe,
-      false,
-      true,
-      (rows) => {
+    const service = requireOperationValue(this.deps.sourceSplit);
+    // Only preparation may fall back. A failed write must never start another split.
+    const progress = {prepared: false};
+    try {
+      await service.apply(step.targetId, recipe, false, true, (rows) => {
+        progress.prepared = true;
         if (rows.length > request.maxEntries)
           throw new OperationError('rejected', 'recipe_entry_capacity');
         const tags = this.deps.tags?.supportsTagBatch
@@ -126,8 +137,33 @@ export class AgentTaskActions {
             'rejected',
             'insufficient_document_call_budget',
           );
-      },
-    );
+      });
+    } catch (error) {
+      if (
+        progress.prepared ||
+        recipe.scope.kind === 'document' ||
+        !(error instanceof OperationError) ||
+        ![
+          'recipe_coverage_invalid',
+          'recipe_boundary_mismatch',
+          'recipe_structure_mismatch',
+          'recipe_format_mismatch',
+        ].includes(error.code)
+      )
+        throw error;
+      const decision = {
+        ...requireOperationValue(step.sourceSplit),
+        outcome: recipe.settings.onMismatch,
+        reason: error.code,
+      };
+      await service.recordRuleFailure(
+        step.targetId,
+        requireOperationValue(task.state.sourceSplit),
+        decision,
+      );
+      return decision;
+    }
+    return undefined;
   }
   public get model() {
     return this.deps.split?.model;
@@ -462,6 +498,13 @@ export class AgentTaskActions {
     const entries = new Map(
       (await this.entries()).map((entry) => [entry.entryId, entry]),
     );
+    const lastFailure = task.state.lastModelFailure;
+    if (
+      first.attempt > 0 &&
+      lastFailure?.stage === 'tags' &&
+      lastFailure.code === 'ai_provider_invalid_response'
+    )
+      return [first];
     const maximum = entryBatchSizeForAttempt(first.attempt);
     for (const step of task.state.steps) {
       if (
@@ -503,12 +546,26 @@ export class AgentTaskActions {
       })),
     );
   }
-  public async tagCallEstimate(proposal: ProcessingProposal) {
+  public async tagCallEstimate(
+    proposal: ProcessingProposal,
+    step?: AgentTaskStep,
+    frozen?: AgentTask['state']['sourceSplit'],
+  ) {
     const payload = proposal.splitPayload;
     const count = payload?.entries.length ?? 0;
+    const batch =
+      this.deps.tags?.supportsTagBatch &&
+      typeof this.deps.tags.startBatch === 'function';
+    const check = this.deps.sourceSplit && frozen && step?.sourceSplit;
     if (
-      !this.deps.tags?.supportsTagBatch ||
-      !this.deps.tags.startBatch ||
+      check &&
+      (!this.deps.blobStore ||
+        proposal.targetSnapshotId !== step.targetId ||
+        !payload)
+    )
+      throw new OperationError('rejected', 'ai_proposal_invalid');
+    if (
+      (!batch && !check) ||
       !this.deps.blobStore ||
       !proposal.targetSnapshotId ||
       !payload
@@ -526,6 +583,16 @@ export class AgentTaskActions {
     );
     const entries = prepareAiSplitInformationEntries(snapshot, payload.entries);
     if (!entries) throw new OperationError('rejected', 'ai_proposal_invalid');
+    if (check)
+      await this.deps.sourceSplit.checkResult(
+        step.targetId,
+        frozen,
+        check,
+        entries.map((e) => e.value.body),
+        entries.map((e) => e.value.titlePath),
+        snapshot.structures[0]?.normalizedText,
+      );
+    if (!batch) return count;
     return entryBatchCallEstimate(
       entries,
       tagBatchEntrySize,
@@ -734,6 +801,15 @@ export class AgentTaskActions {
         ))
     )
       throw new OperationError('conflict', 'document_structure_changed');
+    const split = task.state.steps.find((s) => s.kind === 'split')?.sourceSplit;
+    if (split && task.state.sourceSplit)
+      await this.deps.sourceSplit?.checkResult(
+        snapshotId,
+        task.state.sourceSplit,
+        split,
+        entries.map((e) => e.value.body),
+        entries.map((e) => e.value.titlePath),
+      );
     return entries.map((e) => ({
       kind: 'tags',
       targetId: e.entryId,

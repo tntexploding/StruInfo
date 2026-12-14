@@ -335,6 +335,7 @@ describe('importSourceConnectorDocuments', () => {
       status: 'failed',
       documentIndex: 0,
       code: 'validation_failed',
+      detail: 'invalid_resource',
     });
   });
 });

@@ -1,20 +1,43 @@
-import type {HistorySession} from '../modules/subscriptions/source_history.js';
+import type {
+  HistoryItemResult,
+  HistorySession,
+} from '../modules/subscriptions/source_history.js';
 import type {IntakeRecord} from './document_intake_contract.js';
 import type {AgentTask} from './agent_task_contract.js';
+import {
+  AI_BUDGET_WAIT,
+  isAiDispatchWait,
+} from '../modules/processing/ai_price_policy.js';
 import {OperationError} from './operation_error.js';
 
 type Task = AgentTask & {runtimeStatus?: string};
+export function currentHistoryJob(
+  job: NonNullable<HistoryItemResult['job']>,
+  task?: {status?: string | undefined; errorCode?: string | undefined},
+) {
+  if (!job.taskId || !job.finished || !job.reason || !task?.status) return job;
+  if (['succeeded', 'running', 'queued'].includes(task.status)) {
+    const current = {...job, finished: task.status === 'succeeded'};
+    delete current.reason;
+    return current;
+  }
+  return task.errorCode ? {...job, reason: task.errorCode} : job;
+}
+
 export interface HistoryTaskPorts {
   limits(): Promise<{
     model: string;
     allowed: boolean;
     concurrency: number;
+    automaticRetryLimit?: number;
     maxModelCalls: number;
+    embeddingRemainingCny?: number;
     budget: {
       batchId: string;
       model: string;
       paused: boolean;
       remainingCny: number;
+      priceBlocked?: boolean;
     } | null;
   }>;
   receipt(id: string): Promise<IntakeRecord | undefined>;
@@ -31,7 +54,49 @@ export interface HistoryTaskPorts {
       maxEntries?: number;
     },
   ): Promise<Task>;
-  control(task: Task, action: 'resume' | 'pause'): Promise<Task>;
+  control(task: Task, action: 'resume' | 'pause' | 'recover'): Promise<Task>;
+  pauseBudget?(batchId: string): Promise<void>;
+  indexStatus?(
+    batchId: string,
+    documents: string[],
+    sessionId: string,
+  ): Promise<{
+    pending: number;
+    spentCny: number;
+    remainingCny: number;
+    requiredNanoCny?: number;
+    paused: boolean;
+  }>;
+}
+
+type Limits = Awaited<ReturnType<HistoryTaskPorts['limits']>>;
+export function historyGate(limits: Limits, budgetId: string) {
+  const budget = limits.budget;
+  if (
+    budget?.batchId !== budgetId ||
+    budget.paused ||
+    budget.remainingCny <= 0 ||
+    budget.model !== limits.model
+  )
+    return 'budget_wait';
+  if (!limits.allowed || budget.priceBlocked) return 'dispatch_wait';
+  return undefined;
+}
+
+export function historyGroupIds(plan: NonNullable<HistorySession['plan']>) {
+  const ids = [...plan.ids],
+    groups = plan.processing?.groups;
+  if (!groups) return ids;
+  if (
+    !Number.isInteger(groups.index) ||
+    groups.index < 0 ||
+    groups.index >= groups.sizes.length ||
+    groups.sizes.some((size) => !Number.isInteger(size) || size < 1) ||
+    groups.sizes.reduce((a, b) => a + b, 0) !== ids.length
+  )
+    throw new OperationError('conflict', 'history_selection_changed');
+  const offset = groups.sizes.slice(0, groups.index).reduce((a, b) => a + b, 0);
+  return ids.slice(offset, offset + (groups.sizes[groups.index] ?? 0));
 }
 
 const active = (t: Task) =>
@@ -93,16 +158,15 @@ export async function advanceHistoryTasks(
   if (!plan || !policy)
     throw new OperationError('conflict', 'history_selection_changed');
   const limits = await ports.limits();
-  if (
-    limits.budget?.batchId !== policy.budgetId ||
-    limits.budget.paused ||
-    limits.budget.remainingCny <= 0 ||
-    limits.budget.model !== limits.model
-  )
-    return 'budget_wait';
-  if (!limits.allowed) return 'dispatch_wait';
+  const rows = historyGroupIds(plan).flatMap(
+    (id) => plan.results.get(id) ?? [],
+  );
+  const gate = historyGate(limits, policy.budgetId);
   let running = 0;
-  for (const row of plan.results.values()) {
+  let waitingForBudget = false;
+  let recovery:
+    {task: Task; job: NonNullable<HistoryItemResult['job']>} | undefined;
+  for (const row of rows) {
     const job = row.job;
     if (!job?.taskId || job.finished) continue;
     const task = await ports.read(job.taskId);
@@ -112,11 +176,6 @@ export async function advanceHistoryTasks(
     )
       throw new OperationError('conflict', 'history_task_changed');
     if (
-      task.state.errorCode === 'ai_batch_budget_paused' &&
-      !task.pauseRequested
-    )
-      return 'budget_wait';
-    if (
       task.state.supersededBy ||
       task.cancelRequested ||
       ['succeeded', 'failed', 'cancelled'].includes(task.state.status)
@@ -125,24 +184,59 @@ export async function advanceHistoryTasks(
       if (task.state.errorCode) job.reason = task.state.errorCode;
       continue;
     }
+    if (task.runtimeStatus === 'running') {
+      running++;
+      continue;
+    }
+    const budgetHeld =
+      task.state.status === 'paused' && task.state.errorCode === AI_BUDGET_WAIT;
+    const planPaused =
+      job.pausedVersion !== undefined &&
+      task.pauseRequested &&
+      task.state.status === 'paused';
     if (
-      task.runtimeStatus === 'interrupted' ||
-      (task.state.status === 'queued' && task.runtimeStatus === 'idle') ||
-      (job.pausedVersion !== undefined &&
-        task.pauseRequested &&
-        task.state.status === 'paused')
+      planPaused ||
+      (!task.pauseRequested &&
+        (budgetHeld ||
+          task.runtimeStatus === 'interrupted' ||
+          task.state.status === 'queued'))
     ) {
-      if (!task.pauseRequested || job.pausedVersion !== undefined) {
-        await ports.control(task, 'resume');
-        delete job.pausedVersion;
-        await save();
-        return 'again';
+      if (
+        task.request.budgetId !== policy.budgetId ||
+        task.model !== limits.model ||
+        task.actorKind !== 'owner'
+      ) {
+        waitingForBudget = true;
+        continue;
       }
+      const retry = task.state.automaticRetry;
+      if (
+        retry?.notBefore &&
+        (Date.parse(retry.notBefore) > Date.now() ||
+          retry.used > Math.min(retry.limit, limits.automaticRetryLimit ?? 0))
+      ) {
+        running++;
+        continue;
+      }
+      // An in-flight request can release part of its reservation on settlement.
+      // Older checkpoints and transient journal errors have no amount to compare.
+      const required = task.state.budgetRequiredNanoCny;
+      if (
+        budgetHeld &&
+        (required
+          ? required > Math.round((limits.budget?.remainingCny ?? 0) * 1e9)
+          : Date.now() - Date.parse(task.updatedAt) < 30000)
+      ) {
+        waitingForBudget = true;
+        continue;
+      }
+      recovery ??= {task, job};
+      continue;
     }
     if (
-      active(task) ||
-      retrying(task) ||
-      (!task.pauseRequested &&
+      !task.pauseRequested &&
+      (active(task) ||
+        retrying(task) ||
         ['ai_price_window_closed', 'ai_operations_paused'].includes(
           task.state.errorCode ?? '',
         ))
@@ -153,8 +247,7 @@ export async function advanceHistoryTasks(
       job.reason = task.state.errorCode ?? 'task_paused';
     }
   }
-  if (running >= limits.concurrency) return 'running';
-  const pending = [...plan.results.values()].find(
+  const pending = rows.find(
     (row) =>
       row.snapshotId &&
       (row.status === 'imported' ||
@@ -165,7 +258,25 @@ export async function advanceHistoryTasks(
       !row.job?.taskId &&
       !row.job?.finished,
   );
-  if (!pending?.snapshotId) return running ? 'running' : 'finished';
+  if (!running && !pending && !recovery && !waitingForBudget) return 'finished';
+  if (gate) return gate;
+  if (running >= limits.concurrency) return 'running';
+  if (recovery) {
+    const {task, job} = recovery;
+    try {
+      await ports.control(task, task.pauseRequested ? 'resume' : 'recover');
+    } catch (error) {
+      if (!(
+        error instanceof OperationError && error.code === 'stale_task_version'
+      ))
+        throw error;
+      return 'again';
+    }
+    delete job.pausedVersion;
+    return 'again';
+  }
+  if (waitingForBudget) return 'budget_wait';
+  if (!pending?.snapshotId) return 'running';
   const id = pending.snapshotId;
   const job = (pending.job ??= {});
   const key = 'history-' + plan.id + '-' + id;
@@ -222,6 +333,12 @@ export async function advanceHistoryTasks(
       });
       job.taskId = task.taskId;
     } catch (error) {
+      if (
+        isAiDispatchWait(error) ||
+        (error instanceof OperationError &&
+          ['service_stopping', 'task_queue_unavailable'].includes(error.code))
+      )
+        throw error;
       if (!(error instanceof OperationError)) throw error;
       job.finished = true;
       job.reason = error.code;

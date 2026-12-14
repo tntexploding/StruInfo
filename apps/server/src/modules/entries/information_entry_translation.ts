@@ -93,7 +93,8 @@ export async function loadCachedEntrySearchTranslations(
     (request.text ?? '').trim() === '' ||
     (request.textFields !== undefined &&
       !request.textFields.some(
-        (field) => field === 'title' || field === 'body',
+        (field) =>
+          field === 'title' || field === 'body' || field === 'original',
       ))
   )
     return new Map();

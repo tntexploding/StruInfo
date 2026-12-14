@@ -1,10 +1,19 @@
 import {sourceProcessingInstructions} from '../../application/source_processing_scope.js';
 import {documentProcessingInstructions} from '../../modules/processing/document_processing_standard.js';
+import {generatedEntryTitle} from '../../modules/entries/information_entry.js';
 import {splitSourceTitle} from './split_source_title.js';
+import {
+  captionWithCommentary,
+  editorialLinkNotes,
+} from '../../modules/processing/editorial_links.js';
 import {parseResponseJson} from './response_json.js';
 import {
+  editorialCollection,
+  headingLabel,
   isPublicationOnly,
   isReferenceOnly,
+  publicationOnlyGroups,
+  mediaChapterReadingBlocks,
 } from '../../modules/processing/publication_context.js';
 import {documentModelInputLimit} from './document_model_capacity.js';
 import {isAiDispatchWait} from '../../modules/processing/ai_price_policy.js';
@@ -28,7 +37,7 @@ import {
   RESPONSE_METADATA_INSTRUCTIONS,
 } from './responses_metadata.js';
 
-export const OPENAI_SPLIT_PROMPT_VERSION = 'struinfo.openai-entry-split.v19';
+export const OPENAI_SPLIT_PROMPT_VERSION = 'struinfo.openai-entry-split.v29';
 const MAXIMUM_RESPONSE_BYTES = 1024 * 1024;
 
 export class ResponsesEntrySplitProvider implements AiSplitProposalProviderPort {
@@ -60,6 +69,26 @@ export class ResponsesEntrySplitProvider implements AiSplitProposalProviderPort 
       documentModelInputLimit(this.#config)
     )
       throw new AiSplitProposalProviderError('ai_split_input_unsupported');
+    const texts = sections.map((s) => s.text);
+    const reading = mediaChapterReadingBlocks(texts);
+    const readingSections =
+      reading === texts ||
+      !reading.some((text) => text.trim() && !headingOnly(text))
+        ? sections
+        : sections.map((s, i) => ({...s, text: reading[i] ?? s.text}));
+    const layout = editorialCollection(
+      readingSections.map((s) => s.text).join('\n\n'),
+    );
+    const roundup = layout?.kind === 'link-roundup';
+    const contents = collectionGroups(readingSections, layout);
+    const notes =
+      contents ||
+      roundup ||
+      layout?.kind === 'illustrated-series' ||
+      layout?.kind === 'uncertain-index' ||
+      layout?.kind === 'repeated-index'
+        ? []
+        : editorialGroupNotes(readingSections);
     let response: Response;
     try {
       response = await this.#fetch(responsesEndpoint(this.#config), {
@@ -68,7 +97,16 @@ export class ResponsesEntrySplitProvider implements AiSplitProposalProviderPort 
           Authorization: `Bearer ${this.#config.apiKey}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify(createRequest(this.#config, sections)),
+        body: JSON.stringify(
+          createRequest(
+            this.#config,
+            sections,
+            notes,
+            contents,
+            readingSections,
+            roundup,
+          ),
+        ),
         signal: AbortSignal.timeout(this.#config.timeoutMs),
       });
     } catch (error) {
@@ -105,16 +143,105 @@ export class ResponsesEntrySplitProvider implements AiSplitProposalProviderPort 
     } catch {
       fail();
     }
-    return decodePayload(payload, sections);
+    return decodePayload(payload, readingSections, notes, contents, roundup);
   }
+}
+
+function collectionGroups(
+  sections: readonly AiSplitProposalSection[],
+  layout: ReturnType<typeof editorialCollection>,
+) {
+  if (
+    !layout ||
+    layout.kind === 'link-roundup' ||
+    layout.kind === 'illustrated-series' ||
+    layout.kind === 'uncertain-index' ||
+    layout.kind === 'repeated-index'
+  )
+    return;
+  let offset = 0;
+  const packets = sections.map((section) => {
+    const start = offset;
+    offset += section.text.length + 2;
+    return {start, section};
+  });
+  let packet = 0;
+  const starts = layout.entries.map((heading, index) => {
+    while ((packets[packet + 1]?.start ?? Infinity) <= heading.start) packet++;
+    const current = packets[packet];
+    if (
+      !current ||
+      (index > 0 &&
+        current.section.text.slice(0, heading.start - current.start).trim())
+    )
+      throw new AiSplitProposalProviderError('ai_split_input_unsupported');
+    return {
+      titlePath: generatedEntryTitle(
+        layout.kind === 'numbered-issue'
+          ? headingLabel(heading.title).replace(/^\d+[.)、]\s+/u, '')
+          : headingLabel(heading.title),
+      ),
+      startOrdinal: index ? current.section.ordinal : 0,
+    };
+  });
+  if (starts.length > MAXIMUM_AI_SPLIT_ENTRIES)
+    throw new AiSplitProposalProviderError('ai_split_input_unsupported');
+  return starts.map((g, i) => ({
+    ...g,
+    endOrdinal: (starts[i + 1]?.startOrdinal ?? sections.length) - 1,
+  }));
+}
+
+function editorialGroupNotes(sections: readonly AiSplitProposalSection[]) {
+  const texts = sections.map((s) => s.text);
+  return editorialLinkNotes(texts).map((note, index) => {
+    let groupStart = note.start;
+    if (note.start === note.body) {
+      while (groupStart > 0 && headingOnly(texts[groupStart - 1] ?? ''))
+        groupStart--;
+      if (index === 0 && texts.slice(0, groupStart).every(isEditorialCover))
+        groupStart = 0;
+    }
+    return {...note, groupStart};
+  });
+}
+
+function isEditorialCover(text: string): boolean {
+  return (
+    isPublicationOnly(text) ||
+    text
+      .trim()
+      .split('\n')
+      .every((line) => {
+        const part = line.trim();
+        return (
+          !part ||
+          headingOnly(part) ||
+          /^!\[[^\]]*\]\([^\n]+\)$/u.test(part) ||
+          /^(?:封面图(?:片)?(?:来源|拍摄|来自|是)|Cover (?:image|photo)\b|>\s*(?:记录每周|订阅|Subscribe\b))/iu.test(
+            part,
+          )
+        );
+      })
+  );
 }
 
 function createRequest(
   config: Readonly<AiProposalProviderConfig>,
   sections: readonly Readonly<AiSplitProposalSection>[],
+  notes: ReturnType<typeof editorialGroupNotes>,
+  contents: ReturnType<typeof collectionGroups>,
+  reading: readonly Readonly<AiSplitProposalSection>[],
+  roundup: boolean,
 ): Readonly<Record<string, unknown>> {
-  const publicationOnlyOrdinals = sections
-    .filter((s) => isPublicationOnly(s.text))
+  const framing = roundup
+    ? publicationOnlyGroups(reading.map((s) => s.text))
+    : undefined;
+  const publicationOnlyOrdinals = reading
+    .filter(
+      (s, i) =>
+        (framing?.[i] ?? false) || !s.text.trim() || isPublicationOnly(s.text),
+    )
     .map((s) => s.ordinal);
   return Object.freeze({
     model: config.model,
@@ -130,7 +257,22 @@ function createRequest(
     ),
     instructions: [
       documentProcessingInstructions('split'),
+      ...(contents?.length === 1
+        ? [
+            'Keep this as one content group starting at 0. Use the supplied title. Navigation links, credits, schedules and dated pointers stay with the article or reference index.',
+          ]
+        : []),
       sourceProcessingInstructions('split'),
+      ...(roundup
+        ? [
+            'This is a collection of independent link commentaries under one heading. Use independent_entries. Start each topic at the first paragraph introducing its subject. Keep its explanation, quotes and all supporting URLs together. Several URLs can discuss the same event. Never start a topic at a bare URL. Attach the introduction to the first topic and the footer to the last. Give each topic its own descriptive title, not the issue title.',
+          ]
+        : []),
+      ...(notes.length
+        ? [
+            'editorialNoteStarts includes the preceding category heading and any opening cover in the first item. Keep a separate substantive lead at ordinal 0 when the first suggested item starts later.',
+          ]
+        : []),
       'Return a single JSON object without Markdown fences, commentary or schema-definition fields. Encode documentMode whole or independent_entries. Every group has exactly titlePath, startOrdinal, role and context. Return only the first ordinal of each group in strictly increasing order, starting with 0; do not emit endOrdinal. The application derives each end as the next start minus one, and the final end as the last source ordinal, so every section remains covered.',
       'Classify each span role before deciding independence: content means a substantive reading contribution; framing means a preface, cover, table of contents, sponsor or purchase invitation, recurring author catalogue, archive navigation, credits or subscription footer supporting the publication. Use framing even when it has a descriptive title. The application attaches framing to adjacent content and never creates a standalone Entry from it. Do not label a substantive product review, technical explanation or curated reference directory framing merely because it contains links or a brand. A mixed span containing substantive explanation remains content; do not discard its evidence.',
       'Mark each group context self, previous or next; the application merges adjacent dependencies. With a whole document return one group starting at 0. In an independent collection, separate self-contained linked stories or tools even if they share a category heading. For example, three unrelated source-linked recommendations in packets 1, 2 and 3 need separate starts, not one broad Tools group. linkedItemStarts, when present, identifies source-linked numbered packets, not proof that numbered steps in a tutorial are independent.',
@@ -140,8 +282,12 @@ function createRequest(
     ].join(' '),
     input: JSON.stringify({
       sections,
-      ...numberedCollectionHints(sections),
-      ...linkedCollectionHints(sections),
+      ...(contents ? {editorialSections: contents} : {}),
+      ...numberedCollectionHints(reading),
+      ...linkedCollectionHints(reading),
+      ...(notes.length
+        ? {editorialNoteStarts: notes.map((note) => note.groupStart)}
+        : {}),
       ...(publicationOnlyOrdinals.length > 0 ? {publicationOnlyOrdinals} : {}),
     }),
     text: {
@@ -157,13 +303,17 @@ function createRequest(
             summary: {type: 'string', minLength: 1, maxLength: 240},
             documentMode: {
               type: 'string',
-              enum: ['whole', 'independent_entries'],
+              enum: roundup
+                ? ['independent_entries']
+                : contents?.length === 1
+                  ? ['whole']
+                  : ['whole', 'independent_entries'],
             },
             groups: {
               type: 'array',
-              minItems: 1,
+              minItems: roundup ? 2 : 1,
               // Framing spans do not consume the final 64-Entry allowance.
-              maxItems: sections.length,
+              maxItems: contents?.length === 1 ? 1 : sections.length,
               items: {
                 type: 'object',
                 additionalProperties: false,
@@ -216,11 +366,15 @@ function extractOutputText(value: unknown): string {
 function decodePayload(
   value: unknown,
   sections: readonly Readonly<AiSplitProposalSection>[],
+  notes: ReturnType<typeof editorialGroupNotes>,
+  contents: ReturnType<typeof collectionGroups>,
+  roundup: boolean,
 ): Readonly<AiSplitProposalProviderResult> {
   const sectionCount = sections.length;
   if (
     !isClosedRecord(value, ['summary', 'documentMode', 'groups']) ||
     !['whole', 'independent_entries'].includes(String(value.documentMode)) ||
+    (roundup && value.documentMode !== 'independent_entries') ||
     !Array.isArray(value.groups) ||
     value.groups.length < 1 ||
     value.groups.length > sectionCount
@@ -259,11 +413,26 @@ function decodePayload(
     fail();
   const initial = boundaries[0];
   if (!initial) fail();
+  if (contents)
+    return {
+      summary: decisionSummary(
+        contents.length === 1
+          ? '按一份正文保存'
+          : '按合集的正文栏目拆分，目录和附属内容随正文保存',
+        boundedText(value.summary, 240),
+      ),
+      groups: contents,
+    };
   if (initial.startOrdinal !== 0) {
-    // Only a verifiable title-only prefix may be attached. Missing prose is an
-    // invalid response, even if it looks like a plausible editorial preface.
+    // A model may return the first item's caption instead of its coverage start.
+    const firstNote = notes[0];
     if (
-      !sections.slice(0, initial.startOrdinal).every((s) => headingOnly(s.text))
+      !(
+        firstNote?.groupStart === 0 && initial.startOrdinal <= firstNote.start
+      ) &&
+      !sections
+        .slice(0, initial.startOrdinal)
+        .every((s) => !s.text.trim() || headingOnly(s.text))
     )
       fail();
     boundaries[0] = {...initial, startOrdinal: 0};
@@ -297,7 +466,7 @@ function decodePayload(
         .map((section) => section.text)
         .join('\n')
         .trim();
-      if (isPublicationOnly(text)) {
+      if (!text || isPublicationOnly(text)) {
         groups[index] = {
           ...group,
           role: 'framing',
@@ -359,18 +528,31 @@ function decodePayload(
     const sourceTitle = sections[0]?.text
       .trimStart()
       .match(/^#{1,6}\s+([^\n]+)/u)?.[1];
-    return Object.freeze({
-      summary: decisionSummary('整篇保留（模型选择）', explanation),
-      groups: Object.freeze([
-        Object.freeze({
-          titlePath: responseMetadata(sourceTitle, 200) ?? firstGroup.titlePath,
-          startOrdinal: 0,
-          endOrdinal: sectionCount - 1,
-        }),
-      ]),
+    const wholeTitle =
+      responseMetadata(sourceTitle, 200) ?? firstGroup.titlePath;
+    if (!notes.length)
+      return Object.freeze({
+        summary: decisionSummary('整篇保留（模型选择）', explanation),
+        groups: Object.freeze([
+          Object.freeze({
+            titlePath: wholeTitle,
+            startOrdinal: 0,
+            endOrdinal: sectionCount - 1,
+          }),
+        ]),
+      });
+    // The main essay stays whole. Only a separately labelled column with
+    // multiple individually annotated external items can contradict whole.
+    groups.splice(0, groups.length, {
+      ...firstGroup,
+      titlePath: wholeTitle,
+      startOrdinal: 0,
+      endOrdinal: sectionCount - 1,
+      role: 'content',
+      context: 'self',
     });
   }
-  if (firstGroup.context === 'previous' || groups.at(-1)?.context === 'next')
+  if (groups[0]?.context === 'previous' || groups.at(-1)?.context === 'next')
     fail();
   const numberedStarts = numberedCollectionHints(sections).numberedItemStarts;
   const numberedBoundaries = new Set(numberedStarts?.slice(1));
@@ -413,23 +595,55 @@ function decodePayload(
   });
   // An explicit miscellaneous-news list can contain several source-linked
   // subitems even when the model returns one umbrella group.
-  const nested = nestedNewsStarts(sections);
-  const separated = merged.flatMap((group) => {
-    const starts = [group.startOrdinal, ...nested.keys()]
-      .filter(
-        (start, i, all) =>
-          start >= group.startOrdinal &&
-          start <= group.endOrdinal &&
-          all.indexOf(start) === i,
-      )
-      .sort((a, b) => a - b);
-    return starts.map((start, index) => ({
-      titlePath: nested.get(start) ?? group.titlePath,
-      startOrdinal: start,
-      endOrdinal: (starts[index + 1] ?? group.endOrdinal + 1) - 1,
-    }));
-  });
-  if (separated.length > MAXIMUM_AI_SPLIT_ENTRIES) fail();
+  const nested =
+    value.documentMode === 'whole'
+      ? new Map<number, string>()
+      : nestedNewsStarts(sections);
+  const editorialTitles = new Map<number, string>();
+  const attachedStarts = new Set<number>();
+  for (const note of notes) {
+    const start = note.groupStart;
+    const labelledParagraph = note.start === note.body;
+    if (labelledParagraph) {
+      for (const group of merged)
+        if (group.startOrdinal > start && group.startOrdinal <= note.body)
+          attachedStarts.add(group.startOrdinal);
+      nested.set(start, note.title);
+      editorialTitles.set(start, note.title);
+      continue;
+    }
+    const existing = merged.find(
+      (g) => g.startOrdinal >= start && g.startOrdinal <= note.body,
+    );
+    if (!existing) nested.set(start, note.title);
+    if (!existing || existing.startOrdinal === 0)
+      editorialTitles.set(existing?.startOrdinal ?? start, note.title);
+  }
+  const starts = new Map(merged.map((g) => [g.startOrdinal, g.titlePath]));
+  for (const [ordinal, title] of nested) starts.set(ordinal, title);
+  for (const ordinal of attachedStarts) starts.delete(ordinal);
+  let ordered = [...starts].sort(([a], [b]) => a - b);
+  if (ordered.length > 1) {
+    const framing = publicationOnlyGroups(
+      ordered.map(([ordinal], i) =>
+        sections
+          .slice(ordinal, ordered[i + 1]?.[0])
+          .map((s) => s.text)
+          .join('\n\n'),
+      ),
+    );
+    ordered = ordered.filter((_, i) => i === 0 || !framing[i]);
+  }
+  const separated = ordered.map(([startOrdinal, titlePath], i) => ({
+    titlePath,
+    startOrdinal,
+    endOrdinal: (ordered[i + 1]?.[0] ?? sectionCount) - 1,
+  }));
+  if (
+    (roundup && separated.length < 2) ||
+    separated.length > MAXIMUM_AI_SPLIT_ENTRIES
+  )
+    fail();
   const framingOrdinals = new Set(
     groups
       .filter((group) => group.role === 'framing')
@@ -440,6 +654,53 @@ function decodePayload(
         ),
       ),
   );
+  const keepLead = value.documentMode === 'whole';
+  const hasLabelledItems = notes.some((n) => n.start === n.body);
+  function articleTitle(group: (typeof separated)[number]) {
+    if (roundup) return group.titlePath;
+    const labelled = editorialTitles.get(group.startOrdinal);
+    if (labelled) return labelled;
+    if (keepLead && group.startOrdinal === 0) return group.titlePath;
+    if (separated.length === 1) {
+      const heading = sections[0]?.text
+        .trimStart()
+        .match(/^#[ \t]+([^\n]+)/u)?.[1];
+      const title = responseMetadata(heading, 200);
+      if (title) return title;
+    }
+    const title = splitSourceTitle(sections, group, framingOrdinals);
+    const packets = sections.slice(group.startOrdinal, group.endOrdinal + 1);
+    if (hasLabelledItems) {
+      const coverTitle =
+        group.startOrdinal === 0 &&
+        packets.some((packet) => packet.text.trim() === '# ' + title);
+      const category = packets.findIndex((packet, index) => {
+        const heading = /^#{2,6}[ \t]+([^\n]+)$/u.exec(packet.text.trim());
+        return Boolean(
+          heading && (index === 0 || coverTitle || heading[1] === title),
+        );
+      });
+      if (category < 0) return title;
+      const body = packets
+        .slice(category + 1)
+        .map((p) => p.text.trim())
+        .filter(
+          (text) =>
+            text &&
+            !headingOnly(text) &&
+            !isPublicationOnly(text) &&
+            !/^!?\[/u.test(text),
+        );
+      const first = body[0];
+      if (first) {
+        const caption = captionWithCommentary(first);
+        if (caption) return caption;
+        if (body.length === 1 && /^[\p{L}\p{N}][^\n]{1,139}$/u.test(first))
+          return first;
+      }
+    }
+    return title;
+  }
   return Object.freeze({
     summary: decisionSummary(
       `独立合集：${separated.length.toString()} 条；相邻上下文合并 ${(groups.length - merged.length).toString()} 处` +
@@ -452,7 +713,7 @@ function decodePayload(
       separated.map((group) =>
         Object.freeze({
           ...group,
-          titlePath: splitSourceTitle(sections, group, framingOrdinals),
+          titlePath: articleTitle(group),
         }),
       ),
     ),

@@ -6,6 +6,12 @@ const templateNames = {
   headings: '同级标题',
   directory: '链接条目',
 };
+function formatName(format = '') {
+  const family = templateNames[format.split(':')[0]] || format || '新格式';
+  if (format.endsWith('/list-links')) return family + ' · 说明列表';
+  if (format.endsWith('/links')) return family + ' · 推荐段落';
+  return family;
+}
 const statusNames = {
   draft: '草稿',
   trial: '已试读',
@@ -14,9 +20,19 @@ const statusNames = {
   replaced: '已替代',
 };
 const reasonNames = {
+  recipe_holdout_mismatch: '试拆结果与已发布条目不同',
+  recipe_trials_required: '样本未达到匹配要求',
+  recipe_positive_controls_changed: '原有样本的拆分结果发生变化',
+  recipe_rule_unverified: '规则未能复现已发布条目，继续使用 AI',
+  model_call_budget_exhausted: '已用完本篇调用额度',
+  ai_batch_budget_paused: '批次预算已暂停',
+  ai_operations_paused: 'AI 已暂停',
+  ai_price_window_closed: '等待低价时段',
+  stale_split_recipes: '来源设置或样板已变更',
+  recipe_calibration_failed: '本次试读未完成',
   recipe_ai_required: '结构已检查，切点由 AI 生成',
   recipe_ready: '结构符合',
-  recipe_not_configured: '该格式还没有模板',
+  recipe_not_configured: '无匹配模板，使用通用 AI 拆分',
   recipe_low_match: '匹配分不足',
   recipe_match_ambiguous: '两个模板过于接近',
   recipe_format_mismatch: '边界格式不同',
@@ -67,15 +83,17 @@ export function sourceRecipePanel({
     const p = catalog.policy;
     root.innerHTML = `<div class="source-recipes">
       <details class="recipe-policy"><summary>采样与匹配设置</summary><div class="dialog-form">
+        <label class="setting-field"><span>自动维护拆分样板</span><select data-recipe-value="autoCalibrate"><option value="false">关闭</option><option value="true" ${p.autoCalibrate ? 'selected' : ''}>开启</option></select></label>
         ${numeric('每种格式取样', 'samplesPerFormat', p.samplesPerFormat, 2, 12)}${numeric('单源扫描上限', 'sampleLimit', p.sampleLimit, 2, 96)}
         ${numeric('模板放行线', 'minimumScore', p.minimumScore, 1, 100)}${numeric('候选最低分差', 'minimumMargin', p.minimumMargin, 1, 100)}
         ${numeric('观察最近篇数', 'reviewWindow', p.reviewWindow, 5, 100)}${numeric('复核问题占比（%）', 'lowScoreRate', Math.round(p.lowScoreRate * 100), 1, 100)}
       </div><div class="panel-footer"><button class="compact-button" data-recipe-action="policy">保存设置</button></div></details>
+      ${(catalog.maintenance ?? []).map((m) => `<p>${e(formatName(m.format))} · ${m.samples.length} 篇 · ${m.state === 'checking' ? '正在试读' : m.state === 'enabled' ? '已验证并启用' : e(reason(m.reason) || '等待新样本')}</p>`).join('')}
       ${catalog.feedback
         .filter((f) => f.needsReview)
         .map(
           (f) =>
-            `<div class="recipe-warning"><p>${e(templateNames[f.format?.split(':')[0]] || '新格式')} · 最近 ${f.count} 篇，结构异常 ${f.low} 篇，人工标记 ${f.qualityIssues} 篇。</p>${f.recipeId ? `<button class="compact-button" data-recipe-action="revise" data-id="${f.recipeId}" data-format="${e(f.format)}" ${includePrivate ? 'disabled' : ''}>用异常样本生成修订</button>` : `<button class="compact-button" data-recipe-action="revise" data-format="${e(f.format)}" ${includePrivate ? 'disabled' : ''}>校准此格式</button>`}</div>`,
+            `<div class="recipe-warning"><p>${e(formatName(f.format))} · ${f.missing ? `最近 ${f.count} 篇中，${f.missing} 篇处理时没有样板，已交给 AI。` : `最近 ${f.count} 篇中，${f.low} 篇结构匹配分数低。`}${f.qualityIssues ? ` 人工标记 ${f.qualityIssues} 篇。` : ''}</p>${f.recipeId ? `<button class="compact-button" data-recipe-action="revise" data-id="${f.recipeId}" data-format="${e(f.format)}" ${includePrivate ? 'disabled' : ''}>用异常样本生成修订</button>` : `<button class="compact-button" data-recipe-action="revise" data-format="${e(f.format)}" ${includePrivate ? 'disabled' : ''}>校准此格式</button>`}</div>`,
         )
         .join('')}
       <div class="field-heading"><h3>来源模板</h3><button class="compact-button" data-recipe-action="sample">按格式取样</button></div>
@@ -86,15 +104,15 @@ export function sourceRecipePanel({
             (r) =>
               `<button class="compact-button" data-recipe-action="edit" data-id="${r.recipeId}">${e(r.name)} <small>${statusNames[r.status]} · v${r.revision}</small></button>`,
           )
-          .join('') || '<p>尚无模板。先接收少量文档，再按格式取样。</p>'
+          .join('') || '<p>尚无来源模板。文档审核通过后使用通用 AI 拆分。</p>'
       }</div>
-      ${samples ? `<div class="recipe-samples"><p>已扫描 ${samples.scanned} / ${samples.available} 篇；取样上限 ${p.sampleLimit} 篇。</p>${samples.groups.map((g, i) => `<section><div class="field-heading"><strong>${e(templateNames[g.format.split(':')[0]] || g.format)} · ${g.samples.length} 篇</strong><button class="compact-button ai-button" data-recipe-action="suggest" data-index="${i}" ${!g.ready || includePrivate ? 'disabled' : ''}>校准并试读</button></div><ul>${g.samples.map((s) => `<li>${e(s.title)} <small>${e(s.capturedAt.slice(0, 10))}</small></li>`).join('')}</ul>${!g.ready ? '<p>该格式样本不足，继续接收后再取样。</p>' : ''}</section>`).join('')}${samples.skipped.length ? `<p>${samples.skipped.length} 篇超出预览容量，未参与取样。</p>` : ''}</div>` : ''}
+      ${samples ? `<div class="recipe-samples"><p>已扫描 ${samples.scanned} / ${samples.available} 篇；取样上限 ${p.sampleLimit} 篇。</p>${samples.groups.map((g, i) => `<section><div class="field-heading"><strong>${e(formatName(g.format))} · ${g.samples.length} 篇</strong><button class="compact-button ai-button" data-recipe-action="suggest" data-index="${i}" ${!g.ready || includePrivate ? 'disabled' : ''}>校准并试读</button></div><ul>${g.samples.map((s) => `<li>${e(s.title)} <small>${e(s.capturedAt.slice(0, 10))}</small></li>`).join('')}</ul>${!g.ready ? '<p>该格式样本不足，继续接收后再取样。</p>' : ''}</section>`).join('')}${samples.skipped.length ? `<p>${samples.skipped.length} 篇超出预览容量，未参与取样。</p>` : ''}</div>` : ''}
       ${
         catalog.recent?.length
           ? `<details><summary>最近匹配与质量反馈</summary>${catalog.recent
               .map(
                 (o, i) =>
-                  `<div class="recipe-review"><a href="#/reading?doc=${o.snapshotId}">${e(o.title || '查看文档')}</a><small>结构 ${o.score} 分 · ${e(reason(o.reason))}</small><div class="history-toolbar"><select aria-label="拆分质量" data-verdict="${i}">${Object.entries(
+                  `<div class="recipe-review"><a href="#/reading?doc=${o.snapshotId}">${e(o.title || '查看文档')}</a><small>${o.recipeId ? `结构 ${o.score} 分 · ` : ''}${e(reason(o.reason))}</small><div class="history-toolbar"><select aria-label="拆分质量" data-verdict="${i}">${Object.entries(
                     verdicts,
                   )
                     .map(
@@ -209,8 +227,11 @@ export function sourceRecipePanel({
           return true;
         }
         const policy = Object.fromEntries(
-          Object.keys(catalog.policy).map((key) => [key, Number(value(key))]),
+          Object.entries(catalog.policy)
+            .filter(([, setting]) => typeof setting === 'number')
+            .map(([key]) => [key, Number(value(key))]),
         );
+        policy.autoCalibrate = value('autoCalibrate') === 'true';
         policy.lowScoreRate /= 100;
         if (policy.sampleLimit < policy.samplesPerFormat)
           throw new Error('扫描上限应至少覆盖一组样本');

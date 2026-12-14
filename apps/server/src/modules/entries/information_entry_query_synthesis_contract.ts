@@ -1,3 +1,4 @@
+import type {ClaimReview, ReviewPassage} from './claim_review.js';
 import type {
   EntryDomainKeyword,
   EntryTypeKeyword,
@@ -47,6 +48,8 @@ export interface InformationEntryQuerySynthesisProviderEvidence {
   readonly handle: string;
   readonly titlePath: string;
   readonly excerpt: string;
+  readonly claimReview?: ClaimReview;
+  readonly excerptStart?: number;
   readonly truncated: boolean;
   readonly contentKeywords: readonly string[];
   readonly typeKeyword?: Readonly<{
@@ -62,12 +65,15 @@ export interface InformationEntryQuerySynthesisProviderEvidence {
 export interface InformationEntryQuerySynthesisClaim {
   readonly statement: string;
   readonly evidenceRefs: readonly string[];
+  readonly quotes?: readonly ReviewPassage[];
 }
 
 export interface InformationEntryQuerySynthesisProviderResult {
   readonly answer: string;
   readonly evidenceStatus: InformationEntryQuerySynthesisEvidenceStatus;
-  readonly claims: readonly Readonly<InformationEntryQuerySynthesisClaim>[];
+  readonly claims: readonly (InformationEntryQuerySynthesisClaim & {
+    readonly quoteRefs?: readonly string[];
+  })[];
   readonly limitations: readonly string[];
 }
 

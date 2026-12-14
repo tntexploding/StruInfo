@@ -1,3 +1,9 @@
+import {
+  modelReading,
+  prepareClaimReview,
+  selectedReviewPassages,
+} from './claim_review.js';
+import {structuredAnnotationsSchema} from './structured_annotations.js';
 import {InformationEntryRetrievalService} from './information_entry_retrieval.js';
 import {describe, expect, it, vi} from 'vitest';
 
@@ -14,6 +20,22 @@ import {
 const WORKSPACE_ID = '11111111-1111-4111-8111-111111111111';
 
 describe('InformationEntryQuerySynthesisService', () => {
+  it('does not cross hidden text when selecting or quoting a passage', () => {
+    const base = entry(0);
+    const body =
+      '# Research 😀\n\nFirst finding.\n\n## Copyright\n\nRemoved name.\n\n## Conclusion\n\nThe second finding is 15%.';
+    const row = {...base, value: {...base.value, body}};
+    const start = body.indexOf('## Conclusion');
+    const [source] = prepareInformationEntryQuerySynthesisEvidence(
+      [row],
+      new Map([[base.entryId, {start, end: body.length}]]),
+    );
+    expect(source?.excerpt).toBe(body.slice(start));
+    expect(source?.excerptStart).toBe(Array.from(body.slice(0, start)).length);
+    expect(
+      prepareInformationEntryQuerySynthesisEvidence([row])[0]?.excerpt,
+    ).not.toContain('Removed name');
+  });
   it('quotes a matched tail passage rather than the beginning of a long entry', () => {
     const original = entry(0);
     const body = '前文😀'.repeat(4000) + '尾部证据：低电压可降低动态功耗。';
@@ -24,6 +46,142 @@ describe('InformationEntryQuerySynthesisService', () => {
     );
     expect(evidence[0]?.excerpt).toBe('尾部证据：低电压可降低动态功耗。');
     expect(evidence[0]?.truncated).toBe(true);
+  });
+
+  it('can cite a numerical original passage without a saved claim', () => {
+    const base = entry(0);
+    const heading = '# Sample population';
+    const fact = 'The share is 7%.';
+    const body = '😀 Preface\n\n' + heading + '\n\n' + fact;
+    const [source] = prepareInformationEntryQuerySynthesisEvidence(
+      [{...base, value: {...base.value, body}}],
+      new Map([
+        [base.entryId, {start: body.indexOf(heading), end: body.length}],
+      ]),
+    );
+    if (!source) throw new Error('Missing excerpt');
+    expect(source.claimReview).toBeUndefined();
+    expect(source.excerptStart).toBe(Array.from('😀 Preface\n\n').length);
+    const start = Array.from(body.slice(0, body.indexOf(fact))).length;
+    const end = start + fact.length;
+    const ref = 'E01.P' + String(start) + '-' + String(end);
+    expect(modelReading(source, 'excerpt').excerpt).toContain(
+      '[' + ref + '] ' + fact,
+    );
+    expect(selectedReviewPassages([ref], [source], ['E01'])).toEqual([
+      {ref, start, end, quote: fact},
+    ]);
+    expect(modelReading({...source, handle: 'W01'}, 'excerpt').excerpt).toBe(
+      source.excerpt,
+    );
+  });
+
+  it('keeps the reading excerpt, resolves only selected Unicode spans and follows the cited footnote', () => {
+    const base = entry(0);
+    const primary = 'At launch the share was 25%.[^sample]';
+    const definition = 'The denominator is the registered sample.';
+    const formula = 'Index = share × intensity.';
+    const body = [
+      '😀 Prior context.',
+      primary,
+      definition,
+      'X'.repeat(1500),
+      formula,
+      '[^sample]: Adults eligible at launch.',
+      '[^other]: Unrelated note.',
+    ].join('\n\n');
+    const start = Array.from(body.slice(0, body.indexOf(primary))).length;
+    const annotations = structuredAnnotationsSchema.parse({
+      schemaVersion: 1,
+      vocabularyRevision: 0,
+      dimensions: [],
+      inputRevision: 1,
+      inputBodySha256: base.value.bodySha256,
+      origin: 'ai',
+      originVersion: 'test',
+      status: 'complete',
+      note: '',
+      readingState: 'unread',
+      labels: [],
+      claims: [
+        {
+          statement: 'The share was 25%.',
+          speaker: '',
+          stance: 'reports',
+          conditions: '',
+          time: '',
+          evidence: {start, end: start + primary.length, quote: primary},
+        },
+      ],
+    });
+    const subject = {...base, value: {...base.value, body, annotations}};
+    const [source] = prepareInformationEntryQuerySynthesisEvidence(
+      [subject],
+      new Map([
+        [
+          subject.entryId,
+          {
+            start: body.indexOf(primary),
+            end: body.indexOf(primary) + primary.length,
+          },
+        ],
+      ]),
+      'share',
+    );
+    if (!source?.claimReview) throw new Error('Missing check material');
+    expect(source.excerpt).toBe(body.slice(body.indexOf(primary)));
+    expect(source.claimReview.passages.map((p) => p.quote)).toEqual(
+      expect.arrayContaining([
+        primary,
+        definition,
+        '[^sample]: Adults eligible at launch.',
+      ]),
+    );
+    expect(source.claimReview.passages.map((p) => p.quote)).not.toContain(
+      '[^other]: Unrelated note.',
+    );
+    const at = Array.from(body.slice(0, body.indexOf(formula))).length;
+    const ref =
+      source.handle + '.P' + String(at) + '-' + String(at + formula.length);
+    expect(modelReading(source, 'excerpt').excerpt).toContain(
+      '[' + ref + '] ' + formula,
+    );
+    expect(selectedReviewPassages([ref], [source], [source.handle])).toEqual([
+      {ref, start: at, end: at + formula.length, quote: formula},
+    ]);
+    expect(() => selectedReviewPassages([ref], [source], ['E02'])).toThrow();
+    expect(() =>
+      selectedReviewPassages([ref, ref], [source], [source.handle]),
+    ).toThrow();
+    const reportRef = ref.replace('E01', '1');
+    expect(
+      selectedReviewPassages(
+        [reportRef],
+        [
+          {
+            handle: 1,
+            excerpt: 'Short catalogue text',
+            frozenText: body,
+            claimReview: source.claimReview,
+          },
+        ],
+        [1],
+      )[0]?.quote,
+    ).toBe(formula);
+    for (const value of [
+      {...subject.value, isPrivate: true},
+      {...subject.value, bodySha256: 'b'.repeat(64)},
+    ]) {
+      expect(
+        prepareClaimReview(
+          {...subject, value},
+          'E01',
+          'share',
+          {start: 0, end: body.length},
+          2000,
+        ),
+      ).toBeUndefined();
+    }
   });
 
   it('reruns the public query and maps top evidence through request-local handles', async () => {

@@ -6,6 +6,8 @@ import {
 } from '../apps/server/src/application/source_history_service.js';
 import {
   attachManifest,
+  manifestGroups,
+  readBatchAudit,
   type HistoryCommand,
 } from './historical_batch_runner.js';
 import {
@@ -55,6 +57,70 @@ function input(): PreparationInput {
   };
 }
 describe('historical batch preparation', () => {
+  it('reads every page of the native directory and keeps the external manifest counts separate', async () => {
+    const m = prepareManifest(input());
+    const offsets: number[] = [];
+    const call: HistoryCommand = <T>(operation: string, input?: unknown) => {
+      expect(operation).toBe('history_items');
+      const {view, offset, limit} = input as {
+        view: string;
+        offset: number;
+        limit: number;
+      };
+      expect(view).toBe('directory');
+      offsets.push(offset);
+      const items = Array.from(
+        {length: Math.min(limit, 501 - offset)},
+        (_, i) => ({id: String(offset + i)}),
+      );
+      return Promise.resolve({sources: [], total: 501, offset, items} as T);
+    };
+    expect(await readBatchAudit(call, undefined, m)).toMatchObject({
+      submitted: false,
+      selection: {
+        scope: 'entire_manifest',
+        sources: [{selected: 4, reserve: 4}],
+      },
+    });
+    expect(offsets).toEqual([]);
+    const result = await readBatchAudit(call, 'synthetic-session', m);
+    expect(result.directory?.items).toHaveLength(501);
+    expect(offsets).toEqual([0, 500]);
+  });
+  it('keeps pilot groups separate and binds the original order in the grouped batch', async () => {
+    const m = prepareManifest({
+      ...input(),
+      candidates: [candidate(1), candidate(2), candidate(3), candidate(4)],
+    });
+    m.groupSizes = [1, 1, 2];
+    m.articles.forEach((row, i) => {
+      row.batch = Math.min(i + 1, 3);
+    });
+    validateManifest(m);
+    const groups = manifestGroups(m);
+    expect(groups.sizes).toEqual([1, 1, 2]);
+    expect(
+      manifestGroups({...m, articles: [...m.articles].reverse()}).orderHash,
+    ).not.toBe(groups.orderHash);
+    expect(() => {
+      validateManifest({...m, groupSizes: [1, 2, 1]});
+    }).toThrow();
+    expect(() => {
+      validateManifest({...m, groupSizes: [1, 1]});
+    }).toThrow();
+    const commands: unknown[] = [];
+    await attachManifest(m, 'all', <T>(name: string, body?: unknown) => {
+      commands.push({name, body});
+      return Promise.resolve({sessionId: source} as T);
+    });
+    expect(commands).toMatchObject([
+      {name: 'history_restore', body: {batchKey: 'synthetic-all'}},
+      {
+        name: 'history_prepare_import',
+        body: {ids: m.articles.map((a) => a.id)},
+      },
+    ]);
+  });
   it('attaches a CLI manifest to the same frozen selection as the web page', async () => {
     const i = input();
     const rows = [candidate(1), candidate(2)].map((r) => ({

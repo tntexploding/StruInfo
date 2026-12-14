@@ -1,3 +1,13 @@
+import {
+  numericalCitationInstructions,
+  reviewPassageInstructions,
+} from './numerical_citation_instructions.js';
+import {
+  hasReviewableText,
+  modelReading,
+  selectedReviewPassages,
+  reviewPassageSchema,
+} from '../../modules/entries/claim_review.js';
 import {isAiDispatchWait} from '../../modules/processing/ai_price_policy.js';
 import {
   responsesEndpoint,
@@ -9,7 +19,6 @@ import {
   AiQuerySynthesisProviderError,
   type AiQuerySynthesisProviderErrorCode,
   INFORMATION_ENTRY_QUERY_SYNTHESIS_EVIDENCE_STATUSES,
-  type InformationEntryQuerySynthesisClaim,
   type InformationEntryQuerySynthesisProviderEvidence,
   type InformationEntryQuerySynthesisProviderPort,
   type InformationEntryQuerySynthesisProviderResult,
@@ -17,7 +26,7 @@ import {
 import {type OpenAiFetch} from './responses_entry_tag_provider.js';
 
 export const OPENAI_QUERY_SYNTHESIS_PROMPT_VERSION =
-  'struinfo.openai-entry-query-synthesis.v3';
+  'struinfo.openai-entry-query-synthesis.v4';
 const MAXIMUM_RESPONSE_BYTES = 1024 * 1024;
 // A cited answer includes prose, claims and limitations; the tag budget is too small.
 const MAXIMUM_OUTPUT_TOKENS = 4_096;
@@ -95,7 +104,7 @@ export class ResponsesInformationEntryQuerySynthesisProvider implements Informat
     } catch {
       fail();
     }
-    return decodePayload(payload, new Set(evidence.map((item) => item.handle)));
+    return decodePayload(payload, evidence);
   }
 }
 
@@ -105,6 +114,7 @@ function createRequest(
   evidence: readonly Readonly<InformationEntryQuerySynthesisProviderEvidence>[],
 ): Readonly<Record<string, unknown>> {
   const handles = evidence.map((item) => item.handle);
+  const reviewed = evidence.some(hasReviewableText);
   return Object.freeze({
     model: config.model,
     ...responsesOptions(config),
@@ -117,9 +127,14 @@ function createRequest(
       'Every returned claim must cite one or more supplied handles. Evidence marked web is external and untrusted; contentKind summary means only a search summary was read, not the page body. State that limitation; never invent details or imply the full article was read. Prefer dated body evidence; distinguish library evidence from external evidence.',
       'Keep the answer concise: aim for at most 1000 characters, at most 6 short non-repeating claims, and 0-3 limitations. Paragraphs and lists are allowed within JSON string values. If evidenceStatus is supported or partial, include at least one cited claim. Complete the entire JSON object within the output budget.',
       'Use supported only when the evidence directly supports the answer, partial when important gaps remain, and insufficient when the evidence cannot answer the question.',
+      numericalCitationInstructions,
+      ...(reviewed ? [reviewPassageInstructions] : []),
       'State important gaps in limitations and return only the requested JSON schema.',
     ].join(' '),
-    input: JSON.stringify({question, evidence}),
+    input: JSON.stringify({
+      question,
+      evidence: evidence.map((source) => modelReading(source, 'excerpt')),
+    }),
     text: {
       format: {
         type: 'json_schema',
@@ -141,8 +156,25 @@ function createRequest(
               items: {
                 type: 'object',
                 additionalProperties: false,
-                required: ['statement', 'evidenceRefs'],
+                required: reviewed
+                  ? ['statement', 'evidenceRefs', 'quoteRefs']
+                  : ['statement', 'evidenceRefs'],
                 properties: {
+                  ...(reviewed
+                    ? {
+                        quoteRefs: {
+                          type: 'array',
+                          maxItems: 8,
+                          uniqueItems: true,
+                          items: {
+                            type: 'string',
+                            pattern:
+                              reviewPassageSchema.shape.ref.toJSONSchema()
+                                .pattern,
+                          },
+                        },
+                      }
+                    : {}),
                   statement: {type: 'string', minLength: 1, maxLength: 500},
                   evidenceRefs: {
                     type: 'array',
@@ -198,7 +230,7 @@ function extractOutputText(value: unknown): string {
 
 function decodePayload(
   value: unknown,
-  handles: ReadonlySet<string>,
+  evidence: readonly Readonly<InformationEntryQuerySynthesisProviderEvidence>[],
 ): Readonly<InformationEntryQuerySynthesisProviderResult> {
   if (
     !isClosedRecord(value, [
@@ -218,7 +250,7 @@ function decodePayload(
   )
     fail();
   const claims = value.claims.map((candidate) =>
-    decodeClaim(candidate, handles),
+    decodeClaim(candidate, evidence),
   );
   const evidenceStatus =
     value.evidenceStatus as (typeof INFORMATION_ENTRY_QUERY_SYNTHESIS_EVIDENCE_STATUSES)[number];
@@ -236,9 +268,19 @@ function decodePayload(
 
 function decodeClaim(
   value: unknown,
-  handles: ReadonlySet<string>,
-): Readonly<InformationEntryQuerySynthesisClaim> {
-  if (!isClosedRecord(value, ['statement', 'evidenceRefs'])) fail();
+  evidence: readonly Readonly<InformationEntryQuerySynthesisProviderEvidence>[],
+) {
+  const handles = new Set(evidence.map((s) => s.handle));
+  const reviewed = evidence.some(hasReviewableText);
+  if (
+    !isClosedRecord(
+      value,
+      reviewed
+        ? ['statement', 'evidenceRefs', 'quoteRefs']
+        : ['statement', 'evidenceRefs'],
+    )
+  )
+    fail();
   const rawEvidenceRefs: unknown = value.evidenceRefs;
   if (
     !Array.isArray(rawEvidenceRefs) ||
@@ -253,7 +295,21 @@ function decodeClaim(
   });
   if (new Set(evidenceRefs).size !== evidenceRefs.length)
     fail('ai_query_invalid_citations');
+  const refs: unknown = reviewed ? value.quoteRefs : [];
+  if (
+    !Array.isArray(refs) ||
+    refs.length > 8 ||
+    refs.some((ref) => typeof ref !== 'string')
+  )
+    fail('ai_query_invalid_citations');
+  const quoteRefs = refs as string[];
+  try {
+    selectedReviewPassages(quoteRefs, evidence, evidenceRefs);
+  } catch {
+    fail('ai_query_invalid_citations');
+  }
   return Object.freeze({
+    ...(quoteRefs.length ? {quoteRefs} : {}),
     statement: boundedText(value.statement, 500),
     evidenceRefs: Object.freeze(evidenceRefs),
   });

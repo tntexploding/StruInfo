@@ -198,6 +198,9 @@ export const agentTaskStateSchema = z
   .object({
     workflow: z.literal(DOCUMENT_WORKFLOW).optional(),
     sourceSplit: frozenSourceSplitSchema.optional(),
+    recipeMaintenanceIssue: z
+      .literal('recipe_calibration_unavailable')
+      .optional(),
     status: z.enum([
       'queued',
       'running',
@@ -209,6 +212,15 @@ export const agentTaskStateSchema = z
     calls: z.number().int().min(0).max(64),
     relationReviewRequired: z.boolean().optional(),
     supersededBy: id.optional(),
+    lastModelFailure: z
+      .object({
+        stage: agentTaskStepSchema.shape.kind,
+        code: z.string().regex(/^[a-z][a-z0-9_]{0,119}$/u),
+        detail: z.string().max(120).optional(),
+      })
+      .strict()
+      .optional(),
+    budgetRequiredNanoCny: z.number().int().positive().optional(),
     automaticRetry: z
       .object({
         limit: z.number().int().min(1).max(2),

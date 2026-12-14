@@ -99,7 +99,7 @@ attested source release, or canonical SPDX text. The complete decisions are in
 | `cookie@0.7.2` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/cookie@0.7.2/LICENSE` |
 | `cors@2.8.6` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/cors@2.8.6/LICENSE` |
 | `cron-parser@5.7.0` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/cron-parser@5.7.0/LICENSE` |
-| `cross-spawn@7.0.6` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/cross-spawn@7.0.6/LICENSE` |
+| `cross-spawn@7.1.1` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/cross-spawn@7.1.1/LICENSE` |
 | `debug@4.4.3` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/debug@4.4.3/LICENSE` |
 | `decode-named-character-reference@1.3.0` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/decode-named-character-reference@1.3.0/license` |
 | `deep-is@0.1.4` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/deep-is@0.1.4/LICENSE` |
@@ -136,8 +136,8 @@ attested source release, or canonical SPDX text. The complete decisions are in
 | `fast-json-stable-stringify@2.1.0` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/fast-json-stable-stringify@2.1.0/LICENSE` |
 | `fast-levenshtein@2.0.6` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/fast-levenshtein@2.0.6/LICENSE.md` |
 | `fast-safe-stringify@2.1.1` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/fast-safe-stringify@2.1.1/LICENSE` |
-| `fast-xml-builder@1.3.1` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/fast-xml-builder@1.3.1/LICENSE` |
-| `fast-xml-parser@5.12.0` | runtime | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/fast-xml-parser@5.12.0/LICENSE` |
+| `fast-xml-builder@1.3.2` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/fast-xml-builder@1.3.2/LICENSE` |
+| `fast-xml-parser@5.12.1` | runtime | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/fast-xml-parser@5.12.1/LICENSE` |
 | `fdir@6.5.0` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/fdir@6.5.0/LICENSE` |
 | `file-entry-cache@8.0.0` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/file-entry-cache@8.0.0/LICENSE` |
 | `file-type@21.3.4` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/file-type@21.3.4/license` |
@@ -212,7 +212,7 @@ attested source release, or canonical SPDX text. The complete decisions are in
 | `mime-db@1.54.0` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/mime-db@1.54.0/LICENSE` |
 | `mime-types@2.1.35` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/mime-types@2.1.35/LICENSE` |
 | `mime-types@3.0.2` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/mime-types@3.0.2/LICENSE` |
-| `minimatch@11.0.1` | transitive | `BlueOak-1.0.0` | NOTICE_REQUIRED | `docs/dependencies/licenses/npm/minimatch@11.0.1/LICENSE.md` |
+| `minimatch@11.0.13` | transitive | `BlueOak-1.0.0` | NOTICE_REQUIRED | `docs/dependencies/licenses/npm/minimatch@11.0.13/LICENSE.md` |
 | `ms@2.1.3` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/ms@2.1.3/license.md` |
 | `nanoid@3.3.18` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/nanoid@3.3.18/LICENSE` |
 | `natural-compare@1.4.0` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm-source/natural-compare@1.4.0/canonical-MIT.txt` (SOURCE_LEGAL_TEXT_RETAINED) |

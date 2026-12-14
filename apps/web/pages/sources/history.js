@@ -12,7 +12,9 @@ export function historyPanel(root, currentSource) {
     chosen = new Set(),
     page = 0,
     itemOffset = 0,
-    detailsOpen = false,
+    detailView = '',
+    auditFilter = 'all',
+    auditSource = '',
     listed = false,
     busy = false,
     requestNumber = 0,
@@ -68,18 +70,26 @@ export function historyPanel(root, currentSource) {
       message =
         ({
           budget_wait: '等待批次预算',
+          index_wait:
+            '向量索引还剩 ' +
+            (p?.processing?.embedding?.remainingEntries ?? 0) +
+            ' 条',
+          embedding_budget_wait: '文本已处理，等待向量额度',
+          embedding_paused: '文本已处理，向量服务已暂停',
           dispatch_wait: '等待 AI 许可或价格时段',
           running: 'AI 正在处理',
         }[p?.processing?.wait] || 'AI 审核与整理') +
         ' · ' +
         message;
     let controls;
-    const available =
+    const batchBudget =
       state.budget &&
-      !state.budget.paused &&
-      state.budget.remainingCny > 0 &&
       (!state.batchKey || state.batchKey === state.budget.batchId) &&
-      (!p?.processing || p.processing.budgetId === state.budget.batchId);
+      (!p?.processing || p.processing.budgetId === state.budget.batchId)
+        ? state.budget
+        : null;
+    const available =
+      batchBudget && !batchBudget.paused && batchBudget.remainingCny > 0;
     if (state.work) controls = button('pause', '暂停');
     else if (p)
       controls =
@@ -87,13 +97,15 @@ export function historyPanel(root, currentSource) {
         (p.failed ? button('retry', '重试失败项') : '') +
         ((p.processing?.state !== 'finished' || p.submissionFailures) &&
         (p.imported || p.pending) &&
-        available
+        (available || p.processing?.textFinished)
           ? button(
               'process',
-              p.submissionFailures
+              p.submissionFailures && !p.processing?.textFinished
                 ? '重试未提交的任务'
                 : p.processing
-                  ? '继续本批 AI 处理'
+                  ? p.processing.textFinished
+                    ? '继续建立索引'
+                    : '继续本批 AI 处理'
                   : 'AI 审核并整理本批',
             )
           : '');
@@ -102,24 +114,170 @@ export function historyPanel(root, currentSource) {
         (pending ? button('scan', '继续查询') : '') +
         (problems.length ? button('scanRetry', '重试未读取目录') : '');
     progress.innerHTML = `<div class="history-toolbar"><strong>${message}</strong>${controls}</div>${state.problem ? `<p>${e(failure({message: state.problem}))}</p>` : ''}${problems.length ? `<details><summary>有 ${problems.length} 条目录读取提示</summary><ul>${problems.map((v) => '<li>' + v + '</li>').join('')}</ul></details>` : ''}${p?.failures?.length ? `<details><summary>查看失败原因</summary><ul>${p.failures.map((f) => '<li>' + e(f.title || f.id) + ' · ' + e(failure({message: f.code})) + '</li>').join('')}</ul></details>` : ''}`;
+    const embedding = p?.processing?.embedding;
+    if (embedding?.spentCny !== undefined)
+      progress.insertAdjacentHTML(
+        'beforeend',
+        '<p>向量用量 ' +
+          Number(embedding.spentCny ?? 0).toFixed(4) +
+          ' / ' +
+          Number(embedding.limitCny) +
+          ' 元</p>',
+      );
+    const start = progress.querySelector('[data-history="process"]');
+    if (start && state.embeddingRemainingCny !== undefined) {
+      const label = document.createElement('label');
+      label.className = 'history-toolbar';
+      label.textContent = '本批向量上限（元）';
+      const input = document.createElement('input');
+      input.type = 'number';
+      input.id = 'history-embedding-limit';
+      input.min = '0.000000001';
+      input.max = '10000';
+      input.step = 'any';
+      input.placeholder =
+        '可用 ' + Number(state.embeddingRemainingCny).toFixed(4);
+      if (embedding?.limitCny) input.value = String(embedding.limitCny);
+      label.append(input);
+      const controls = document.createElement('div');
+      controls.className = 'history-toolbar';
+      start.parentElement.after(controls);
+      controls.append(label, start);
+    }
     if (p)
       progress.insertAdjacentHTML(
         'beforeend',
-        `<p>批次编号 <code>${e(id)}</code></p>${p.processing ? '<p>已提交 ' + p.submitted + ' 篇给 AI · ' + {running: '处理中', paused: '已暂停', finished: '本批已结束'}[p.processing.state] + (p.taskAttention ? ' · ' + p.taskAttention + ' 篇需查看' : '') + '</p>' : ''}${state.budget ? '<p>批次预算 ' + e(state.budget.batchId) + ' · 剩余 ' + Number(state.budget.remainingCny).toFixed(2) + ' 元</p>' : '<p>配置批次预算后，可交给 AI 审核并整理。</p>'}` +
-          button('items', detailsOpen ? '收起逐篇记录' : '查看逐篇记录') +
-          '<div class="history-items"></div>',
+        `<p>批次编号 <code>${e(id)}</code></p>${p.processing ? '<p>已提交 ' + p.submitted + ' 篇给 AI · ' + {running: '处理中', paused: '已暂停', finished: '本批已结束'}[p.processing.state] + (p.taskAttention ? ' · ' + p.taskAttention + ' 篇需查看' : '') + '</p>' : ''}${batchBudget ? '<p>模型预算 ' + e(batchBudget.batchId) + ' · 剩余 ' + Number(batchBudget.remainingCny).toFixed(2) + ' 元</p>' : p.processing ? '<p>模型预算 ' + e(p.processing.budgetId) + '</p>' : '<p>配置批次预算后，可交给 AI 审核并整理。</p>'}`,
       );
+    progress.insertAdjacentHTML(
+      'beforeend',
+      '<div class="history-toolbar">' +
+        (p
+          ? button(
+              'items',
+              detailView === 'items' ? '收起逐篇记录' : '查看逐篇记录',
+            )
+          : '') +
+        button(
+          'audit',
+          detailView === 'directory' ? '收起目录对账' : '目录与收件对账',
+        ) +
+        '</div><div class="history-items"></div>',
+    );
     area.hidden = !listed || Boolean(p) || Boolean(state.work);
     syncAdd();
   }
   async function loadItems(target) {
     const where = root.querySelector('.history-items');
-    if (!detailsOpen || !where) return;
+    if (!detailView || !where) return;
+    const directory = detailView === 'directory';
     const result = await ingestion('history_items', {
       sessionId: target,
       offset: itemOffset,
+      ...(directory
+        ? {
+            view: 'directory',
+            filter: auditFilter,
+            ...(auditSource ? {subscriptionId: auditSource} : {}),
+          }
+        : {}),
     });
-    if (!where.isConnected || id !== target || !detailsOpen) return;
+    if (!where.isConnected || id !== target || !detailView) return;
+    const paging =
+      (itemOffset ? button('items-prev', '上一页') : '') +
+      (itemOffset + 25 < result.total ? button('items-next', '下一页') : '');
+    if (directory) {
+      const statuses = {
+        received: '本批新收',
+        duplicate: '已有收件',
+        missing: '回执缺失',
+        pending: '等待接收',
+        failed: '接收失败',
+        excluded: '已排除',
+        unselected: '未选入',
+      };
+      const reviews = {
+        held: '暂缓',
+        rejected: '已拒绝',
+        awaitingReview: '待审核',
+        admitted: '审核通过',
+      };
+      const reasons = {
+        receipt_not_found: '批次有快照编号，未找到对应的公开收件',
+        receipt_address_unverified:
+          '快照编号存在，来源或网址与本批记录未能对应',
+        restricted: '访问受限',
+        unknown_publication_date: '发布日期未知',
+        outside_date_range: '日期不在本批范围',
+        text_filter: '不符合本批的文字筛选',
+        source_filter: '来源不在本批范围',
+        source_limit_reached: '本篇未选入，该来源已达本批上限',
+      };
+      const selectOptions = (rows, selected) =>
+        rows
+          .map(
+            ([key, label]) =>
+              `<option value="${e(key)}"${key === selected ? ' selected' : ''}>${e(label)}</option>`,
+          )
+          .join('');
+      const sourceOptions = [
+        ['', '全部来源'],
+        ...state.sources.map((s) => [s.subscriptionId, s.label]),
+      ];
+      where.innerHTML =
+        `<div class="history-toolbar"><label>来源 <select name="history-audit-source">${selectOptions(sourceOptions, auditSource)}</select></label><label>记录 <select name="history-audit-filter">${selectOptions(
+          [
+            ['all', '全部'],
+            ['attention', '需核对'],
+            ['excluded', '排除与未选'],
+            ['held', '待审与拒绝'],
+          ],
+          auditFilter,
+        )}</select></label></div>` +
+        (result.from || result.to
+          ? `<p>本批日期 ${e(result.from || '不限')} 至 ${e(result.to || '不限')}</p>`
+          : '') +
+        result.sources
+          .map((s) => {
+            const counts = Object.entries({...statuses, ...reviews})
+              .filter(([key]) => s[key] > 0)
+              .map(([key, label]) => label + ' ' + s[key]);
+            return `<p>${e(s.label)} · 目录 ${s.directory} · 选入 ${s.selected} · ${[...counts, s.coverage === 'directory_read' ? '已读完公开分页目录' : '完整覆盖范围未知'].join(' · ')}</p>`;
+          })
+          .join('') +
+        (result.items.length
+          ? '<ul>' +
+            result.items
+              .map((r) => {
+                const link = r.snapshotId
+                  ? `href="#/reading?doc=${e(r.snapshotId)}"`
+                  : `href="${e(r.url)}" target="_blank" rel="noopener noreferrer"`;
+                const source = state.sources.find(
+                  (s) => s.subscriptionId === r.subscriptionId,
+                )?.label;
+                const date =
+                  r.publishedAt?.slice(0, 10) +
+                  (r.dateInferred ? '（推算）' : '');
+                const outcome = [
+                  source,
+                  r.publishedAt && date,
+                  statuses[r.status],
+                  reviews[r.review],
+                  reasons[r.reason] ||
+                    (r.reason && failure({message: r.reason})),
+                  reasons[r.selectionReason],
+                  r.reviewReason,
+                ]
+                  .filter(Boolean)
+                  .join(' · ');
+                return `<li><a ${link}>${e(r.title)}</a><small>${e(outcome)}</small></li>`;
+              })
+              .join('') +
+            '</ul>'
+          : '<p>没有符合条件的记录。</p>') +
+        paging;
+      return;
+    }
     const statuses = {
       imported: '新接收',
       existing: '已存在',
@@ -139,19 +297,21 @@ export function historyPanel(root, currentSource) {
         .map((row) => {
           const d = row.document,
             stage =
-              d?.publishedEntries !== undefined
-                ? '已发布 ' + d.publishedEntries + ' 条'
-                : d?.status === 'failed'
-                  ? '文档任务失败'
-                  : d?.status === 'paused'
-                    ? '文档任务已暂停'
-                    : d?.phase
-                      ? phases[d.phase] || d.phase
-                      : d?.receipt === 'rejected'
-                        ? '已拒绝'
-                        : d?.receipt === 'accepted'
-                          ? '已接受'
-                          : '待审核';
+              d?.receipt === 'rejected'
+                ? '已拒绝'
+                : d?.decision === 'held'
+                  ? '待人工审核'
+                  : d?.publishedEntries !== undefined
+                    ? '已发布 ' + d.publishedEntries + ' 条'
+                    : d?.status === 'failed'
+                      ? '文档任务失败'
+                      : d?.status === 'paused'
+                        ? '文档任务已暂停'
+                        : d?.phase
+                          ? phases[d.phase] || d.phase
+                          : d?.receipt === 'accepted'
+                            ? '已接受'
+                            : '待审核';
           const title = row.snapshotId
             ? '<a href="#/reading?doc=' +
               row.snapshotId +
@@ -183,8 +343,7 @@ export function historyPanel(root, currentSource) {
         })
         .join('') +
       '</ul>' +
-      (itemOffset ? button('items-prev', '上一页') : '') +
-      (itemOffset + 25 < result.total ? button('items-next', '下一页') : '');
+      paging;
   }
   async function refresh() {
     const target = id;
@@ -197,8 +356,9 @@ export function historyPanel(root, currentSource) {
       state = out.sessions[0];
       if (!state) throw new Error('此批次已不可查看');
       state.budget = out.budget;
+      state.embeddingRemainingCny = out.embeddingRemainingCny;
       show();
-      if (state.plan && detailsOpen) await loadItems(target);
+      if (detailView) await loadItems(target);
       if (!state.plan && !state.work && !listed) {
         const out = await ingestion('history_select', {
           sessionId: target,
@@ -216,7 +376,9 @@ export function historyPanel(root, currentSource) {
   async function select(next) {
     id = next;
     state = undefined;
-    detailsOpen = false;
+    detailView = '';
+    auditFilter = 'all';
+    auditSource = '';
     itemOffset = 0;
     listed = false;
     articles = [];
@@ -255,9 +417,12 @@ export function historyPanel(root, currentSource) {
     busy = true;
     batches.disabled = true;
     try {
-      if (name === 'items' || name === 'items-prev' || name === 'items-next') {
-        if (name === 'items') detailsOpen = !detailsOpen;
-        else itemOffset += name === 'items-next' ? 25 : -25;
+      if (['items', 'audit', 'items-prev', 'items-next'].includes(name)) {
+        if (name === 'items' || name === 'audit') {
+          const view = name === 'audit' ? 'directory' : 'items';
+          detailView = detailView === view ? '' : view;
+          itemOffset = 0;
+        } else itemOffset += name === 'items-next' ? 25 : -25;
         show();
         await loadItems(id);
         return;
@@ -312,12 +477,17 @@ export function historyPanel(root, currentSource) {
         });
         await load(plan.sessionId);
       } else if (name === 'process') {
+        const limit = $('#history-embedding-limit');
+        if (limit && !limit.reportValidity()) return;
         await ingestion('history_run', {
           sessionId: id,
           planId: state.plan.planId,
           action: 'process',
           budgetId: state.plan.processing?.budgetId ?? state.budget.batchId,
-          retryFailed: Boolean(state.plan.submissionFailures),
+          ...(limit?.value ? {embeddingLimitCny: limit.valueAsNumber} : {}),
+          retryFailed:
+            !state.plan.processing?.textFinished &&
+            Boolean(state.plan.submissionFailures),
         });
         await refresh();
       } else {
@@ -353,12 +523,24 @@ export function historyPanel(root, currentSource) {
       if (id && !current) await select('');
       else if (
         id &&
-        (current.updatedAt !== state?.updatedAt || detailsOpen || state?.work)
+        (current.updatedAt !== state?.updatedAt ||
+          detailView === 'items' ||
+          state?.work)
       )
         await refresh();
     },
     change: async (el) => {
       if (el === batches) await select(el.value);
+      if (
+        el.name === 'history-audit-source' ||
+        el.name === 'history-audit-filter'
+      ) {
+        if (el.name === 'history-audit-source') auditSource = el.value;
+        else auditFilter = el.value;
+        itemOffset = 0;
+        show();
+        await loadItems(id);
+      }
       if (el.name === 'history-result') {
         if (el.checked) chosen.add(el.value);
         else chosen.delete(el.value);

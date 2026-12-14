@@ -22,7 +22,9 @@ import type {ExecutionAuthority} from './execution_authority.js';
 import {OperationError} from './operation_error.js';
 
 export const annotationCommandSchemas = {
-  annotation_vocabulary: z.object({}).strict(),
+  annotation_vocabulary: z
+    .object({view: z.literal('filters').optional()})
+    .strict(),
   entry_annotations_read: z
     .object({entryId: z.uuid(), includePrivate: z.boolean().default(false)})
     .strict(),
@@ -70,6 +72,11 @@ export class AnnotationService {
       this.deps.workspaceId,
       this.deps.preferences,
       this.deps.entries,
+      name === 'annotation_vocabulary' &&
+        'view' in parsed.data &&
+        parsed.data.view === 'filters'
+        ? 'filters'
+        : 'dictionary',
     );
     authority.require('documents.read');
     if (name === 'annotation_vocabulary') return {vocabulary};

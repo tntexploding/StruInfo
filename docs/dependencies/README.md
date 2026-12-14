@@ -2,7 +2,9 @@
 
 Package manifests and `pnpm-lock.yaml` select the installed versions. The SPDX inventory and `THIRD_PARTY_NOTICES.md` record their sources and legal material. StruInfo uses MIT; each third-party package retains its own license.
 
-## Current release: v0.5.1
+## Current release: v0.5.2
+
+The December 14 update pins cross-spawn 7.1.1, fast-xml-parser 5.12.1, fast-xml-builder 1.3.2 and minimatch 11.0.13. The package licenses and dependency relationships are unchanged.
 
 This release includes the [October 28 security repair](evidence/security-reconciliation-2026-10-28.json), the November 11 parser and build-tool updates, and the November 19 Hono and HTTP adapter updates. The npm SPDX inventory contains 328 dependency identities plus the application root. The Alpine runtime uses its JavaScript production subset without native bindings. Its musl and zlib packages are pinned to their security fixes in the Dockerfile.
 

@@ -1,3 +1,5 @@
+import {withoutPublicationContext} from '../processing/publication_context.js';
+import {entryContent} from './entry_content.js';
 import {lexicalQuestionScores} from './information_entry_question_recall.js';
 import {entryTagWords} from './entry_tags.js';
 import {
@@ -13,6 +15,10 @@ import {createHash} from 'node:crypto';
 
 import type {EntryTranslation} from './information_entry_translation.js';
 
+import {
+  ENTRY_TEXT_SEARCH_FIELDS,
+  ENTRY_SEARCH_FIELD_CHOICES,
+} from './information_entry_contract.js';
 import type {
   CurrentInformationEntry,
   EntryTextSearchField,
@@ -37,8 +43,6 @@ export class InformationEntrySearchCursorError extends Error {
   }
 }
 
-const DEFAULT_TEXT_SEARCH_FIELDS: readonly EntryTextSearchField[] =
-  Object.freeze(['title', 'body', 'tags']);
 export const ENTRY_FUZZY_MINIMUM_SCORE = 4_500;
 
 interface AssociationVisit {
@@ -360,9 +364,9 @@ function structuralFilterReasons(
 function canonicalTextSearchFields(
   fields: readonly EntryTextSearchField[] | undefined,
 ): readonly EntryTextSearchField[] {
-  if (fields === undefined) return DEFAULT_TEXT_SEARCH_FIELDS;
+  if (fields === undefined) return ENTRY_TEXT_SEARCH_FIELDS;
   return Object.freeze(
-    DEFAULT_TEXT_SEARCH_FIELDS.filter((field) => fields.includes(field)),
+    ENTRY_SEARCH_FIELD_CHOICES.filter((field) => fields.includes(field)),
   );
 }
 interface InformationEntryTextMatchEvaluation {
@@ -402,15 +406,25 @@ function matchInformationEntryText(
       ? translation
       : undefined;
 
-  if (selected.has('title')) {
-    addReason('title', [entry.value.titlePath]);
+  const original = selected.has('original');
+  const content = original
+    ? entry.value
+    : selected.has('title') || selected.has('body')
+      ? entryContent(entry)
+      : undefined;
+  if (content && selected.has('title')) {
+    addReason('title', [content.titlePath]);
     if (currentTranslation !== undefined)
       addReason('translation_title', [currentTranslation.title]);
   }
-  if (selected.has('body')) {
-    addReason('body', [entry.value.body]);
+  if (content && (original || selected.has('body'))) {
+    addReason('body', [content.body]);
     if (currentTranslation !== undefined)
-      addReason('translation_body', [currentTranslation.body]);
+      addReason('translation_body', [
+        original
+          ? currentTranslation.body
+          : withoutPublicationContext(currentTranslation.body),
+      ]);
   }
   if (selected.has('tags')) {
     const words = entryTagWords(entry.value, vocabulary);

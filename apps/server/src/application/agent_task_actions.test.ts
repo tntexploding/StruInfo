@@ -1,4 +1,4 @@
-import {requireOperationValue} from './operation_error.js';
+import {OperationError, requireOperationValue} from './operation_error.js';
 import type {SourceSplitService} from './source_split_service.js';
 import {
   SOURCE_SPLIT_ENGINE,
@@ -77,6 +77,22 @@ it('groups only unfinished tag steps, shrinks retries and keeps a large Entry wh
     expect(
       await actions.tagGroup(task, requireOperationValue(steps[0])),
     ).toHaveLength(requireOperationValue([8, 4, 1][attempt]));
+    expect(
+      await actions.tagGroup(
+        {
+          ...task,
+          state: {
+            ...task.state,
+            lastModelFailure: {
+              stage: 'tags',
+              code: 'ai_provider_invalid_response',
+              detail: 'labels.1.label:invalid_type',
+            },
+          },
+        },
+        requireOperationValue(steps[0]),
+      ),
+    ).toHaveLength(attempt === 0 ? 8 : 1);
     const done = {...requireOperationValue(steps[1]), complete: true};
     expect(
       (
@@ -387,7 +403,7 @@ describe('Agent actions reuse actual proposal acceptance', () => {
       revision: 1,
       name: 'Synthetic',
       origin: 'manual',
-      scope: {kind: 'document', snapshotId: S},
+      scope: {kind: 'source', sourceId: S},
       settings: {
         template: 'whole',
         headingLevel: 2,
@@ -396,7 +412,7 @@ describe('Agent actions reuse actual proposal acceptance', () => {
         minimumEntries: 1,
         maximumEntries: 1,
         minimumBodyCharacters: 0,
-        onMismatch: 'review',
+        onMismatch: 'ai',
       },
     };
     const row = {
@@ -424,9 +440,19 @@ describe('Agent actions reuse actual proposal acceptance', () => {
         });
       },
     );
+    const checkResult = vi
+      .fn<SourceSplitService['checkResult']>()
+      .mockResolvedValue();
+    const recordRuleFailure = vi
+      .fn<SourceSplitService['recordRuleFailure']>()
+      .mockResolvedValue();
     const actions = new AgentTaskActions({
       ...f.dependencies,
-      sourceSplit: {apply} as unknown as SourceSplitService,
+      sourceSplit: {
+        apply,
+        checkResult,
+        recordRuleFailure,
+      } as unknown as SourceSplitService,
       entries: {
         ...f.dependencies.entries,
         loadCurrentEntries: () => Promise.resolve([row]),
@@ -464,6 +490,16 @@ describe('Agent actions reuse actual proposal acceptance', () => {
       code: 'insufficient_document_call_budget',
     });
     expect(writes).toBe(0);
+    expect(recordRuleFailure).not.toHaveBeenCalled();
+    apply.mockRejectedValueOnce(
+      new OperationError('rejected', 'recipe_coverage_invalid'),
+    );
+    expect(await actions.applySourceSplit(task, step)).toMatchObject({
+      outcome: recipe.settings.onMismatch,
+      reason: 'recipe_coverage_invalid',
+    });
+    expect(recordRuleFailure).toHaveBeenCalledOnce();
+    expect(writes).toBe(0);
     if (task.request.kind !== 'document')
       throw new Error('Expected synthetic document task');
     await actions.applySourceSplit(
@@ -472,6 +508,13 @@ describe('Agent actions reuse actual proposal acceptance', () => {
     );
     expect(writes).toBe(1);
     expect(await actions.tagSteps(task)).toHaveLength(1);
+    expect(checkResult).toHaveBeenCalledWith(
+      S,
+      task.state.sourceSplit,
+      step.sourceSplit,
+      [row.value.body],
+      [row.value.titlePath],
+    );
     row.revision = 2;
     await expect(actions.tagSteps(task)).rejects.toMatchObject({
       code: 'document_structure_changed',

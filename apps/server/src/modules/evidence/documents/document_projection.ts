@@ -27,6 +27,7 @@ export type StructuredDocumentProjectionResult =
         | 'document_too_large'
         | 'html_utf8_invalid'
         | 'html_text_missing'
+        | 'html_article_identity_unverified'
         | 'pdf_invalid'
         | 'pdf_password_required'
         | 'pdf_text_missing'
@@ -94,6 +95,7 @@ export async function projectStructuredDocument(
   format: StructuredDocumentFormat,
   sourceBytes: Uint8Array,
   sourcePreface?: string,
+  articleUrl?: string,
 ): Promise<StructuredDocumentProjectionResult> {
   if (sourceBytes.byteLength === 0) {
     return reject('document_empty', 'sourceBase64');
@@ -112,7 +114,7 @@ export async function projectStructuredDocument(
   }
   const projected =
     format === 'html'
-      ? projectHtml(sourceBytes)
+      ? projectHtml(sourceBytes, articleUrl)
       : await projectPdf(sourceBytes);
   if (projected.status === 'rejected') return projected;
 
@@ -137,6 +139,7 @@ export async function projectStructuredDocument(
 
 function projectHtml(
   sourceBytes: Uint8Array,
+  articleUrl?: string,
 ):
   | Readonly<{status: 'ready'; text: string; pageCount?: undefined}>
   | Extract<StructuredDocumentProjectionResult, {status: 'rejected'}> {
@@ -150,10 +153,14 @@ function projectHtml(
     return reject('document_empty', 'sourceBase64');
   }
   const document = parse(html);
-  const root =
+  const article =
     findExplicitArticleBody(document) ??
     findFirstElement(document, 'article') ??
-    findHeadingContentContainer(document) ??
+    findHeadingContentContainer(document, articleUrl);
+  if (article === null)
+    return reject('html_article_identity_unverified', 'sourceBase64');
+  const root =
+    article ??
     findFirstElement(document, 'main') ??
     findFirstElement(document, 'body') ??
     document;
@@ -279,7 +286,7 @@ function renderHtmlBlocks(node: HtmlNode, blocks: string[]): void {
     if (
       SKIPPED_HTML_ELEMENTS.has(tagName) ||
       isHiddenElement(node) ||
-      isShareWidget(node)
+      isReadingWidget(node)
     )
       return;
     if (/^h[1-6]$/u.test(tagName)) {
@@ -352,7 +359,7 @@ function inlineMarkdown(node: HtmlNode): string {
     return escapeMarkdown(normalizeInlineTextFragment(node.value));
   if (!isHtmlElement(node) || SKIPPED_HTML_ELEMENTS.has(node.tagName))
     return '';
-  if (isHiddenElement(node) || isShareWidget(node)) return '';
+  if (isHiddenElement(node) || isReadingWidget(node)) return '';
   if (node.tagName === 'br') return '\n';
   if (node.tagName === 'img') {
     const alt = normalizeInlineText(attributeValue(node, 'alt') ?? '');
@@ -365,7 +372,14 @@ function inlineMarkdown(node: HtmlNode): string {
         : `图片：${escapeMarkdown(alt)}`
       : `![${escapeMarkdown(alt || '查看原图')}](${escapeMarkdownDestination(source)})`;
   }
-  const value = childNodes(node).map(inlineMarkdown).join('');
+  let value = '';
+  for (const child of childNodes(node)) {
+    const part = inlineMarkdown(child);
+    // A literal exclamation mark next to a footnote must not create an image.
+    if (value.endsWith('!') && part.startsWith('['))
+      value = value.slice(0, -1) + '\\!';
+    value += part;
+  }
   if (node.tagName === 'code' && value.trim() !== '') {
     return `\`${value.trim()}\``;
   }
@@ -560,12 +574,99 @@ function countVisibleHeadings(node: HtmlNode): number {
   );
 }
 
+function permalinkUrl(value: string | undefined, base?: string) {
+  if (!value?.trim() || !URL.canParse(value, base)) return undefined;
+  const url = new URL(value, base);
+  if (
+    !['http:', 'https:'].includes(url.protocol) ||
+    url.username ||
+    url.password ||
+    url.hash
+  )
+    return undefined;
+  // Resolve equivalent URL encodings without decoding reserved characters such as "/".
+  return url.href.replace(/%[\da-f]{2}/giu, (hex) => {
+    const char = String.fromCharCode(parseInt(hex.slice(1), 16));
+    return /^[A-Za-z0-9._~-]$/u.test(char) ? char : hex.toUpperCase();
+  });
+}
+
+function sameArticlePermalinkBlock(
+  document: HtmlNode,
+  block: HtmlElement,
+  articleUrl?: string,
+) {
+  const head = findFirstElement(document, 'head');
+  if (!head) return false;
+  const canonical = new Set<string | undefined>();
+  const titles = new Set<string>();
+  const titleKey = (s: string) =>
+    normalizeInlineText(s.normalize('NFKC'))
+      .replace(/[‘’]/gu, "'")
+      .replace(/[“”]/gu, '"');
+  for (const node of childNodes(head)) {
+    if (!isHtmlElement(node)) continue;
+    if (
+      node.tagName === 'link' &&
+      attributeValue(node, 'rel')
+        ?.toLowerCase()
+        .split(/\s+/u)
+        .includes('canonical')
+    )
+      canonical.add(permalinkUrl(attributeValue(node, 'href'), articleUrl));
+    if (
+      node.tagName === 'meta' &&
+      (
+        attributeValue(node, 'property') ?? attributeValue(node, 'name')
+      )?.toLowerCase() === 'og:title'
+    )
+      titles.add(titleKey(attributeValue(node, 'content') ?? ''));
+  }
+  const [url] = canonical;
+  if (
+    canonical.size !== 1 ||
+    !url ||
+    (articleUrl && permalinkUrl(articleUrl) !== url)
+  )
+    return false;
+  const heading = childNodes(block).find(
+    (n) =>
+      isHtmlElement(n) &&
+      ['h1', 'h2'].includes(n.tagName) &&
+      !isHiddenElement(n),
+  );
+  return (
+    !!heading &&
+    titles.size === 1 &&
+    !titles.has('') &&
+    titles.has(titleKey(descendantText(heading, ''))) &&
+    permalinkUrl(attributeValue(block, 'data-permalink-context'), url) ===
+      url &&
+    hasReadingParagraph(block)
+  );
+}
+
+function hasReadingParagraph(node: HtmlNode): boolean {
+  if (!isHtmlElement(node)) return false;
+  if (
+    isHiddenElement(node) ||
+    SKIPPED_HTML_ELEMENTS.has(node.tagName) ||
+    ['aside', 'footer', 'nav'].includes(node.tagName) ||
+    isReadingWidget(node)
+  )
+    return false;
+  if (node.tagName === 'p') return inlineMarkdown(node).trim() !== '';
+  return childNodes(node).some(hasReadingParagraph);
+}
+
 /** One marked article container may coexist with site-banner headings. */
 function findHeadingContentContainer(
   document: HtmlNode,
-): HtmlElement | undefined {
+  articleUrl?: string,
+): HtmlElement | undefined | null {
   const headings: HtmlElement[] = [];
-  const visit = (node: HtmlNode) => {
+  const permalinkBlocks: HtmlElement[] = [];
+  const visit = (node: HtmlNode, inAncillary = false) => {
     if (
       isHtmlElement(node) &&
       (isHiddenElement(node) ||
@@ -573,10 +674,31 @@ function findHeadingContentContainer(
         node.tagName === 'nav')
     )
       return;
+    const ancillary =
+      inAncillary ||
+      (isHtmlElement(node) && ['aside', 'footer'].includes(node.tagName));
     if (isHtmlElement(node) && node.tagName === 'h1') headings.push(node);
-    for (const child of childNodes(node)) visit(child);
+    if (
+      isHtmlElement(node) &&
+      ['div', 'section'].includes(node.tagName) &&
+      attributeValue(node, 'data-permalink-context') !== undefined &&
+      !ancillary
+    )
+      permalinkBlocks.push(node);
+    for (const child of childNodes(node)) visit(child, ancillary);
   };
   visit(document);
+  if (permalinkBlocks.length) {
+    const [block] = permalinkBlocks;
+    if (
+      permalinkBlocks.length === 1 &&
+      block &&
+      sameArticlePermalinkBlock(document, block, articleUrl)
+    )
+      return block;
+    // Keep complete uploads. A historical article must identify its reading body.
+    if (articleUrl) return null;
+  }
   const headingCounts = new Map<HtmlNode, number>();
   for (const heading of headings) {
     let parent = heading.parentNode;
@@ -613,21 +735,40 @@ function findHeadingContentContainer(
   return candidates.size === 1 ? [...candidates][0] : undefined;
 }
 
-function descendantText(node: HtmlNode): string {
+function descendantText(node: HtmlNode, separator = ' '): string {
   if (isTextNode(node)) return node.value;
   if (isHtmlElement(node) && SKIPPED_HTML_ELEMENTS.has(node.tagName)) return '';
   if (isHtmlElement(node) && isHiddenElement(node)) return '';
-  return childNodes(node).map(descendantText).join(' ');
+  return childNodes(node)
+    .map((child) => descendantText(child, separator))
+    .join(separator);
 }
 
 /** Skip recognizable sharing controls, never arbitrary prose containing “share”. */
-function isShareWidget(element: HtmlElement): boolean {
+function isReadingWidget(element: HtmlElement): boolean {
   const tokens = [
     attributeValue(element, 'class') ?? '',
     attributeValue(element, 'id') ?? '',
   ]
     .join(' ')
     .split(/\s+/u);
+  if (
+    ['section', 'div', 'aside', 'nav'].includes(element.tagName) &&
+    tokens.some((t) =>
+      /^(?:related[-_](?:list|articles|posts|stories)|newsletter[-_](?:signup|widget|form))$/iu.test(
+        t,
+      ),
+    ) &&
+    findFirstElement(element, 'a')
+  )
+    return true;
+  if (
+    element.tagName === 'aside' &&
+    tokens.some((t) => /(?:^|[_-])sidebar$/iu.test(t)) &&
+    /share this article/iu.test(descendantText(element)) &&
+    /newsletter|subscribe/iu.test(descendantText(element))
+  )
+    return true;
   return tokens.some((token) =>
     /^(?:social[-_]share(?:[-_]buttons?)?|share[-_](?:buttons?|tools?|links?|widget)|sharing[-_](?:tools?|buttons?)|addtoany(?:[-_]share[-_]save)?|a2a_kit|sharedaddy|wp-block-jetpack-sharing-buttons)$/iu.test(
       token,

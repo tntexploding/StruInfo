@@ -1,4 +1,8 @@
 import {describe, it, expect, vi} from 'vitest';
+import {createHash} from 'node:crypto';
+import type {HistoryTaskPorts} from './source_history_processing.js';
+import type {AgentTask} from './agent_task_contract.js';
+import {AiBudgetWaitError} from '../modules/processing/ai_price_policy.js';
 import {mkdtemp, rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
@@ -45,9 +49,11 @@ const row = (
 });
 function fixture(
   checkpoint?: Pick<SourceHistoryCheckpoint, 'load' | 'save' | 'remove'>,
+  tasks?: HistoryTaskPorts,
 ) {
   let sources: ReviewSourceSubscription[] = [source(A), source(B)];
   const snapshots: EvidenceSnapshotSummary[] = [];
+  const reviews = new Map<string, {decision: string; reason: string}>();
   const read = vi.fn<SourceHistoryReader['read']>().mockResolvedValue({
     articles: [
       row('first', '2024-01-02T00:00:00Z'),
@@ -104,9 +110,10 @@ function fixture(
   const onProcessingError = vi.fn();
   const service = new SourceHistoryService({
     ...(checkpoint ? {checkpoint} : {}),
+    ...(tasks ? {tasks} : {}),
     sources: sourcesRead,
     onProcessingError,
-    publicReceipts: (ids) =>
+    publicReceipts: (ids, includeReview) =>
       Promise.resolve(
         snapshots.flatMap((snapshot) => {
           const origin = sources.find((s) => s.label === snapshot.sourceKey);
@@ -119,6 +126,7 @@ function fixture(
                   snapshotId: snapshot.snapshotId,
                   subscriptionId: origin.subscriptionId,
                   canonicalUri: snapshot.canonicalUri,
+                  ...(includeReview ? reviews.get(snapshot.snapshotId) : {}),
                 },
               ]
             : [];
@@ -155,6 +163,7 @@ function fixture(
     service.execute('history_import', {...input, ...(await prepare(input))});
   return {
     service,
+    reviews,
     sourcesRead,
     onProcessingError,
     prepare,
@@ -171,6 +180,279 @@ function fixture(
   };
 }
 describe('owner history backfill', () => {
+  it('recovers the original group after restart and a journal outage, then closes the budget once', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'struinfo-groups-')),
+      store = new SourceHistoryCheckpoint(dir);
+    const batchId = 'demo-all',
+      jobs = new Map<string, AgentTask>();
+    const budget = {
+      batchId,
+      model: 'synthetic',
+      paused: false,
+      remainingCny: 1,
+    };
+    let offline = false,
+      pending = 2;
+    const close = vi.fn(() => {
+      budget.paused = true;
+      return Promise.resolve();
+    });
+    const tasks: HistoryTaskPorts = {
+      limits: () => {
+        if (offline) return Promise.reject(new AiBudgetWaitError());
+        return Promise.resolve({
+          model: budget.model,
+          allowed: true,
+          concurrency: 4,
+          maxModelCalls: 24,
+          embeddingRemainingCny: 1,
+          budget,
+        });
+      },
+      pauseBudget: close,
+      indexStatus: async (id, documents, sessionId) => {
+        expect(id).toBe(batchId);
+        expect(documents).toHaveLength(2);
+        return {
+          pending,
+          spentCny: 0.1,
+          remainingCny: 0.9,
+          paused: false,
+          requiredNanoCny: await store.indexReservation(sessionId, id, 0.1),
+        };
+      },
+      tasks: () => Promise.resolve([]),
+      receipt: (snapshotId) =>
+        Promise.resolve({
+          snapshotId,
+          version: 1,
+          updatedAt: '2025-01-01T00:00:00Z',
+          value: {
+            receipt: 'pending',
+            captureOrigin: {kind: 'subscription', subscriptionId: A},
+            decision: 'pending',
+            origin: 'system',
+            reason: 'received',
+            preparation: 'received',
+          },
+        }),
+      start: (key, request) => {
+        const id = request.snapshotId;
+        if (jobs.has(id)) throw new Error('duplicate task');
+        const task: AgentTask = {
+          taskId: id,
+          workspaceId: A,
+          actorKind: 'owner',
+          actorId: 'owner',
+          requestKey: key,
+          policyVersion: 'struinfo.agent-task.v1',
+          model: budget.model,
+          request: {
+            ...request,
+            maxEntries: request.maxEntries ?? 12,
+            maxRelations: 0,
+          },
+          state: {status: 'running', phase: 'tags', steps: [], calls: 1},
+          pauseRequested: false,
+          cancelRequested: false,
+          version: 1,
+          createdAt: '2025-01-01T00:00:00Z',
+          updatedAt: '2025-01-01T00:00:00Z',
+        };
+        jobs.set(id, task);
+        return Promise.resolve(task);
+      },
+      read: (id) => Promise.resolve(required(jobs.get(id))),
+      control: () => {
+        throw new Error('must not rerun finished work');
+      },
+    };
+    const first = fixture(store, tasks);
+    const next = fixture(store, tasks);
+    try {
+      const {sessionId} = (await first.service.execute('history_restore', {
+        batchKey: batchId,
+        articles: ['first', 'second'].map((name) => ({
+          ...row(name),
+          subscriptionId: A,
+        })),
+      })) as {sessionId: string};
+      const ids = (await first.list(sessionId)).articles.map((a) => a.id);
+      const {planId} = await first.prepare({sessionId, ids});
+      const groups = {
+        sizes: [1, 1],
+        orderHash: createHash('sha256').update(ids.join('\n')).digest('hex'),
+      };
+      const run = {
+        sessionId,
+        planId,
+        action: 'process',
+        budgetId: batchId,
+        embeddingLimitCny: 0.1,
+        groups,
+      };
+      await expect(
+        first.service.execute('history_run', {
+          ...run,
+          groups: {...groups, sizes: [1]},
+        }),
+      ).rejects.toMatchObject({code: 'history_selection_changed'});
+      await expect(
+        first.service.execute('history_run', {
+          ...run,
+          groups: {...groups, orderHash: '0'.repeat(64)},
+        }),
+      ).rejects.toMatchObject({code: 'history_selection_changed'});
+      await first.service.execute('history_run', run);
+      await vi.waitFor(() => {
+        expect(jobs.size).toBe(1);
+      });
+      await first.service.drain();
+      expect(first.importer).toHaveBeenCalledTimes(1);
+      required(jobs.get(A)).state.status = 'succeeded';
+      next.snapshots.push(...first.snapshots);
+      offline = true;
+      next.service.poll();
+      const check = async (work: string | null, processing: unknown) => {
+        await vi.waitFor(async () => {
+          expect(
+            await next.service.execute('history_status', {sessionId}),
+          ).toMatchObject({sessions: [{work, plan: {processing}}]});
+        });
+      };
+      await check('process', {wait: 'budget_wait', groups: {index: 0}});
+      expect(next.importer).not.toHaveBeenCalled();
+      offline = false;
+      next.service.poll();
+      await check('process', {wait: 'running', groups: {index: 1}});
+      expect(next.importer).toHaveBeenCalledTimes(1);
+      expect(close).not.toHaveBeenCalled();
+      required(jobs.get(B)).state.status = 'succeeded';
+      next.service.poll();
+      await check('process', {
+        wait: 'embedding_budget_wait',
+        textFinished: true,
+        embedding: {remainingEntries: 2, spentCny: 0.1, limitCny: 0.1},
+      });
+      await next.service.execute('history_run', {action: 'pause', sessionId});
+      await next.service.execute('history_run', {
+        ...run,
+        embeddingLimitCny: 0.2,
+      });
+      await check('process', {wait: 'index_wait'});
+      // Positive balance, but the next request costs more than the remaining 0.1.
+      await store.saveIndexWait(sessionId, batchId, 0.1, 100_000_001);
+      next.service.poll();
+      await check('process', {wait: 'embedding_budget_wait'});
+      await next.service.execute('history_run', {action: 'pause', sessionId});
+      await next.service.execute('history_run', {
+        ...run,
+        embeddingLimitCny: 0.200000001,
+      });
+      await check('process', {wait: 'index_wait'});
+      expect(await store.indexReservation(sessionId, batchId, 0.2)).toBe(0);
+      pending = 0;
+      next.service.poll();
+      await check(null, {state: 'finished'});
+      expect(close).toHaveBeenCalledExactlyOnceWith(batchId);
+      expect(jobs.size).toBe(2);
+    } finally {
+      await first.service.drain();
+      await next.service.drain();
+      await rm(dir, {recursive: true, force: true});
+    }
+  });
+  it('reconciles discovered URLs against receipts and keeps exclusions, failures and missing proof distinct', async () => {
+    const f = fixture();
+    const sessionId = await f.open();
+    f.read.mockResolvedValueOnce({
+      articles: [
+        {...row('restricted', '2024-01-05'), access: 'restricted'},
+        row('good', '2024-01-04'),
+        row('failure', '2024-01-03'),
+        row('reserve', '2024-01-02'),
+        row('unknown'),
+      ],
+      next: [],
+      method: 'RSS',
+    });
+    await f.service.execute('history_scan', {sessionId, subscriptionId: A});
+    const selected = (await f.service.execute('history_select', {
+      sessionId,
+      from: '2024-01-01',
+      perSourceLimit: 2,
+    })) as {ids: string[]};
+    const {planId} = await f.prepare({
+      sessionId,
+      ids: selected.ids,
+      from: '2024-01-01',
+      perSourceLimit: 2,
+    });
+    await f.service.execute('history_import', {
+      sessionId,
+      planId,
+      ids: selected.ids.slice(0, 1),
+    });
+    f.article.mockRejectedValueOnce(new Error('history_http_429'));
+    await f.service.execute('history_import', {
+      sessionId,
+      planId,
+      ids: selected.ids.slice(1),
+    });
+    const audit = (filter = 'all') =>
+      f.service.execute('history_items', {
+        sessionId,
+        view: 'directory',
+        subscriptionId: A,
+        filter,
+      });
+    expect(await audit()).toMatchObject({
+      total: 5,
+      sources: [
+        {
+          directory: 5,
+          selected: 2,
+          received: 1,
+          failed: 1,
+          excluded: 2,
+          unselected: 1,
+          coverage: 'unknown',
+        },
+      ],
+    });
+    const excluded = (await audit('excluded')) as {
+      total: number;
+      items: {reason: string}[];
+    };
+    expect(excluded.total).toBe(3);
+    expect(excluded.items.map((item) => item.reason).sort()).toEqual([
+      'restricted',
+      'source_limit_reached',
+      'unknown_publication_date',
+    ]);
+    f.reviews.set(A, {decision: 'held', reason: '只提供了摘要'});
+    expect(await audit('held')).toMatchObject({
+      total: 1,
+      items: [{review: 'held', reviewReason: '只提供了摘要'}],
+    });
+    const firstReceipt = f.snapshots[0];
+    if (!firstReceipt) throw new Error('Expected the imported receipt');
+    f.snapshots[0] = {
+      ...firstReceipt,
+      canonicalUri: 'https://example.invalid/another-article',
+    };
+    const mismatched = (await audit('attention')) as {
+      items: {status: string; reason?: string}[];
+    };
+    expect(
+      mismatched.items.find((item) => item.status === 'missing')?.reason,
+    ).toBe('receipt_address_unverified');
+    f.snapshots.length = 0;
+    expect(await audit('attention')).toMatchObject({
+      total: 3,
+      sources: [{received: 0, missing: 1, failed: 1}],
+    });
+  });
   it('retains configuration errors and the processing diagnostic instead of a generic interruption', async () => {
     const f = fixture();
     const sessionId = await f.open();

@@ -1,11 +1,130 @@
 import {describe, expect, it} from 'vitest';
 import {
+  editorialCollection,
   isPublicationOnly,
   isReferenceOnly,
+  mediaChapterRanges,
   withoutPublicationContext,
 } from './publication_context.js';
 
 describe('publication context projection', () => {
+  it('excludes broken dated pointers but keeps a following paragraph with evidence', () => {
+    const article = '# Sample\n\nOne independent article.\n\n';
+    const list =
+      '# Earlier reports ( permalink )\n\n#3yrsago A[https://example.invalid/a](https://example.invalid/a)\n\n#2yrsago B https://example.invalid/b\n\n#1yrago Broken link';
+    expect(withoutPublicationContext(article + list)).toBe(article);
+    const comment = '\n\nOur annual results explain the difference.';
+    expect(withoutPublicationContext(article + list + comment)).toContain(
+      comment,
+    );
+    expect(
+      withoutPublicationContext(article + list + '\n\n# Next\n\nKeep this.'),
+    ).toContain('Keep this.');
+  });
+  it('keeps substantive sections following the footer of an embedded index', () => {
+    const index = [
+      '# Archive',
+      'This page is an index of our articles.',
+      '### Pressure\nBrief measurements.\n1 May 2025',
+      '### Mirrors\nPolishing trials.\n3 Apr 2025',
+      '### Gears\nRelated designs.\n2 Mar 2025',
+      '## Copyright\nReproduction terms.',
+    ].join('\n\n');
+    expect(editorialCollection(index)?.kind).toBe('reference-index');
+    expect(
+      editorialCollection(index + '\n\n## Field report\nA separate article.')
+        ?.kind,
+    ).not.toBe('reference-index');
+  });
+
+  it('keeps dialogue, informative captions and citations when removing page controls', () => {
+    const blocks = [
+      '# A field interview 😀',
+      '## Contents',
+      '- [Pressure](#pressure): Opening measurements.',
+      '- [Valve](#valve): Other measurements.',
+      '## Pressure',
+      '[physics](/tag/physics)',
+      'Guest: The valve opens at 12 kPa [in the trial](/tag/pressure).',
+      '![Pressure reached 12 kPa](https://example.invalid/graph)',
+      'The failure was produced by excess pressure.',
+      '“Field Notes” is produced by Studio A. The production team is A and B.',
+      'Our theme music is from Studio B. The episode art is by C.',
+      '[Subscribe now](https://example.invalid/subscribe)',
+      'Guest: The second trial confirmed the reading.',
+    ];
+    const projected = withoutPublicationContext(blocks.join('\n\n'));
+    for (const i of [6, 7, 8, 12]) expect(projected).toContain(blocks[i]);
+    for (const i of [2, 3, 5, 9, 10, 11])
+      expect(projected).not.toContain(blocks[i]);
+    expect(withoutPublicationContext('[physics](/tag/physics)').trim()).toBe(
+      '',
+    );
+    const fenced = '~~~md\n[physics](/tag/physics)\n~~~';
+    expect(withoutPublicationContext(fenced)).toBe(fenced);
+    for (const control of [
+      '![YouTube video thumbnail](https://example.invalid/cover)',
+      '[Please like and subscribe on YouTube](https://example.invalid/watch)!',
+    ])
+      expect(withoutPublicationContext(control)).toBe('');
+  });
+  it('excludes adjacent seek links to one recording from evidence, keeping the prose on both sides', () => {
+    const intro = '# Conversation 😀\n\nA discussion of the trial.\n\n';
+    const list =
+      '## Listening guide\n\nThe chapters are:\n\n- [0:00](https://example.invalid/play?id=a): Opening\n\n- [01:30](https://example.invalid/play?start=90&id=a): Sample design\n- [1:02:03 — Closing remarks](https://example.invalid/play?id=a#t=1h2m3s)';
+    const next = 'The speaker then explains the experimental results.';
+    const source = intro + list + '\n\n' + next;
+    const ranges = mediaChapterRanges(source);
+    expect(ranges).toEqual([
+      {start: intro.length, end: intro.length + list.length + 1},
+    ]);
+    expect(withoutPublicationContext(source)).toContain(next);
+    expect(withoutPublicationContext(source)).not.toContain('Sample design');
+    expect(withoutPublicationContext(source)).toContain(
+      'discussion of the trial',
+    );
+  });
+
+  it('retains timed dialogue, distinct recordings, single pointers and code examples', () => {
+    const a =
+      '- [01:00](https://example.invalid/watch?v=a&t=60s): Initial design';
+    const b = '- [02:00](https://example.invalid/watch?t=120&v=a): Calibration';
+    for (const source of [
+      a,
+      a + '\n' + b.replace('v=a', 'v=b'),
+      a +
+        '\nThe guest explains how the setup was calibrated.\n' +
+        b +
+        '\nThe host compares the readings.',
+      a + '\n' + b.replace('t=120', 't=60'),
+      a + '\n' + b.replace('Calibration', 'Guest: We repeated the experiment.'),
+      a.replace('Initial design', '陈宁：当时用了哪种仪器？') +
+        '\n' +
+        b.replace('Calibration', '周原：我用的是温度计。'),
+      ['~~~markdown', a, b, '~~~'].join('\n'),
+      ['    ' + a, '    ' + b].join('\n'),
+    ]) {
+      expect(mediaChapterRanges(source)).toEqual([]);
+      expect(withoutPublicationContext(source)).toBe(source);
+    }
+  });
+  it('attaches a dated link list and its illustration without removing nearby discussion', () => {
+    const article =
+      '# Field trial 😀\n\n![Gauge](https://example.invalid/gauge)\nThe gauge measures the flow.\n\n';
+    const archive =
+      '[![Shelf](https://example.invalid/pic)](https://example.invalid/shelf)\n\n## Earlier readings\n\n#5yrsago A trial [https://example.invalid/a](https://example.invalid/a)';
+    const conclusion = '## Conclusion\n\nThe return pipe reduced the flow.';
+    expect(isPublicationOnly(archive)).toBe(true);
+    expect(
+      withoutPublicationContext(article + archive + '\n\n' + conclusion),
+    ).toBe(article + conclusion);
+    expect(
+      isPublicationOnly(
+        archive + '\n\nWe repeated this trial with a larger return pipe.',
+      ),
+    ).toBe(false);
+    expect(withoutPublicationContext(archive)).toBe(archive);
+  });
   it('removes explicit appendices from model subjects while preserving stored evidence', () => {
     const body =
       '# A synthetic mechanism\n\nA valve controls pressure.\n\n# Colophon ( permalink )\n\nUpcoming books: a fictional catalogue.\n\n# How to get Example Bulletin\n\nSubscription links.';

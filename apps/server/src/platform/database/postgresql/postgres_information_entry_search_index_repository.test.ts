@@ -22,7 +22,10 @@ const ENTRY_ID = '22222222-2222-4222-8222-222222222222';
 const REVISION_ID = '33333333-3333-4333-8333-333333333333';
 
 describe('PostgresInformationEntrySearchIndexRepository', () => {
-  it('maps a complete model-bound index snapshot under a repeatable-read load', async () => {
+  it.each([
+    INFORMATION_ENTRY_TERM_TOKENIZER_VERSION,
+    'struinfo.entry-terms.unicode-v1',
+  ])('reads current and reusable legacy projections: %s', async (version) => {
     const repository = new PostgresInformationEntrySearchIndexRepository(
       createPool((sql) => {
         if (sql === READ_INFORMATION_ENTRY_SEARCH_PROJECTIONS_SQL) {
@@ -31,7 +34,7 @@ describe('PostgresInformationEntrySearchIndexRepository', () => {
             entry_revision: 2,
             entry_revision_id: REVISION_ID,
             projection_sha256: 'a'.repeat(64),
-            tokenizer_version: INFORMATION_ENTRY_TERM_TOKENIZER_VERSION,
+            tokenizer_version: version,
             embedding_provider: 'synthetic-provider',
             embedding_model: 'synthetic-model',
             embedding_dimensions: 2,
@@ -60,7 +63,7 @@ describe('PostgresInformationEntrySearchIndexRepository', () => {
           entryRevision: 2,
           entryRevisionId: REVISION_ID,
           projectionSha256: 'a'.repeat(64),
-          tokenizerVersion: INFORMATION_ENTRY_TERM_TOKENIZER_VERSION,
+          tokenizerVersion: version,
           embeddingChunkCount: 1,
           embeddingProvider: 'synthetic-provider',
           embeddingModel: 'synthetic-model',
@@ -218,7 +221,7 @@ describe('PostgresInformationEntrySearchIndexRepository', () => {
       statements.find(
         ({sql}) => sql === READ_INFORMATION_ENTRY_SEARCH_INDEX_READINESS_SQL,
       )?.parameters,
-    ).toEqual([WORKSPACE_ID, 'struinfo.entry-terms.unicode-v1', 4_096]);
+    ).toEqual([WORKSPACE_ID, INFORMATION_ENTRY_TERM_TOKENIZER_VERSION, 4_096]);
     expect(READ_INFORMATION_ENTRY_SEARCH_INDEX_READINESS_SQL).toContain(
       'count(*)',
     );

@@ -27,6 +27,25 @@ describe('InformationEntry derived search index', () => {
     ]);
   });
 
+  it('indexes only visible text and keeps the original offsets across a removed section', () => {
+    const body =
+      '# Record\n\n😀 The first experiment.\n\n## Copyright\n\nUnrelatedcatalogue\n\n## Conclusion\n\nIndependentresult is confirmed.';
+    const prepared = prepareInformationEntrySearchProjection(
+      currentEntry({body}),
+    );
+    expect(prepared.entry.value.body).toBe(body);
+    const terms = prepared.postings.map((p) => p.term);
+    expect(terms).not.toContain('unrelatedcatalogue');
+    expect(terms).toContain('independentresult');
+    expect(prepared.chunks).toHaveLength(2);
+    for (const chunk of prepared.chunks) {
+      expect(chunk.input).not.toContain('Unrelatedcatalogue');
+      expect(chunk.input.endsWith(body.slice(chunk.start, chunk.end))).toBe(
+        true,
+      );
+    }
+    expect(prepared.chunks[1]?.start).toBe(body.indexOf('## Conclusion'));
+  });
   it('builds a revision-bound, bounded public projection and field postings', () => {
     const prepared = prepareInformationEntrySearchProjection(
       currentEntry({

@@ -2,6 +2,7 @@ import {annotationFilterSchema} from './structured_annotations.js';
 import {
   ENTRY_CHUNK_MODES,
   ENTRY_DOMAIN_KEYWORDS,
+  ENTRY_SEARCH_FIELD_CHOICES,
   ENTRY_TEXT_SEARCH_FIELDS,
   ENTRY_TEXT_SEARCH_MODES,
   ENTRY_RETRIEVAL_MODES,
@@ -148,18 +149,18 @@ function decodeEntrySearchTextFields(
   if (
     !Array.isArray(fields) ||
     fields.length < 1 ||
-    fields.length > ENTRY_TEXT_SEARCH_FIELDS.length ||
+    fields.length > ENTRY_SEARCH_FIELD_CHOICES.length ||
     !fields.every(
       (field) =>
         typeof field === 'string' &&
-        ENTRY_TEXT_SEARCH_FIELDS.includes(field as EntryTextSearchField),
+        ENTRY_SEARCH_FIELD_CHOICES.includes(field as EntryTextSearchField),
     ) ||
     new Set(fields).size !== fields.length
   ) {
     return undefined;
   }
   return Object.freeze(
-    ENTRY_TEXT_SEARCH_FIELDS.filter((field) => fields.includes(field)),
+    ENTRY_SEARCH_FIELD_CHOICES.filter((field) => fields.includes(field)),
   );
 }
 

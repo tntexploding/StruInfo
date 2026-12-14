@@ -175,6 +175,9 @@ function writeSource(s, id) {
   const old = raw.find((s) => s.subscriptionId === id),
     c = s.connection;
   const receiving = {
+    ...(old?.receiving?.checkUntil
+      ? {checkUntil: old.receiving.checkUntil}
+      : {}),
     schedule:
       s.mode === 'window'
         ? {

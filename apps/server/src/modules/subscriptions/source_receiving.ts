@@ -17,6 +17,7 @@ const timezone = z
 export const sourceReceivingSchema = z
   .object({
     contentMode: z.enum(['article', 'news']).optional(),
+    checkUntil: z.iso.datetime().optional(),
     contentFilter: z
       .object({
         includeAny: z.array(z.string().trim().min(1).max(100)).max(40),
@@ -139,7 +140,11 @@ export function sourceSchedule(
   now: string,
 ): SourceScheduleStatus {
   const strategy = source.receiving ?? DEFAULT_SOURCE_RECEIVING;
-  if (!source.enabled) return {nextCheckAt: null, reason: 'disabled'};
+  if (
+    !source.enabled ||
+    (strategy.checkUntil && Date.parse(now) >= Date.parse(strategy.checkUntil))
+  )
+    return {nextCheckAt: null, reason: 'disabled'};
   if (strategy.schedule.mode === 'manual')
     return {nextCheckAt: null, reason: 'manual'};
   if (

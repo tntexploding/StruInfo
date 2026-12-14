@@ -35,7 +35,41 @@ export class SourceHistoryCheckpoint implements HistoryCheckpointStore {
   private folder(id: string) {
     return join(this.directory, z.uuid().parse(id));
   }
-  async load(): Promise<HistorySession[]> {
+  // Only the index worker writes this hint. It never edits the API's session.
+  async saveIndexWait(
+    id: string,
+    batchId: string,
+    spentCny: number,
+    requiredNanoCny: number,
+  ) {
+    await this.replace(join(this.folder(id), 'index-wait.json'), {
+      batchId,
+      spentCny,
+      requiredNanoCny,
+    });
+  }
+  async indexReservation(id: string, batchId: string, spentCny: number) {
+    try {
+      const wait = z
+        .object({
+          batchId: z.string(),
+          spentCny: z.number(),
+          requiredNanoCny: z.number().int().positive(),
+        })
+        .parse(
+          JSON.parse(
+            await readFile(join(this.folder(id), 'index-wait.json'), 'utf8'),
+          ),
+        );
+      return wait.batchId === batchId && wait.spentCny === spentCny
+        ? wait.requiredNanoCny
+        : 0;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+      throw error;
+    }
+  }
+  async load(headersOnly = false): Promise<HistorySession[]> {
     await mkdir(this.directory, {recursive: true});
     const sessions: HistorySession[] = [];
     for (const id of await readdir(this.directory)) {
@@ -79,7 +113,7 @@ export class SourceHistoryCheckpoint implements HistoryCheckpointStore {
           ids: new Set(plan.ids),
           results: new Map(plan.results.map((r) => [r.id, r])),
         };
-      for (let i = 0; i < header.parts; i++) {
+      for (let i = 0; !headersOnly && i < header.parts; i++) {
         const rows = JSON.parse(
           await readFile(join(dir, String(i) + '.json'), 'utf8'),
         ) as HistoryArticle[];

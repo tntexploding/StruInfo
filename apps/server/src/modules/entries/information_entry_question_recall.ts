@@ -1,3 +1,4 @@
+import {entryContent} from './entry_content.js';
 import type {
   CurrentInformationEntry,
   EntryTextSearchField,
@@ -20,26 +21,31 @@ export function lexicalQuestionScores(
   const terms = [...new Set(tokenizeInformationEntryText(question))].filter(
     (term) => Array.from(term).length > 1 && !COMMON.has(term),
   );
-  const indexed = entries.map((entry) => ({
-    entry,
-    title: new Set(
-      fields.includes('title')
-        ? tokenizeInformationEntryText(entry.value.titlePath)
-        : [],
-    ),
-    tags: new Set(
-      fields.includes('tags')
-        ? tokenizeInformationEntryText(
-            entryTagWords(entry.value, vocabulary).join(' '),
-          )
-        : [],
-    ),
-    body: new Set(
-      fields.includes('body')
-        ? tokenizeInformationEntryText(entry.value.body)
-        : [],
-    ),
-  }));
+  const indexed = entries.map((entry) => {
+    const content = fields.includes('original')
+      ? entry.value
+      : entryContent(entry);
+    return {
+      entry,
+      title: new Set(
+        fields.includes('title')
+          ? tokenizeInformationEntryText(content.titlePath)
+          : [],
+      ),
+      tags: new Set(
+        fields.includes('tags')
+          ? tokenizeInformationEntryText(
+              entryTagWords(entry.value, vocabulary).join(' '),
+            )
+          : [],
+      ),
+      body: new Set(
+        fields.includes('body') || fields.includes('original')
+          ? tokenizeInformationEntryText(content.body)
+          : [],
+      ),
+    };
+  });
   const frequency = new Map(
     terms.map((term) => [
       term,

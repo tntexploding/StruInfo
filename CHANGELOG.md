@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.2 - 2026-12-14
+
+- Matches each document against the source's formats. Low scores can trigger AI review. Repeated mismatches inform recipe maintenance.
+- Separates daily processing from historical batches. Tracks their budgets independently and resumes eligible work after a service restart.
+- Aligns indexed passages, labels, answers and report citations with their original text. Migration 000049 allows the index to reuse unchanged vector inputs.
+- Updates the XML parser, XML builder, cross-spawn and minimatch dependencies.
+
+See [v0.5.2 release notes](docs/releases/v0.5.2.md) for upgrade steps.
+
 ## 0.5.1 - 2026-11-19
 
 - Indexes long entries in passages and combines text, labels and vector retrieval. Optional topic generation uses cited passages and distinct members.

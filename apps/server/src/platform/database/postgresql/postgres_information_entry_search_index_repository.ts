@@ -141,12 +141,20 @@ const INSERT_POSTING_SQL = [
 ].join('\n');
 
 export const READ_INFORMATION_ENTRY_INDEX_REFRESH_BATCH_SQL = [
-  'WITH pending AS (',
-  '  SELECT entry.entry_id, false AS obsolete',
+  'WITH candidates AS (',
+  '  SELECT entry.entry_id, false AS obsolete,',
+  '    (projection.entry_id IS NOT NULL AND projection.entry_revision = entry.current_revision',
+  '      AND projection.entry_revision_id = entry.current_revision_id',
+  '      AND projection.tokenizer_version <> $2) AS upgrade_only',
   '  FROM struinfo.published_search_entry AS entry',
   '  LEFT JOIN struinfo.information_entry_search_projection AS projection',
   '    ON projection.workspace_id = entry.workspace_id AND projection.entry_id = entry.entry_id',
   '  WHERE entry.workspace_id = $1 AND entry.is_current_structure AND NOT entry.is_private',
+  '    AND ($6::uuid[] IS NULL OR $7::boolean <> (entry.entry_id IN (',
+  "      SELECT (item->>'entryId')::uuid FROM struinfo.document_publication_pointer p",
+  '      JOIN struinfo.document_publication_version v USING (workspace_id, document_id, publication_id)',
+  "      CROSS JOIN LATERAL jsonb_array_elements(v.content_text::jsonb->'entries') item",
+  '      WHERE p.workspace_id = $1 AND p.document_id = ANY($6::uuid[]))))',
   '    AND (projection.entry_id IS NULL',
   '      OR projection.entry_revision <> entry.current_revision',
   '      OR projection.entry_revision_id <> entry.current_revision_id',
@@ -159,13 +167,15 @@ export const READ_INFORMATION_ENTRY_INDEX_REFRESH_BATCH_SQL = [
   '        OR projection.embedding_dimensions NOT BETWEEN 1 AND 16384',
   '      )))',
   '  UNION ALL',
-  '  SELECT projection.entry_id, true AS obsolete',
+  '  SELECT projection.entry_id, true AS obsolete, false AS upgrade_only',
   '  FROM struinfo.information_entry_search_projection AS projection',
   '  LEFT JOIN struinfo.published_search_entry AS entry',
   '    ON entry.workspace_id = projection.workspace_id AND entry.entry_id = projection.entry_id',
-  '  WHERE projection.workspace_id = $1 AND (entry.entry_id IS NULL OR NOT entry.is_current_structure OR entry.is_private)',
+  '  WHERE projection.workspace_id = $1 AND ($6::uuid[] IS NULL OR $7::boolean) AND (entry.entry_id IS NULL OR NOT entry.is_current_structure OR entry.is_private)',
+  '), pending AS (',
+  '  SELECT * FROM candidates WHERE NOT $8::boolean OR NOT upgrade_only',
   '), selected AS (',
-  '  SELECT entry_id, obsolete FROM pending ORDER BY obsolete DESC, entry_id LIMIT $5',
+  '  SELECT entry_id, obsolete FROM pending ORDER BY obsolete DESC, upgrade_only, entry_id LIMIT $5',
   ')',
   'SELECT',
   '  (SELECT count(*)::integer FROM pending WHERE NOT obsolete) AS remaining_entry_count,',
@@ -344,6 +354,9 @@ export class PostgresInformationEntrySearchIndexRepository implements Informatio
             provider,
             model,
             request.limit,
+            request.documents?.ids.map(canonicalUuid) ?? null,
+            request.documents?.exclude ?? false,
+            request.documents?.deferIndexUpgrade ?? false,
           ],
         );
         const row = result.rows[0];
@@ -620,11 +633,13 @@ function optionalEmbedding(
 
 function tokenizerVersion(
   value: unknown,
-): typeof INFORMATION_ENTRY_TERM_TOKENIZER_VERSION {
-  if (value !== INFORMATION_ENTRY_TERM_TOKENIZER_VERSION) {
-    throw new PostgresAdapterError();
-  }
-  return INFORMATION_ENTRY_TERM_TOKENIZER_VERSION;
+): InformationEntrySearchProjection['tokenizerVersion'] {
+  if (
+    value === INFORMATION_ENTRY_TERM_TOKENIZER_VERSION ||
+    value === 'struinfo.entry-terms.unicode-v1'
+  )
+    return value;
+  throw new PostgresAdapterError();
 }
 
 function assertSnapshot(
@@ -636,7 +651,10 @@ function assertSnapshot(
     canonicalUuid(projection.entryRevisionId);
     integer(projection.entryRevision, 1);
     sha256(projection.projectionSha256);
-    tokenizerVersion(projection.tokenizerVersion);
+    if (
+      projection.tokenizerVersion !== INFORMATION_ENTRY_TERM_TOKENIZER_VERSION
+    )
+      throw new PostgresAdapterError();
     if (entryIds.has(projection.entryId)) throw new PostgresAdapterError();
     entryIds.add(projection.entryId);
   }
