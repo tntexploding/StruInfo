@@ -25,7 +25,7 @@
 使用 Docker Compose 和 PostgreSQL 18。
 配置、密钥、原文、个人偏好与备份保存于仓库外。
 首次部署步骤见[安装指南](docs/getting-started.md)。
-当前源码版本为 [v0.5.2](docs/releases/v0.5.2.md)。已有实例升级时显式选择同一版本的应用与维护镜像。
+当前源码版本为 [v0.5.3](docs/releases/v0.5.3.md)。已有实例升级时显式选择同一版本的应用与维护镜像。
 
 AI、自动接收、联网和定时功能按配置启用。
 报告支持站内发布、Markdown 导出和浏览器打印 PDF。

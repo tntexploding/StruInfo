@@ -25,7 +25,7 @@ RUN --network=none pnpm --offline --config.trust-lockfile=true --config.inject-w
 
 FROM node:24-alpine@sha256:44fce696f38ba8c987c4db89954051000bbd05ffd8d8659ba15ed4a8602e937f AS runtime
 
-ARG STRUIINFO_VERSION=0.5.2
+ARG STRUIINFO_VERSION=0.5.3
 ENV NODE_ENV=production
 WORKDIR /opt/struinfo/apps/server
 
@@ -36,7 +36,10 @@ LABEL org.opencontainers.image.title="StruInfo" \
 
 # Build tools stay in the glibc build stage. The runtime uses only JavaScript
 # dependencies and static assets; optional native PDF Canvas is excluded above.
-RUN apk add --no-cache --upgrade musl=1.2.6-r3 musl-utils=1.2.6-r3 zlib=1.4-r0 \
+RUN apk add --no-cache --upgrade \
+    musl=1.2.6-r3 musl-utils=1.2.6-r3 zlib=1.4-r0 \
+    busybox=1.37.0-r32 busybox-binsh=1.37.0-r32 ssl_client=1.37.0-r32 \
+    libcrypto3=3.5.10-r0 libssl3=3.5.10-r0 \
   && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn-v1.22.22 \
   && rm -f /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/bin/pnpm /usr/local/bin/pnpx /usr/local/bin/yarn /usr/local/bin/yarnpkg \
   && addgroup -g 10001 struinfo \
