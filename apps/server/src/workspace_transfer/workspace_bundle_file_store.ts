@@ -4,14 +4,19 @@ export interface StoredWorkspaceBundleFile {
   readonly sha256: string;
 }
 
+export type BackupWriter = (
+  append: (bytes: Uint8Array) => Promise<void>,
+) => Promise<void>;
+
 export interface WorkspaceBundleFileStore {
   write(
     workspaceId: string,
     exportedAt: string,
-    bytes: Uint8Array,
+    bytes: Uint8Array | BackupWriter,
   ): Promise<Readonly<StoredWorkspaceBundleFile>>;
 
   read(fileName: string): Promise<Uint8Array>;
+  readChunks(fileName: string): AsyncIterable<Uint8Array>;
 }
 
 export type WorkspaceBundleFileStoreErrorCode =

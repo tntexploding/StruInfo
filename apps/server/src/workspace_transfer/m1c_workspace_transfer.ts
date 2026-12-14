@@ -11,7 +11,6 @@ import {
   M1C_DOMAIN_BUNDLE_CODEC,
   M1C_DOMAIN_BUNDLE_SCHEMA,
   M1C_DOMAIN_BUNDLE_SECTION_TYPE,
-  M1C_DOMAIN_BUNDLE_SECTION_VERSION,
   M1C_DOMAIN_TABLES,
   m1cDomainBlobReferences,
   m1cDomainTableCounts,
@@ -23,7 +22,6 @@ import {
   createEmptyM1dAssociationSnapshot,
   M1D_ASSOCIATION_BUNDLE_CODEC,
   M1D_ASSOCIATION_BUNDLE_SECTION_TYPE,
-  M1D_ASSOCIATION_BUNDLE_SECTION_VERSION,
   M1D_ASSOCIATION_LEGACY_BUNDLE_CODEC,
   M1D_ASSOCIATION_VERSION_TWO_BUNDLE_CODEC,
   M1D_ASSOCIATION_VERSION_THREE_BUNDLE_CODEC,
@@ -41,7 +39,6 @@ import {
   M1D_ENTRY_VERSION_SIX_BUNDLE_CODEC,
   M1D_ENTRY_VERSION_SEVEN_BUNDLE_CODEC,
   M1D_ENTRY_BUNDLE_SECTION_TYPE,
-  M1D_ENTRY_BUNDLE_SECTION_VERSION,
   M1D_ENTRY_LEGACY_BUNDLE_CODEC,
   M1D_ENTRY_VERSION_THREE_BUNDLE_CODEC,
   M1D_ENTRY_VERSION_TWO_BUNDLE_CODEC,
@@ -51,9 +48,7 @@ import {
 } from './m1d_entry_bundle.js';
 import {
   PERSONAL_DATA_BUNDLE_CODEC,
-  PERSONAL_DATA_BUNDLE_SCHEMA,
   PERSONAL_DATA_BUNDLE_SECTION_TYPE,
-  PERSONAL_DATA_BUNDLE_SECTION_VERSION,
   normalizePersonalDataBundleSection,
   type PersonalDataBundleSection,
 } from './personal_data_bundle.js';
@@ -81,22 +76,31 @@ import {
   M1E_PROCESSING_VERSION_THREE_BUNDLE_CODEC,
   M1E_PROCESSING_VERSION_TWO_BUNDLE_CODEC,
   M1E_PROCESSING_BUNDLE_SECTION_TYPE,
-  M1E_PROCESSING_BUNDLE_SECTION_VERSION,
   m1eProcessingTableCounts,
   normalizeM1eProcessingSnapshot,
   type M1eProcessingSnapshot,
 } from './m1e_processing_bundle.js';
-import {
-  readWorkspaceBundle,
-  WorkspaceBundleError,
-  writeWorkspaceBundle,
-} from './workspace_bundle.js';
+import {readWorkspaceBundle, WorkspaceBundleError} from './workspace_bundle.js';
 import {
   WorkspaceBundleFileStoreError,
   type WorkspaceBundleFileStore,
 } from './workspace_bundle_file_store.js';
 
+import {
+  M1cWorkspaceTransferError,
+  readStreamedWorkspace,
+  writeStreamedWorkspace,
+  type PageSink,
+  type PageSource,
+} from './workspace_stream.js';
+export {
+  M1cWorkspaceTransferError,
+  type M1cWorkspaceTransferErrorCode,
+} from './workspace_stream.js';
+
 export interface M1cDomainTransferRepositoryPort {
+  exportPages(workspaceId: string, consume: PageSink): Promise<void>;
+  restorePages(workspaceId: string, source: PageSource): Promise<void>;
   exportWorkspace(
     workspaceId: string,
   ): Promise<Readonly<M1cWorkspaceTransferSnapshot>>;
@@ -122,27 +126,6 @@ export class M1cDomainTransferRepositoryError extends Error {
   public constructor(code: M1cDomainTransferRepositoryErrorCode) {
     super('The workspace transfer repository operation failed.');
     this.name = 'M1cDomainTransferRepositoryError';
-    this.code = code;
-  }
-}
-
-export type M1cWorkspaceTransferErrorCode =
-  | 'bundle_invalid'
-  | 'bundle_not_found'
-  | 'blob_unavailable'
-  | 'preferences_failed'
-  | 'repository_failed'
-  | 'storage_failed'
-  | 'workspace_mismatch'
-  | 'workspace_not_empty'
-  | 'workspace_not_found';
-
-export class M1cWorkspaceTransferError extends Error {
-  public readonly code: M1cWorkspaceTransferErrorCode;
-
-  public constructor(code: M1cWorkspaceTransferErrorCode) {
-    super('The personal workspace transfer operation failed.');
-    this.name = 'M1cWorkspaceTransferError';
     this.code = code;
   }
 }
@@ -236,106 +219,52 @@ export class M1cWorkspaceTransfer implements M1cWorkspaceTransferPort {
   public async exportWorkspace(
     workspaceId: string,
   ): Promise<Readonly<M1cWorkspaceTransferSummary>> {
-    let snapshot: Readonly<M1cWorkspaceTransferSnapshot>;
+    const {fileStore, repository, blobStore, reviewPreferences} =
+      this.#dependencies;
+    const exportedAt = (this.#dependencies.now ?? defaultNow)();
+    let preferences: Readonly<ReviewPreferences>;
     try {
-      snapshot = normalizeTransferSnapshot(
-        await this.#dependencies.repository.exportWorkspace(workspaceId),
-        workspaceId,
-      );
-    } catch (error) {
-      throw mapRepositoryError(error);
-    }
-    const references = m1cDomainBlobReferences(snapshot.domain);
-    let blobs: PersonalDataBundleSection['blobs'];
-    try {
-      blobs = await Promise.all(
-        references.map(async (identity) =>
-          Object.freeze({
-            identity,
-            bytes: await this.#dependencies.blobStore.read(identity),
-          }),
-        ),
-      );
-    } catch {
-      throw new M1cWorkspaceTransferError('blob_unavailable');
-    }
-    let reviewPreferences: PersonalDataBundleSection['reviewPreferences'];
-    try {
-      reviewPreferences =
-        await this.#dependencies.reviewPreferences.load(workspaceId);
+      preferences = await reviewPreferences.load(workspaceId);
     } catch {
       throw new M1cWorkspaceTransferError('preferences_failed');
     }
-    let personalData: Readonly<PersonalDataBundleSection>;
+    let counts: Awaited<ReturnType<typeof writeStreamedWorkspace>> | undefined;
     try {
-      personalData = normalizePersonalDataBundleSection({
-        schemaVersion: PERSONAL_DATA_BUNDLE_SCHEMA,
-        blobs,
-        reviewPreferences,
-      });
-    } catch {
-      throw new M1cWorkspaceTransferError('bundle_invalid');
-    }
-
-    const exportedAt = (this.#dependencies.now ?? defaultNow)();
-    let bytes: Uint8Array;
-    try {
-      bytes = writeWorkspaceBundle(
-        {
-          workspaceId,
-          exportedAt,
-          sections: [
-            {
-              type: M1C_DOMAIN_BUNDLE_SECTION_TYPE,
-              version: M1C_DOMAIN_BUNDLE_SECTION_VERSION,
-              value: snapshot.domain,
-            },
-            {
-              type: M1D_ENTRY_BUNDLE_SECTION_TYPE,
-              version: M1D_ENTRY_BUNDLE_SECTION_VERSION,
-              value: snapshot.entries,
-            },
-            {
-              type: M1D_ASSOCIATION_BUNDLE_SECTION_TYPE,
-              version: M1D_ASSOCIATION_BUNDLE_SECTION_VERSION,
-              value: snapshot.associations,
-            },
-            {
-              type: M1E_PROCESSING_BUNDLE_SECTION_TYPE,
-              version: M1E_PROCESSING_BUNDLE_SECTION_VERSION,
-              value: snapshot.processing,
-            },
-            {
-              type: PERSONAL_DATA_BUNDLE_SECTION_TYPE,
-              version: PERSONAL_DATA_BUNDLE_SECTION_VERSION,
-              value: personalData,
-            },
-          ],
-          blobReferences: references,
-        },
-        BUNDLE_CODECS,
-      );
-    } catch {
-      throw new M1cWorkspaceTransferError('bundle_invalid');
-    }
-
-    try {
-      const stored = await this.#dependencies.fileStore.write(
+      const stored = await fileStore.write(
         workspaceId,
         exportedAt,
-        bytes,
+        async (append) => {
+          counts = await writeStreamedWorkspace(
+            append,
+            workspaceId,
+            exportedAt,
+            preferences,
+            (accept) => repository.exportPages(workspaceId, accept),
+            blobStore,
+          );
+        },
       );
-      return Object.freeze({
-        fileName: stored.fileName,
-        byteLength: stored.byteLength,
-        sha256: stored.sha256,
-        exportedAt,
-        blobCount: references.length,
-        personalDataIncluded: true,
-        tableCounts: transferTableCounts(snapshot),
-      });
-    } catch {
-      throw new M1cWorkspaceTransferError('storage_failed');
+      if (!counts) throw new M1cWorkspaceTransferError('storage_failed');
+      return {...stored, ...counts, exportedAt, personalDataIncluded: true};
+    } catch (error) {
+      throw mapArchiveError(error);
+    }
+  }
+
+  async #inspectStream(workspaceId: string, fileName: string) {
+    const {fileStore} = this.#dependencies;
+    try {
+      // Previous canonical JSON bundles start with an object, never an array.
+      for await (const chunk of fileStore.readChunks(fileName)) {
+        if (chunk[0] === 123) return undefined;
+        break;
+      }
+      return await readStreamedWorkspace(
+        fileStore.readChunks(fileName),
+        workspaceId,
+      );
+    } catch (error) {
+      throw mapArchiveError(error);
     }
   }
 
@@ -343,6 +272,8 @@ export class M1cWorkspaceTransfer implements M1cWorkspaceTransferPort {
     workspaceId: string,
     fileName: string,
   ): Promise<Readonly<M1cWorkspaceBackupVerificationSummary>> {
+    const stream = await this.#inspectStream(workspaceId, fileName);
+    if (stream) return {fileName, ...stream.summary};
     const decoded = await this.#readWorkspaceBackup(workspaceId, fileName);
     if (decoded.personalData === undefined) {
       await verifyBlobReferences(
@@ -365,6 +296,25 @@ export class M1cWorkspaceTransfer implements M1cWorkspaceTransferPort {
     workspaceId: string,
     fileName: string,
   ): Promise<Readonly<M1cWorkspaceTransferSummary>> {
+    const stream = await this.#inspectStream(workspaceId, fileName);
+    if (stream) {
+      const {reviewPreferences, repository, blobStore, fileStore} =
+        this.#dependencies;
+      await restoreWithPreferences(
+        reviewPreferences,
+        workspaceId,
+        stream.preferences,
+        () =>
+          repository.restorePages(workspaceId, async (consume) => {
+            await readStreamedWorkspace(
+              fileStore.readChunks(fileName),
+              workspaceId,
+              {consume, blobs: blobStore, sha256: stream.summary.sha256},
+            );
+          }),
+      );
+      return {fileName, ...stream.summary};
+    }
     const decoded = await this.#readWorkspaceBackup(workspaceId, fileName);
     const {bytes, snapshot, references, personalData} = decoded;
 
@@ -645,6 +595,19 @@ async function verifyBlobReferences(
   } catch {
     throw new M1cWorkspaceTransferError('blob_unavailable');
   }
+}
+
+function mapArchiveError(error: unknown): M1cWorkspaceTransferError {
+  if (error instanceof WorkspaceBundleFileStoreError)
+    return new M1cWorkspaceTransferError(
+      error.code === 'file_not_found' ? 'bundle_not_found' : 'storage_failed',
+    );
+  if (
+    error instanceof M1cDomainTransferRepositoryError ||
+    error instanceof M1cWorkspaceTransferError
+  )
+    return mapRepositoryError(error);
+  return new M1cWorkspaceTransferError('bundle_invalid');
 }
 
 function mapRepositoryError(error: unknown): M1cWorkspaceTransferError {

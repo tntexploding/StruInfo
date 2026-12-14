@@ -1,7 +1,7 @@
 # 运行与维护
 
 适用范围：单所有者、单个 all 进程、PostgreSQL 18 和外部数据目录。
-当前源码版本为 v0.5.3。首次部署见[安装指南](getting-started.md)。
+当前源码版本为 v0.5.4。首次部署见[安装指南](getting-started.md)。
 应用和维护命令显式使用同一个 STRUIINFO_IMAGE。
 升级时填写目标镜像，应用和维护命令使用相同版本。
 
@@ -26,7 +26,7 @@ STRUIINFO_MIGRATION_DATABASE_URL_SECRET_FILE
 在 PowerShell 中选择版本，随后检查 Compose：
 
 ```powershell
-$env:STRUIINFO_IMAGE = 'struinfo:0.5.3'
+$env:STRUIINFO_IMAGE = 'struinfo:0.5.4'
 docker compose -f compose.production.yaml config --quiet
 docker compose -f compose.production.yaml -f compose.maintenance.yaml --profile maintenance config --quiet
 docker compose -f compose.production.yaml -f compose.maintenance.yaml --profile maintenance run --rm migrate
@@ -55,15 +55,19 @@ docker compose -f compose.production.yaml --profile maintenance run --rm backup
 ```
 
 备份位于外部数据根的 backups/，包含工作区内容、引用原文和偏好。
+新格式按批读写，继续支持读取旧包。旧版本无法恢复新格式。
+跨机迁移时另存 source-history/、exports/ 根目录的预算和用量文件，以及 exports/ingestion/。交接前暂停相关批次。先核对新旧账本，再恢复自动处理。
 运行配置和密钥单独备份。维护命令支持 backup list、backup verify 和保留预览。
 输出文件名、摘要、Blob 数和表行数，用于核对。
 
 恢复前准备同 workspace ID 的空数据库与空数据根。
-执行迁移、队列准备和权限授权。
+执行迁移、队列准备和权限授权。目标库须应用迁移 `000050`。恢复事务在提交时检查跨批次的父节点和历史修订引用。
+迁移 `000033` 和 `000041` 各兼容两份已发布的换行校验值。其他校验差异仍会中止迁移。保留旧库的原始记录。
 将已验证文件放入目标 backups/：
 
 ```powershell
 $env:STRUIINFO_RESTORE_FILE = 'backup-name.personal-data.json'
+docker compose -f compose.production.yaml --profile maintenance run --rm backup node dist/entrypoints/maintenance.js backup verify --file $env:STRUIINFO_RESTORE_FILE
 docker compose -f compose.production.yaml --profile maintenance run --rm restore
 docker compose -f compose.production.yaml --profile maintenance run --rm preflight
 ```

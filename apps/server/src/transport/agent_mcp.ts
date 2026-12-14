@@ -101,7 +101,7 @@ const descriptions: Record<AgentCommandName, string> = {
 export function createAgentMcpServer(
   call: (operation: AgentCommandName, input: unknown) => Promise<unknown>,
 ) {
-  const server = new McpServer({name: 'struinfo', version: '0.5.3'});
+  const server = new McpServer({name: 'struinfo', version: '0.5.4'});
   for (const [key, schema] of Object.entries(agentCommandSchemas)) {
     const name = key as AgentCommandName;
     server.registerTool(

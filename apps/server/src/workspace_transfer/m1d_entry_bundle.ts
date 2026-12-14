@@ -812,7 +812,7 @@ function table(
   return Object.freeze({name, columns: Object.freeze(columns)});
 }
 
-function normalizeRow(
+export function normalizeRow(
   value: JsonValue | undefined,
   descriptor: Readonly<M1dEntryTableDescriptor>,
 ): M1dEntryRow {

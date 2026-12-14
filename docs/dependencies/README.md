@@ -2,7 +2,7 @@
 
 Package manifests and `pnpm-lock.yaml` select the installed versions. The SPDX inventory and `THIRD_PARTY_NOTICES.md` record their sources and legal material. StruInfo uses MIT; each third-party package retains its own license.
 
-## Current release: v0.5.3
+## Current release: v0.5.4
 
 The December 14 update pins cross-spawn 7.1.1, fast-xml-parser 5.12.1, fast-xml-builder 1.3.2 and minimatch 11.0.13. The package licenses and dependency relationships are unchanged.
 

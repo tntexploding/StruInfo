@@ -284,10 +284,7 @@ function reconcileMigrations(
         outcome: 'failed',
       });
     }
-    if (
-      migration.name !== applied.name ||
-      migration.checksum !== applied.checksum
-    ) {
+    if (migration.name !== applied.name || !matchesLedger(migration, applied)) {
       throw new MigrationFailure({
         event: 'migration_history_changed',
         version: migration.version,
@@ -320,6 +317,34 @@ function reconcileMigrations(
     });
   }
   return pending;
+}
+
+// These two SQL files shipped with both LF and CRLF. Do not normalize SQL in
+// general: a line break inside a string literal can change its value.
+const SHIPPED_CHECKSUMS = new Map([
+  [
+    '000033_provided_entry_translation.sql',
+    [
+      '16ba4eacfe5c8433d0236967eb3c237bbce800bb62bc375d1ddb090506113b93',
+      '49208e3c1d4f7622b608bab4c14b51031d8f95bb11ac7845feddd22b0bed030f',
+    ],
+  ],
+  [
+    '000041_structured_entry_annotations.sql',
+    [
+      '9d123c45746bb0fff327090849b68b6bf98bd29cdd22ec4493bfac759ed1b04d',
+      '6b376404f2f6e62edaf5ec141cff4a17832ac2671d0c27b4db177bb7ee49dfc2',
+    ],
+  ],
+]);
+
+function matchesLedger(
+  file: DiscoveredMigration,
+  row: AppliedMigration,
+): boolean {
+  if (file.checksum === row.checksum) return true;
+  const pair = SHIPPED_CHECKSUMS.get(file.filename);
+  return !!pair && pair.includes(file.checksum) && pair.includes(row.checksum);
 }
 
 async function applyMigration(

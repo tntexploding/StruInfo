@@ -432,7 +432,7 @@ function parseMaximumValues(value: number | undefined): number {
   return maximumValues;
 }
 
-function assertNoSecretMaterial(value: JsonValue): void {
+export function assertNoSecretMaterial(value: JsonValue): void {
   if (typeof value === 'string') {
     assertSafeString(value);
     return;

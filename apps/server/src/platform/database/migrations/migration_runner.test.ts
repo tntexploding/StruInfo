@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import {readFileSync} from 'node:fs';
 import {TextEncoder} from 'node:util';
 
 import {describe, expect, it} from 'vitest';
@@ -272,6 +273,48 @@ describe('executeMigrations', () => {
     ]);
     expect(firstConnection.closeCalls).toBe(1);
     expect(secondConnection.closeCalls).toBe(1);
+  });
+
+  it.each([
+    '000033_provided_entry_translation.sql',
+    '000041_structured_entry_annotations.sql',
+  ])('accepts only the two shipped byte sequences of %s', async (file) => {
+    const sql = readFileSync(
+      new URL('../../../../migrations/' + file, import.meta.url),
+      'utf8',
+    ).replaceAll('\r\n', '\n');
+    const windows = sql.replaceAll('\n', '\r\n');
+    const ledger = (original: string) =>
+      new ScriptedConnection({
+        ledgerRows: [
+          {
+            version: file.slice(0, 6),
+            name: file.slice(7, -4),
+            checksum: checksum(original),
+          },
+        ],
+      });
+    for (const [source, recorded] of [
+      [sql, windows],
+      [windows, sql],
+    ] as const) {
+      const connection = ledger(recorded);
+      expect(await run({connection, files: [[file, source]]})).toEqual({
+        outcome: 'noop',
+        appliedVersions: [],
+      });
+      expect(
+        connection.calls.some(
+          (call) => call.sql === INSERT_MIGRATION_LEDGER_SQL,
+        ),
+      ).toBe(false);
+    }
+    await expect(
+      run({connection: ledger(windows), files: [[file, sql + '-- changed']]}),
+    ).rejects.toMatchObject({record: {event: 'migration_history_changed'}});
+    await expect(
+      run({connection: ledger(sql + '-- changed'), files: [[file, sql]]}),
+    ).rejects.toMatchObject({record: {event: 'migration_history_changed'}});
   });
 
   it('rejects checksum drift before applying any pending migration', async () => {

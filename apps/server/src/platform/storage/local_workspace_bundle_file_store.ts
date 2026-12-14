@@ -1,18 +1,11 @@
 import {createHash, randomUUID} from 'node:crypto';
-import {
-  lstat,
-  open,
-  readFile,
-  readdir,
-  rename,
-  unlink,
-  writeFile,
-} from 'node:fs/promises';
+import {lstat, open, readFile, readdir, rename, unlink} from 'node:fs/promises';
 import {join} from 'node:path';
 
 import {DEFAULT_MAXIMUM_WORKSPACE_BUNDLE_BYTES} from '../../workspace_transfer/workspace_bundle.js';
 import {
   WorkspaceBundleFileStoreError,
+  type BackupWriter,
   type StoredWorkspaceBundleFile,
   type WorkspaceBundleFileStore,
 } from '../../workspace_transfer/workspace_bundle_file_store.js';
@@ -58,26 +51,41 @@ export class LocalWorkspaceBundleFileStore implements WorkspaceBundleFileStore {
   public async write(
     workspaceId: string,
     exportedAt: string,
-    bytes: Uint8Array,
+    bytes: Uint8Array | BackupWriter,
   ): Promise<Readonly<StoredWorkspaceBundleFile>> {
     if (
       !CANONICAL_UUID.test(workspaceId) ||
       !isCanonicalTimestamp(exportedAt) ||
-      !(bytes instanceof Uint8Array) ||
-      bytes.byteLength > DEFAULT_MAXIMUM_WORKSPACE_BUNDLE_BYTES
+      (typeof bytes !== 'function' &&
+        (!(bytes instanceof Uint8Array) ||
+          bytes.byteLength > DEFAULT_MAXIMUM_WORKSPACE_BUNDLE_BYTES))
     ) {
       throw new WorkspaceBundleFileStoreError('storage_unavailable');
     }
-    const owned = Uint8Array.from(bytes);
-    const digest = createHash('sha256').update(owned).digest('hex');
+    const digest = createHash('sha256');
+    let byteLength = 0;
     const stamp = exportedAt.replaceAll(/[^0-9]/gu, '');
     const fileName = `${workspaceId}-${stamp}-${randomUUID()}.personal-data.json`;
     const targetPath = join(this.#exportsRoot, fileName);
     const temporaryPath = join(this.#exportsRoot, `.${randomUUID()}.tmp`);
+    const source = typeof bytes === 'function' ? bytes : Uint8Array.from(bytes);
+    let writing = false;
     try {
-      await writeFile(temporaryPath, owned, {flag: 'wx', mode: 0o600});
-      const handle = await open(temporaryPath, 'r+');
+      const handle = await open(temporaryPath, 'wx', 0o600);
       try {
+        const append = async (part: Uint8Array) => {
+          try {
+            await handle.writeFile(part);
+            byteLength += part.byteLength;
+            digest.update(part);
+          } catch {
+            throw new WorkspaceBundleFileStoreError('storage_unavailable');
+          }
+        };
+        writing = true;
+        if (typeof source === 'function') await source(append);
+        else await append(source);
+        writing = false;
         await handle.sync();
       } finally {
         await handle.close();
@@ -85,12 +93,56 @@ export class LocalWorkspaceBundleFileStore implements WorkspaceBundleFileStore {
       await rename(temporaryPath, targetPath);
       return Object.freeze({
         fileName,
-        byteLength: owned.byteLength,
-        sha256: digest,
+        byteLength,
+        sha256: digest.digest('hex'),
       });
-    } catch {
+    } catch (error) {
       await removeIfPresent(temporaryPath);
+      if (writing) throw error;
       throw new WorkspaceBundleFileStoreError('storage_unavailable');
+    }
+  }
+
+  public async *readChunks(fileName: string): AsyncIterable<Uint8Array> {
+    if (!FILE_NAME_PATTERN.test(fileName)) {
+      throw new WorkspaceBundleFileStoreError('file_name_invalid');
+    }
+    const file = join(this.#exportsRoot, fileName);
+    try {
+      const status = await lstat(file);
+      if (!status.isFile())
+        throw new WorkspaceBundleFileStoreError('storage_unavailable');
+      const handle = await open(file, 'r');
+      try {
+        const opened = await handle.stat();
+        if (
+          opened.dev !== status.dev ||
+          opened.ino !== status.ino ||
+          !opened.isFile()
+        )
+          throw new WorkspaceBundleFileStoreError('storage_unavailable');
+        let size = 0;
+        while (size < opened.size) {
+          const buffer = Buffer.allocUnsafe(
+            Math.min(512 * 1024, opened.size - size),
+          );
+          const {bytesRead} = await handle.read(buffer);
+          if (!bytesRead)
+            throw new WorkspaceBundleFileStoreError('storage_unavailable');
+          size += bytesRead;
+          yield buffer.subarray(0, bytesRead);
+        }
+        if ((await handle.stat()).size !== size)
+          throw new WorkspaceBundleFileStoreError('storage_unavailable');
+      } finally {
+        await handle.close();
+      }
+    } catch (error) {
+      throw new WorkspaceBundleFileStoreError(
+        hasErrorCode(error, 'ENOENT')
+          ? 'file_not_found'
+          : 'storage_unavailable',
+      );
     }
   }
 

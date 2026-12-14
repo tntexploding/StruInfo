@@ -221,6 +221,9 @@ function createStorageServices(): Readonly<StorageServices> {
       write: () => Promise.reject(new Error('unexpected Markdown write')),
     },
     workspaceBundleFiles: {
+      readChunks: () => {
+        throw new Error('unexpected Bundle read');
+      },
       write: () => Promise.reject(new Error('unexpected Bundle write')),
       read: () => Promise.reject(new Error('unexpected Bundle read')),
     },

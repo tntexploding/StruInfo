@@ -198,6 +198,25 @@ describe('PostgresM1cDomainTransferRepository', () => {
     expect(statements.at(-1)).toBe('COMMIT');
   });
 
+  it('rolls back all written pages if the final checksum fails', async () => {
+    const {pool, statements} = createPool(() => rows([]));
+    const repo = new PostgresM1cDomainTransferRepository(pool);
+    await expect(
+      repo.restorePages(WORKSPACE_ID, async (consume) => {
+        await consume({
+          name: 'workspace',
+          rows: [{workspace_id: WORKSPACE_ID, created_at: CREATED_AT}],
+        });
+        throw new Error('checksum mismatch');
+      }),
+    ).rejects.toMatchObject({code: 'repository_failed'});
+    expect(
+      statements.some((q) => q.startsWith('INSERT INTO struinfo.workspace ')),
+    ).toBe(true);
+    expect(statements.at(-1)).toBe('ROLLBACK');
+    expect(statements).not.toContain('COMMIT');
+  });
+
   it('refuses to merge a Bundle into an existing workspace', async () => {
     const {pool, statements} = createPool((sql) =>
       sql === READ_WORKSPACE_FOR_TRANSFER_SQL
