@@ -56,6 +56,10 @@ export interface DocumentBrowseOptions {
   readonly snapshotId?: string;
   readonly after?: Readonly<{capturedAt: string; snapshotId: string}>;
 }
+function documentHeading(text: string) {
+  return /^#[ \t]+([^\r\n]+)/u.exec(text)?.[1]?.trim().slice(0, 240);
+}
+
 export class DocumentUseCases {
   readonly #dependencies: Readonly<DocumentUseCasesDependencies>;
   readonly #authority: ExecutionAuthority;
@@ -173,7 +177,7 @@ export class DocumentUseCases {
       ),
     );
     const receivedByBody = new Map(
-      intake.map((record) => [intakeTargetSnapshot(record), record.snapshotId]),
+      intake.map((record) => [intakeTargetSnapshot(record), record]),
     );
     const countsBySnapshot = new Map(
       entryCounts.map((row) => [row.snapshotId, row]),
@@ -201,7 +205,13 @@ export class DocumentUseCases {
           throw new Error('Document tag source identity mismatch.');
         }
         const workingCopy = workingCopyBySource.get(snapshot.snapshotId);
-        const origin = receivedByBody.get(snapshot.snapshotId);
+        const received = receivedByBody.get(snapshot.snapshotId);
+        const origin = received?.snapshotId;
+        const title = [
+          counts?.title,
+          received?.value.reception?.title?.trim(),
+          counts?.singleTitle,
+        ].find(Boolean);
         const derivedFromSnapshotId =
           sourceByDerived.get(snapshot.snapshotId) ??
           (origin !== snapshot.snapshotId ? origin : undefined);
@@ -211,7 +221,7 @@ export class DocumentUseCases {
             ? 0
             : (counts?.entryCount ?? 0),
           annotatedEntryCount: counts?.annotatedEntryCount ?? 0,
-          ...(counts?.title ? {title: counts.title} : {}),
+          ...(title ? {title} : {}),
           types: counts?.types ?? [],
           tagNames: counts?.tagNames ?? [],
           readingState: counts?.readingState ?? 'unread',
@@ -225,6 +235,17 @@ export class DocumentUseCases {
     const facets = {
       types: [...new Set(documents.flatMap((d) => d.types ?? []))].sort(),
       sources: [...new Set(documents.map((d) => d.sourceKey))].sort(),
+      manualSources: [
+        ...new Set(
+          documents
+            .filter(
+              (d) =>
+                receivedByBody.get(d.snapshotId)?.value.captureOrigin?.kind !==
+                'subscription',
+            )
+            .map((d) => d.sourceKey),
+        ),
+      ].sort(),
     };
     const type = options.type;
     if (type) documents = documents.filter((d) => d.types?.includes(type));
@@ -234,6 +255,31 @@ export class DocumentUseCases {
       );
     if (options.snapshotId)
       documents = documents.filter((d) => d.snapshotId === options.snapshotId);
+    // Only accepted, unsplit history imports predating receipt titles
+    // need an extra evidence read.
+    for (const [index, doc] of documents.entries()) {
+      if (doc.title || doc.entryCount || doc.isPrivate) continue;
+      const value = receivedByBody.get(doc.snapshotId)?.value;
+      if (
+        value?.receipt !== 'accepted' ||
+        value.reception?.channel !== 'history' ||
+        value.reception.title !== undefined ||
+        isNewsReceipt(value)
+      )
+        continue;
+      const snapshot =
+        await this.#dependencies.evidenceReadRepository.loadSnapshot(
+          this.#authority.workspaceId,
+          doc.snapshotId,
+        );
+      if (!snapshot || snapshot.isPrivate) continue;
+      const source = await materializeEvidenceSnapshot(
+        snapshot,
+        this.#dependencies.blobStore,
+      );
+      const title = documentHeading(source.structures[0]?.normalizedText ?? '');
+      if (title) documents[index] = Object.freeze({...doc, title});
+    }
     if (options.query) {
       const query = options.query.toLocaleLowerCase();
       documents = documents.filter((d) =>
@@ -298,6 +344,7 @@ export class DocumentUseCases {
         entryCount: number;
         annotatedEntryCount: number;
         title?: string;
+        singleTitle?: string;
         types: string[];
         tagNames: string[];
         readingState: string;
@@ -311,12 +358,17 @@ export class DocumentUseCases {
         snapshotId: e.snapshotId,
         entryCount: 0,
         annotatedEntryCount: 0,
-        title: e.value.titlePath,
+        singleTitle: e.value.titlePath,
         types: [],
         tagNames: [],
         readingState: 'unread',
       };
       row.entryCount++;
+      if (row.entryCount > 1) delete row.singleTitle;
+      if (e.value.documentOrder === 0) {
+        const heading = documentHeading(e.value.body);
+        if (heading) row.title = heading;
+      }
       row.tagNames = [...new Set([...row.tagNames, ...entryTagWords(e.value)])];
       if (
         e.value.annotations?.inputBodySha256 === e.value.bodySha256 ||

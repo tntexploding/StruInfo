@@ -238,10 +238,7 @@ export const annotationDraftSchema = z
             conditions: z.string().trim().max(400),
             time: z.string().trim().max(160),
             evidence: annotationEvidenceSchema,
-            supportingEvidence: z
-              .array(annotationEvidenceSchema)
-              .max(2)
-              .optional(),
+            supportingEvidence: z.array(annotationEvidenceSchema).optional(),
           })
           .strict(),
       )
@@ -382,21 +379,34 @@ export function equivalentTermIds(
   }
   return ids;
 }
+const lookupByVocabulary = new WeakMap<
+  AnnotationVocabulary,
+  Map<string, string[]>
+>();
 export function annotationSearchWords(
   value: StructuredAnnotations,
   vocabulary: AnnotationVocabulary,
 ): string[] {
-  return value.labels.flatMap((l) => {
-    const ids = equivalentTermIds(l.term.id, vocabulary);
-    return [
-      l.wording,
-      l.term.label,
-      ...vocabulary.terms.filter((t) => ids.has(t.id)).map((t) => t.label),
-      ...vocabulary.aliases
-        .filter((a) => a.status === 'confirmed' && ids.has(a.termId))
-        .map((a) => a.text),
-    ];
-  });
+  let lookup = lookupByVocabulary.get(vocabulary);
+  if (!lookup) {
+    lookup = new Map<string, string[]>();
+    for (const term of vocabulary.terms) lookup.set(term.id, [term.label]);
+    for (const alias of vocabulary.aliases)
+      if (alias.status === 'confirmed')
+        lookup.set(alias.termId, [
+          ...(lookup.get(alias.termId) ?? []),
+          alias.text,
+        ]);
+    lookupByVocabulary.set(vocabulary, lookup);
+  }
+  const words = lookup;
+  return value.labels.flatMap((l) => [
+    l.wording,
+    l.term.label,
+    ...[...equivalentTermIds(l.term.id, vocabulary)].flatMap(
+      (id) => words.get(id) ?? [],
+    ),
+  ]);
 }
 export function annotationRecallAliases(vocabulary: AnnotationVocabulary) {
   const terms = new Map(vocabulary.terms.map((t) => [t.id, t.label]));

@@ -1,3 +1,5 @@
+import {fromMarkdown} from 'mdast-util-from-markdown';
+
 export interface Heading {
   readonly start: number;
   readonly depth: number;
@@ -1060,8 +1062,45 @@ function substantiveText(text: string): boolean {
     .some((line) => line.trim() && !/^\s*#{1,6}\s/u.test(line));
 }
 
+/** Image-only paragraphs and gallery cells do not name a separate article. */
+export function isPlaceholderImage(text: string): boolean {
+  if (!/^\s*\|?\s*(?:!\[|\[!\[|\[图片[：:])/u.test(text)) return false;
+  const placeholder =
+    /^(?:查看原图|原图|封面图?|图片|图像|插图|照片|(?:cover(?: (?:image|photo|art))?|image|photo|picture|view (?:original|full[- ]size)(?: image)?|click to enlarge))?$/iu;
+  return fromMarkdown(text).children.every(
+    (block) =>
+      block.type === 'thematicBreak' ||
+      (block.type === 'paragraph' &&
+        block.children.every((child) => {
+          if (child.type === 'text') return /^[\s|]*$/u.test(child.value);
+          let node = child;
+          if (node.type === 'link') {
+            if (
+              node.children.length !== 1 ||
+              !placeholder.test(node.title?.trim() ?? '')
+            )
+              return false;
+            const inner = node.children[0];
+            // Older projections rendered images as explicit, labelled links.
+            if (inner?.type === 'text') {
+              const label = /^图片[：:]\s*(.*)$/u.exec(inner.value.trim());
+              return !!label && placeholder.test(label[1]?.trim() ?? '');
+            }
+            if (inner?.type !== 'image') return false;
+            node = inner;
+          }
+          return (
+            node.type === 'image' &&
+            placeholder.test(node.alt?.trim() ?? '') &&
+            placeholder.test(node.title?.trim() ?? '')
+          );
+        })),
+  );
+}
+
 /** Used only to attach an all-publication group to its neighbouring real Entry. */
 export function isPublicationOnly(text: string): boolean {
+  if (isPlaceholderImage(text) || /^\s*---\s*$/u.test(text)) return true;
   const ranges = publicationRanges(text, publicationControls(text));
   if (!ranges.length) return isReferenceOnly(text) || isPublicationNotice(text);
   let offset = 0;
@@ -1072,7 +1111,12 @@ export function isPublicationOnly(text: string): boolean {
   }
   retained.push(text.slice(offset));
   const body = retained.join('').trim();
-  return !body || isReferenceOnly(body) || isPublicationNotice(body);
+  return (
+    !body ||
+    isPlaceholderImage(body) ||
+    isReferenceOnly(body) ||
+    isPublicationNotice(body)
+  );
 }
 
 function retainedRanges(

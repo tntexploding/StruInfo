@@ -26,7 +26,8 @@
    <section class="result-space" id="result-space" aria-label="查询结果" hidden>
     <header class="result-heading"><h2 id="result-title">查询结果</h2><span id="result-scope">库内资料</span></header>
     <div class="result-rule"></div>
-    <div class="result-empty"><span data-icon="search"></span><p id="result-note">请输入关键词。</p><span id="result-explanation">此处展示搜索结果。</span></div>
+    <div id="result-explanation" role="status" class="field-note"></div>
+    <div class="result-empty"><span data-icon="search"></span><p id="result-note">请输入关键词。</p></div>
     <div class="result-tools" id="result-tools"><button class="quiet-button" disabled title="选中条目后可查看">查看联系</button><button class="quiet-button" disabled title="勾选资料后可生成报告">用所选资料生成报告</button></div>
    </section>
   </section>
@@ -52,8 +53,8 @@
     <fieldset class="inline-checks"><legend>搜索字段</legend><label><input type="checkbox" name="textFields" value="title" checked>标题</label><label><input type="checkbox" name="textFields" value="body" checked>正文</label><label><input type="checkbox" name="textFields" value="tags" checked>标签</label><label><input type="checkbox" name="textFields" value="original">全文（含附栏）</label></fieldset>
    </div></details>
   </div>
-  <label class="sample-field" id="web-query-field" hidden><span>公开搜索词</span><input id="web-query" name="webQuery" maxlength="128" placeholder="输入用于联网的关键词"><small>库内筛选只对库内资料生效。</small></label>
-  <p class="field-note" id="web-note" hidden>联网功能需在设置中开启。</p>
+  <label class="sample-field" id="web-query-field" hidden><span>自定义联网搜索词（可选）</span><input id="web-query" name="webQuery" maxlength="256" placeholder="留空使用搜索栏内容"><small>最多 128 个字。修改问题后恢复默认。</small></label>
+  <p class="field-note" id="web-note" role="status"><span></span> <a href="#/settings?section=network">联网设置</a></p>
   <footer class="config-footer"><button class="secondary-action compact-action" type="button" id="reset-search-options">恢复默认</button><button class="primary-action compact-action" type="submit">应用</button></footer>
  </form>
 </div>

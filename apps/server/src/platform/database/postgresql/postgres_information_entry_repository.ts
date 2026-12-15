@@ -587,7 +587,9 @@ export class PostgresInformationEntryRepository
         WHEN a.value_text IS NULL OR a.value_text::jsonb->>'originVersion'='reading-state.v1'
         THEN (SELECT jsonb_agg(k.display_value) FROM struinfo.information_entry_content_keyword k WHERE k.workspace_id=e.workspace_id AND k.entry_id=e.entry_id)
         ELSE '[]'::jsonb END) AS tag_groups,
-      (array_agg(e.title_path ORDER BY e.document_order,e.entry_id))[1] AS title,
+      max(substring(left(e.body, 1024) from '^#[[:blank:]]+([^[:cntrl:]]+)'))
+        FILTER (WHERE e.document_order=0) AS title,
+      CASE WHEN count(*)=1 THEN min(e.title_path) END AS single_title,
       array_remove(array_agg(DISTINCT coalesce((SELECT l->'term'->>'label' FROM jsonb_array_elements(a.value_text::jsonb->'labels') l
         WHERE a.value_text::jsonb->>'inputBodySha256'=e.body_sha256 AND l->>'dimensionId' IN
           (SELECT d->>'id' FROM jsonb_array_elements(a.value_text::jsonb->'dimensions') d WHERE d->>'role'='form') LIMIT 1),
@@ -607,7 +609,12 @@ export class PostgresInformationEntryRepository
       snapshotId: text(row.snapshot_id),
       entryCount: integer(row.entry_count, 0),
       annotatedEntryCount: integer(row.annotated_entry_count, 0),
-      ...(optionalText(row.title) ? {title: text(row.title)} : {}),
+      ...(optionalText(row.title)
+        ? {title: text(row.title).trim().slice(0, 240)}
+        : {}),
+      ...(optionalText(row.single_title)
+        ? {singleTitle: text(row.single_title)}
+        : {}),
       types: Array.isArray(row.types) ? row.types.map(text) : [],
       tagNames: [
         ...new Set(
@@ -622,7 +629,38 @@ export class PostgresInformationEntryRepository
     }));
   }
 
+  // The worker and API use separate connections. Update only when the set of
+  // public revisions or their annotations changes, including privacy changes.
+  private readonly vocabulary = new Map<
+    string,
+    {
+      stamp: string;
+      terms: Promise<ReturnType<typeof annotationTermSchema.parse>[]>;
+    }
+  >();
   public async loadAnnotationTerms(workspaceId: string, scope?: 'definitions') {
+    const version = await this.#pool.query(
+      `SELECT md5(string_agg(concat_ws(':',e.entry_id,e.current_revision_id,a.xmin),',' ORDER BY e.entry_id)) AS stamp
+       FROM struinfo.information_entry_annotation a JOIN struinfo.information_entry e USING(workspace_id,entry_id)
+       WHERE e.workspace_id=$1 AND e.is_current_structure AND NOT e.is_private`,
+      [workspaceId],
+    );
+    const stamp = String(version.rows[0]?.stamp);
+    const key = workspaceId + ':' + (scope ?? 'all');
+    const cached = this.vocabulary.get(key);
+    if (cached?.stamp === stamp) return cached.terms;
+    const terms = this.readTerms(workspaceId, scope);
+    this.vocabulary.set(key, {stamp, terms});
+    try {
+      return await terms;
+    } catch (error) {
+      if (this.vocabulary.get(key)?.terms === terms)
+        this.vocabulary.delete(key);
+      throw error;
+    }
+  }
+
+  private async readTerms(workspaceId: string, scope?: 'definitions') {
     const proof =
       scope === 'definitions'
         ? ", label->'evidence'->>'quote' AS definition"

@@ -23,6 +23,9 @@ STRUIINFO_MIGRATION_DATABASE_URL_SECRET_FILE
 ## 升级
 
 先停写并完成可验证的备份，保留旧镜像和配置。
+首次应用迁移 000051 时，迁移账号需要在 public 下安装 pg_trgm，或由数据库所有者提前安装。
+迁移 000051 重写向量投影表。每万个 1024 维分块增加约 78 MiB 的向量数据。
+迁移 000052 在发布时生成检索用的规范文本，原文保持不变。升级前为索引、表重写和日志预留空间。
 在 PowerShell 中选择版本，随后检查 Compose：
 
 ```powershell

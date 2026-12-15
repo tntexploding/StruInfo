@@ -6,6 +6,7 @@ export const entryAggregationSchema = z
   .object({
     topicIds: z.array(z.uuid()).max(32),
     entryIds: z.array(z.uuid()),
+    fixed: z.literal(true).optional(),
     updatedAt: z.iso.datetime(),
   })
   .strict()
@@ -45,6 +46,7 @@ const QUERY_FIELDS = [
   'textFields',
   'contentKeyword',
   'sourceKey',
+  'subscriptionId',
   'snapshotId',
   'typeKeyword',
   'typeCustomName',

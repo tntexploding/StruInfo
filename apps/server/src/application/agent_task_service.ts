@@ -662,6 +662,7 @@ export class AgentTaskService {
         return;
       }
       let unsentAttempt: AgentTaskState | undefined;
+      let partialTags: {ready: Set<string>; error: OperationError} | undefined;
       delete state.errorCode;
       delete state.budgetRequiredNanoCny;
       const save = async () => {
@@ -743,8 +744,13 @@ export class AgentTaskService {
             await save();
             return;
           }
-          const index = state.steps.findIndex((s) => !s.complete);
+          const index = state.steps.findIndex(
+            (s) =>
+              !s.complete &&
+              (!partialTags || (s.runId && partialTags.ready.has(s.runId))),
+          );
           if (index < 0) {
+            if (partialTags) throw partialTags.error;
             if (
               task.request.kind === 'document' &&
               task.request.reprocess === 'tags'
@@ -986,6 +992,7 @@ export class AgentTaskService {
             step.kind === 'relation' &&
             isNoRelationRun(run);
           if (!proposal && !noRelation) {
+            if (partialTags) throw partialTags.error;
             if (task.request.kind === 'document') await this.priceGate?.check();
             if (
               task.request.kind === 'document' &&
@@ -1054,7 +1061,6 @@ export class AgentTaskService {
                 ({run}) => !run.proposals.length,
               )?.run;
               if (
-                failedRun ||
                 results.length !== tagGroup.length ||
                 results.some(
                   ({run: generated}, i) =>
@@ -1064,11 +1070,26 @@ export class AgentTaskService {
               )
                 throw new OperationError(
                   'rejected',
-                  safeCode(
-                    failedRun?.errorCode ?? 'proposal_generation_incomplete',
-                  ),
-                  tagValidationDetail(failedRun?.currentStep),
+                  'proposal_generation_incomplete',
                 );
+              // Accept the valid rows through the normal guards, even if a
+              // different row has already exhausted its retry allowance.
+              if (failedRun) {
+                partialTags = {
+                  ready: new Set(
+                    results
+                      .filter(({run}) => run.proposals.length)
+                      .map(({run}) => run.runId),
+                  ),
+                  error: new OperationError(
+                    'rejected',
+                    safeCode(
+                      failedRun.errorCode ?? 'proposal_generation_incomplete',
+                    ),
+                    tagValidationDetail(failedRun.currentStep),
+                  ),
+                };
+              }
               unsentAttempt = undefined;
               // The next loop loads the saved runs and checks pause/manual state
               // before accepting each Entry. No extra model call is made.
@@ -1224,7 +1245,7 @@ export class AgentTaskService {
           const detail =
             error instanceof OperationError &&
             error.field &&
-            /^[a-zA-Z0-9_.:,;-]{1,120}$/u.test(error.field)
+            /^[a-zA-Z0-9_.@:,;-]{1,120}$/u.test(error.field)
               ? error.field
               : undefined;
           state.lastModelFailure = {
@@ -1234,6 +1255,14 @@ export class AgentTaskService {
           };
         }
         const retry = state.automaticRetry;
+        // Every member of a tag request has the same attempt number. Earlier
+        // splits and other entries must not consume this entry's retry.
+        const retryNumber =
+          failedStep?.kind === 'tags' &&
+          (unsentAttempt || partialTags) &&
+          failedStep.attempt > 0
+            ? failedStep.attempt
+            : (retry?.used ?? 0) + 1;
         const retryLimit =
           (await this.priceGate?.executionSettings?.())?.automaticRetryLimit ??
           0;
@@ -1241,7 +1270,7 @@ export class AgentTaskService {
           task.request.kind === 'document' &&
           state.status === 'failed' &&
           retry &&
-          retry.used < Math.min(retry.limit, retryLimit) &&
+          retryNumber <= Math.min(retry.limit, retryLimit) &&
           retryableModelFailure(state.errorCode) &&
           state.calls < task.request.maxModelCalls &&
           !state.steps.some((s) => !s.complete && s.attempt >= 3)
@@ -1251,9 +1280,9 @@ export class AgentTaskService {
             status: 'paused',
             automaticRetry: {
               ...retry,
-              used: retry.used + 1,
+              used: retryNumber,
               notBefore: new Date(
-                Date.now() + 60000 * 2 ** retry.used,
+                Date.now() + 60000 * 2 ** (retryNumber - 1),
               ).toISOString(),
             },
           };
@@ -1464,7 +1493,7 @@ export function taskNeedsRestart(task: AgentTask): boolean {
 
 function tagValidationDetail(step?: string) {
   return step
-    ?.match(/^标签校验失败：([a-zA-Z0-9_.:,;-]{1,160})$/u)?.[1]
+    ?.match(/^标签校验失败：([a-zA-Z0-9_.@:,;-]{1,160})$/u)?.[1]
     ?.slice(0, 120);
 }
 

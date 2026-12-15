@@ -1,3 +1,7 @@
+import {Buffer} from 'node:buffer';
+import {endianness} from 'node:os';
+import type {CurrentInformationEntry} from '../../../modules/entries/information_entry_contract.js';
+import type {SearchVector} from '../../../modules/entries/information_entry_search_index_contract.js';
 import {
   INFORMATION_ENTRY_EMBEDDING_BATCH_MAXIMUM,
   INFORMATION_ENTRY_TERM_MAXIMUM_POSTINGS_PER_ENTRY,
@@ -205,6 +209,124 @@ export class PostgresInformationEntrySearchIndexRepository implements Informatio
 
   public constructor(pool: PostgresPoolBoundary) {
     this.#pool = pool;
+  }
+
+  // The database owns the durable index. Read numeric blocks only on first use
+  // and on revision/model changes, including writes by a separate worker.
+  private readonly vectors = new Map<
+    string,
+    {stamp: string; digest: string; chunks: readonly SearchVector[]}
+  >();
+  private loading: Promise<void> = Promise.resolve();
+  public async loadSearchVectors(
+    workspaceId: string,
+    entries: readonly CurrentInformationEntry[],
+    provider: string,
+    model: string,
+  ) {
+    // Serialize cache fills only. Recheck revision stamps after a concurrent cold start.
+    const result = this.loading.then(() =>
+      this.readVectors(workspaceId, entries, provider, model),
+    );
+    this.loading = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
+  private async readVectors(
+    workspaceId: string,
+    entries: readonly CurrentInformationEntry[],
+    provider: string,
+    model: string,
+  ) {
+    const revisions = new Map(
+      entries.filter((e) => !e.value.isPrivate).map((e) => [e.entryId, e]),
+    );
+    const current = new Map<
+      string,
+      {digest: string; chunks: readonly SearchVector[]}
+    >();
+    if (!revisions.size) return current;
+    return runPostgresTransaction(
+      this.#pool,
+      'repeatable_read_only',
+      async (client) => {
+        const rows = await client.query<Row>(
+          `SELECT entry_id,entry_revision_id,entry_revision, projection_sha256,
+          embedding_dimensions,embedding_chunk_count,rebuilt_at::text, xmin::text AS tx
+        FROM struinfo.information_entry_search_projection
+        WHERE workspace_id=$1 AND tokenizer_version=$2 AND embedding_provider=$3
+          AND embedding_model=$4 AND packed_chunks IS NOT NULL
+          AND octet_length(packed_chunks)=(embedding_dimensions+1)*8*embedding_chunk_count`,
+          [
+            canonicalUuid(workspaceId),
+            INFORMATION_ENTRY_TERM_TOKENIZER_VERSION,
+            provider,
+            model,
+          ],
+        );
+        const live = new Set<string>();
+        const missing = new Map<
+          string,
+          {stamp: string; digest: string; dimensions: number}
+        >();
+        for (const row of rows.rows) {
+          const id = canonicalUuid(row.entry_id);
+          live.add(id);
+          const entry = revisions.get(id);
+          if (
+            !entry ||
+            entry.revisionId !== row.entry_revision_id ||
+            entry.revision !== row.entry_revision
+          )
+            continue;
+          const stamp = [
+            workspaceId,
+            provider,
+            model,
+            row.entry_revision_id,
+            row.tx,
+            row.rebuilt_at,
+            row.projection_sha256,
+          ].join(':');
+          const cached = this.vectors.get(id);
+          if (cached?.stamp === stamp) current.set(id, cached);
+          else
+            missing.set(id, {
+              stamp,
+              digest: sha256(row.projection_sha256),
+              dimensions: integer(row.embedding_dimensions, 1),
+            });
+        }
+        for (const id of this.vectors.keys())
+          if (!live.has(id)) this.vectors.delete(id);
+        const ids = [...missing.keys()];
+        for (let i = 0; i < ids.length; i += 256) {
+          const blocks = await client.query<Row>(
+            `SELECT entry_id,encode(packed_chunks,'base64') AS packed_chunks
+          FROM struinfo.information_entry_search_projection WHERE workspace_id=$1 AND entry_id=ANY($2::uuid[])`,
+            [workspaceId, ids.slice(i, i + 256)],
+          );
+          for (const row of blocks.rows) {
+            const id = canonicalUuid(row.entry_id);
+            const meta = missing.get(id);
+            if (!meta || typeof row.packed_chunks !== 'string')
+              throw new PostgresAdapterError();
+            const cached = {
+              ...meta,
+              chunks: unpackVectors(
+                Buffer.from(row.packed_chunks, 'base64'),
+                meta.dimensions,
+              ),
+            };
+            this.vectors.set(id, cached);
+            current.set(id, cached);
+          }
+        }
+        return current;
+      },
+    );
   }
 
   public async loadSearchIndex(
@@ -510,6 +632,25 @@ export class PostgresInformationEntrySearchIndexRepository implements Informatio
       },
     );
   }
+}
+
+function unpackVectors(data: Buffer, dimensions: number): SearchVector[] {
+  const width = 8 * (dimensions + 1);
+  if (dimensions > 16384 || data.length % width || !data.length)
+    throw new PostgresAdapterError();
+  const chunks: SearchVector[] = [];
+  for (let offset = 0; offset < data.length; offset += width) {
+    const start = data.readInt32BE(offset),
+      end = data.readInt32BE(offset + 4);
+    const vector = new Float64Array(dimensions);
+    const bytes = Buffer.from(vector.buffer);
+    data.copy(bytes, 0, offset + 8, offset + width);
+    if (endianness() === 'LE') bytes.swap64();
+    if (start < 0 || end < start || !vector.every(Number.isFinite))
+      throw new PostgresAdapterError();
+    chunks.push({start, end, vector});
+  }
+  return chunks;
 }
 
 function assertCandidateRequest(

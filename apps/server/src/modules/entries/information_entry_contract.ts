@@ -95,6 +95,7 @@ export interface CurrentInformationEntry {
   readonly revision: number;
   readonly revisionId: string;
   readonly sourceKey: string;
+  readonly subscriptionId?: string;
   readonly canonicalUri?: string;
   readonly capturedAt: string;
   readonly publishedAt?: string;
@@ -167,6 +168,8 @@ export interface InformationEntryRevisionWrite {
 }
 
 export interface InformationEntrySearchRequest {
+  /** Internal question retrieval uses word scores without edit-distance scans. */
+  readonly questionRecall?: boolean;
   readonly annotationFilter?: AnnotationFilter;
   readonly text?: string;
   readonly retrievalMode?: EntryRetrievalMode;
@@ -174,6 +177,7 @@ export interface InformationEntrySearchRequest {
   readonly textFields?: readonly EntryTextSearchField[];
   readonly contentKeyword?: string;
   readonly sourceKey?: string;
+  readonly subscriptionId?: string;
   readonly snapshotId?: string;
   readonly typeKeyword?: EntryTypeKeyword;
   readonly typeCustomName?: string;

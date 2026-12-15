@@ -1,5 +1,6 @@
 import {
   EMPTY_ANNOTATION_VOCABULARY,
+  equivalentTermIds,
   type AnnotationVocabulary,
 } from './structured_annotations.js';
 import {
@@ -22,6 +23,7 @@ import type {
   InformationEntrySearchResult,
 } from './information_entry_contract.js';
 import type {InformationEntryRepositoryPort} from './information_entry_repository.js';
+import {informationEntrySearchKey} from './information_entry.js';
 import {searchCurrentInformationEntries} from './information_entry_search.js';
 import {
   cosineSimilarityBasisPoints,
@@ -45,7 +47,7 @@ import {
   type InformationEntrySearchIndexStatus,
   type InformationEntrySearchIndexRefreshResult,
   type InformationEntrySearchIndexRefreshRequest,
-  type InformationEntryEmbeddingChunk,
+  type SearchVector,
   type RelatedInformationEntry,
 } from './information_entry_search_index_contract.js';
 
@@ -59,7 +61,9 @@ export interface InformationEntryRetrievalServiceDependencies {
   readonly embeddingEnabled?: () => Promise<boolean>;
   readonly protectedDocuments?: () => Promise<readonly string[]>;
   readonly translations?: EntryTranslationSearchRepositoryPort;
-  readonly aliases?: () => Promise<readonly Readonly<ConfirmedEntryAlias>[]>;
+  readonly aliases?: (
+    vocabulary: AnnotationVocabulary,
+  ) => Promise<readonly Readonly<ConfirmedEntryAlias>[]>;
 }
 
 export class InformationEntryRetrievalService implements InformationEntryRetrievalServicePort {
@@ -81,7 +85,9 @@ export class InformationEntryRetrievalService implements InformationEntryRetriev
 
   public async search(
     request: Readonly<InformationEntrySearchRequest>,
+    signal?: AbortSignal,
   ): Promise<Readonly<InformationEntrySearchResult>> {
+    signal?.throwIfAborted();
     const mode = !(request.text ?? '').trim()
       ? 'lexical'
       : (request.retrievalMode ??
@@ -97,10 +103,11 @@ export class InformationEntryRetrievalService implements InformationEntryRetriev
       request,
       this.#dependencies.translations,
     );
-    const aliases = (await this.#dependencies.aliases?.()) ?? [];
     const vocabulary =
       (await this.#dependencies.annotationVocabulary?.()) ??
       EMPTY_ANNOTATION_VOCABULARY;
+    const aliases = (await this.#dependencies.aliases?.(vocabulary)) ?? [];
+    signal?.throwIfAborted();
     const expanded = prepareEntrySearchAliases(request, aliases);
     if (mode === 'lexical') {
       const browsePage = await this.#loadPlainBrowsePage(request);
@@ -116,13 +123,24 @@ export class InformationEntryRetrievalService implements InformationEntryRetriev
         );
         return Object.freeze({...result, totalCount: browsePage.totalCount});
       }
+      const published = this.#dependencies.entries;
       const accelerated =
-        vocabulary.dimensions.length ||
-        request.annotationFilter ||
-        expanded.text.length ||
-        expanded.contentKeyword.length
-          ? undefined
-          : await this.#loadAcceleratedLexicalEntries(request, translations);
+        published.loadPublishedMatches &&
+        !request.includePrivate &&
+        !request.onlyPrivate &&
+        !request.association
+          ? await published.loadPublishedMatches(
+              this.#dependencies.workspaceId,
+              publicationLiterals(request, expanded.text, vocabulary),
+              [...translations.keys()],
+              request.subscriptionId,
+            )
+          : vocabulary.dimensions.length ||
+              request.annotationFilter ||
+              expanded.text.length ||
+              expanded.contentKeyword.length
+            ? undefined
+            : await this.#loadAcceleratedLexicalEntries(request, translations);
       const [entries, associations] = await Promise.all([
         accelerated === undefined
           ? this.#dependencies.entries.loadCurrentEntries(
@@ -148,10 +166,19 @@ export class InformationEntryRetrievalService implements InformationEntryRetriev
       );
     }
     const [entries, associations] = await Promise.all([
-      this.#dependencies.entries.loadCurrentEntries(
-        this.#dependencies.workspaceId,
-        request.includePrivate,
-      ),
+      request.subscriptionId &&
+      !request.association &&
+      this.#dependencies.entries.loadPublishedMatches
+        ? this.#dependencies.entries.loadPublishedMatches(
+            this.#dependencies.workspaceId,
+            [],
+            [],
+            request.subscriptionId,
+          )
+        : this.#dependencies.entries.loadCurrentEntries(
+            this.#dependencies.workspaceId,
+            request.includePrivate,
+          ),
       request.association === undefined
         ? Promise.resolve({projections: [], overrides: []})
         : this.#dependencies.associations.loadAssociationSnapshot(
@@ -193,21 +220,17 @@ export class InformationEntryRetrievalService implements InformationEntryRetriev
       vocabulary,
     ).items.map((item) => item.entry);
     if (!eligible.length) return searchCurrentInformationEntries([], request);
-    const index = await this.#dependencies.index.loadSearchIndex(
-      this.#dependencies.workspaceId,
-      false,
-    );
-    const current = currentEmbeddedProjections(eligible, index, provider);
+    signal?.throwIfAborted();
+    const current = await this.#vectors(eligible, provider);
+    signal?.throwIfAborted();
     if (!current.size) return fallback('index_incomplete');
     let queryEmbedding: readonly number[];
     try {
-      const vectors = await provider.embed([request.text ?? '']);
-      const first = vectors[0];
-      if (vectors.length !== 1 || first === undefined) throw new Error();
-      queryEmbedding = first;
+      queryEmbedding = await this.#queryVector(provider, request.text ?? '');
     } catch {
       return fallback('embedding_unavailable');
     }
+    signal?.throwIfAborted();
     const semanticMatches = new Map<
       string,
       Readonly<{
@@ -249,6 +272,63 @@ export class InformationEntryRetrievalService implements InformationEntryRetriev
       : result;
   }
 
+  #lastEmbedding:
+    | undefined
+    | {key: string; until: number; pending: Promise<readonly number[]>};
+  async #queryVector(
+    provider: InformationEntryEmbeddingProviderPort,
+    text: string,
+  ) {
+    const key = JSON.stringify([provider.providerKey, provider.model, text]);
+    const last = this.#lastEmbedding;
+    if (last?.key === key && last.until > Date.now()) return last.pending;
+    const pending = provider.embed([text]).then((vectors) => {
+      const first = vectors[0];
+      if (vectors.length !== 1 || !isUsableInformationEntryEmbedding(first))
+        throw new Error();
+      return first;
+    });
+    const current = {key, pending, until: Date.now() + 60000};
+    this.#lastEmbedding = current;
+    try {
+      return await pending;
+    } catch (error) {
+      if (this.#lastEmbedding === current) this.#lastEmbedding = undefined;
+      throw error;
+    }
+  }
+
+  async #vectors(
+    entries: readonly CurrentInformationEntry[],
+    provider: InformationEntryEmbeddingProviderPort,
+  ) {
+    const {index, workspaceId} = this.#dependencies;
+    if (!index.loadSearchVectors)
+      return currentEmbeddedProjections(
+        entries,
+        await index.loadSearchIndex(workspaceId, false),
+        provider,
+      );
+    const blocks = await index.loadSearchVectors(
+      workspaceId,
+      entries,
+      provider.providerKey,
+      provider.model,
+    );
+    const valid = new Map<string, readonly SearchVector[]>();
+    for (const entry of entries) {
+      const item = blocks.get(entry.entryId);
+      if (
+        item &&
+        hasCurrentInformationEntryEmbeddingInput(entry, {
+          projectionSha256: item.digest,
+        })
+      )
+        valid.set(entry.entryId, item.chunks);
+    }
+    return valid;
+  }
+
   public async related(
     entryId: string,
     limit: number,
@@ -259,11 +339,7 @@ export class InformationEntryRetrievalService implements InformationEntryRetriev
       this.#dependencies.workspaceId,
       false,
     );
-    const index = await this.#dependencies.index.loadSearchIndex(
-      this.#dependencies.workspaceId,
-      false,
-    );
-    const current = currentEmbeddedProjections(entries, index, provider);
+    const current = await this.#vectors(entries, provider);
     const seed = current.get(entryId);
     if (!seed) return new Map();
     const scores: [string, RelatedInformationEntry][] = [];
@@ -551,6 +627,7 @@ export class InformationEntryRetrievalService implements InformationEntryRetriev
       (request.text ?? '') !== '' ||
       request.contentKeyword !== undefined ||
       request.sourceKey !== undefined ||
+      request.subscriptionId !== undefined ||
       request.snapshotId !== undefined ||
       request.typeKeyword !== undefined ||
       request.typeCustomName !== undefined ||
@@ -581,11 +658,39 @@ export class InformationEntryRetrievalService implements InformationEntryRetriev
   }
 }
 
+// Select a superset, then use the normal scorer. Synonyms can exist solely in
+// the vocabulary; in that case search for the corresponding term IDs as well.
+function publicationLiterals(
+  request: InformationEntrySearchRequest,
+  aliases: readonly string[],
+  vocabulary: AnnotationVocabulary,
+) {
+  const key = informationEntrySearchKey(request.text ?? '');
+  if (!key || request.textMode === 'fuzzy' || request.questionRecall) return [];
+  const literals = new Set([key]);
+  if (!request.textFields || request.textFields.includes('tags')) {
+    for (const alias of aliases) literals.add(alias);
+    const matches = (text: string) =>
+      informationEntrySearchKey(text).includes(key) ||
+      aliases.includes(informationEntrySearchKey(text));
+    const ids = [
+      ...vocabulary.terms.filter((t) => matches(t.label)).map((t) => t.id),
+      ...vocabulary.aliases
+        .filter((a) => a.status === 'confirmed' && matches(a.text))
+        .map((a) => a.termId),
+    ];
+    for (const id of ids)
+      for (const other of equivalentTermIds(id, vocabulary))
+        literals.add(other);
+  }
+  return literals.size > 24 ? [] : [...literals];
+}
+
 function currentEmbeddedProjections(
   entries: readonly Readonly<CurrentInformationEntry>[],
   index: Readonly<InformationEntrySearchIndexSnapshot>,
   provider: Readonly<InformationEntryEmbeddingProviderPort>,
-): ReadonlyMap<string, readonly Readonly<InformationEntryEmbeddingChunk>[]> {
+): ReadonlyMap<string, readonly SearchVector[]> {
   const current = new Map(entries.map((entry) => [entry.entryId, entry]));
   return new Map(
     index.projections.flatMap((projection) => {

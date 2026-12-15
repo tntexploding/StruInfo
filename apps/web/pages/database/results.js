@@ -1,5 +1,5 @@
 import {claimQuotes} from '../../shared/claim-quotes.js';
-import {entryTagWords} from '../../runtime/tags.js';
+
 import {pageContext} from '../../runtime/route.js';
 const page = pageContext('database');
 import {titleOf, textOf, documentRead} from '../../runtime/documents.js';
@@ -21,13 +21,26 @@ let serial = 0,
 const results = page.root.querySelector('#result-space');
 const list = document.createElement('div');
 list.id = 'query-results';
-list.style.cssText = 'overflow:auto;min-height:0;flex:1';
+
 results.insertBefore(list, page.root.querySelector('#result-tools'));
-results.style.cssText = 'display:flex;flex-direction:column;min-height:0';
+
 const empty = results.querySelector('.result-empty');
 const toolButtons = [...page.root.querySelectorAll('#result-tools button')];
 function tools() {
-  toolButtons.forEach((b) => (b.disabled = !selection.size));
+  const one = selection.size === 1;
+  toolButtons[0].disabled = !one;
+  toolButtons[0].title = one ? '查看联系' : '请选择一条资料';
+  const privateItems = [...selection.values()].some(
+    (entry) => entry.value.isPrivate,
+  );
+  toolButtons[1].disabled =
+    !selection.size || privateItems || selection.size > 512;
+  toolButtons[1].title = privateItems
+    ? '报告只能使用公开资料'
+    : '请选择 1 至 512 条公开资料';
+  toolButtons[1].textContent = selection.size
+    ? '用所选资料生成报告 · ' + selection.size
+    : '用所选资料生成报告';
 }
 export async function showRelations(entryId) {
   const [response, preview] = await Promise.all([
@@ -94,6 +107,7 @@ export async function showRelations(entryId) {
 export async function openEntry(entryId) {
   const r = await request('entries/query-context', {
     entryId,
+    published: true,
     includePrivate: lastQuery?.includePrivate === true,
   });
   openDialog(
@@ -109,18 +123,29 @@ export async function openEntry(entryId) {
     },
   );
 }
+function highlighted(text, query) {
+  const q = query?.trim();
+  if (!q) return e(text);
+  const literal = q.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+  return String(text)
+    .split(new RegExp('(' + literal + ')', 'giu'))
+    .map((part, i) => (i % 2 ? '<mark>' + e(part) + '</mark>' : e(part)))
+    .join('');
+}
 function entryRows(items) {
+  const render = (text) => highlighted(text, lastQuery?.text);
   return items
-    .map(
-      ({entry, semanticMatch}) =>
-        `<article class="search-result"><div class="result-source"><label class="inline-checks"><input type="checkbox" data-select="${entry.entryId}" ${selection.has(entry.entryId) ? 'checked' : ''}>${e(titleOf(entry))}</label><time>${e((entry.publishedAt || entry.capturedAt).slice(0, 10))}</time></div><h3><button data-entry="${entry.entryId}">${e(entry.value.titlePath)}</button></h3><p>${e(entry.value.body.slice(semanticMatch?.passage?.start ?? 0, (semanticMatch?.passage?.start ?? 0) + 480))}</p><div class="result-tags">${entryTagWords(
-          entry.value,
-        )
-          .map((t) => `<span class="tag-chip">${e(t)}</span>`)
-          .join(
-            '',
-          )}</div><div class="result-actions"><a href="#/reading?doc=${entry.snapshotId}">阅读全文</a><button data-links="${entry.entryId}">查看联系</button></div></article>`,
-    )
+    .map(({entry, excerpt, tags, matchReasons}) => {
+      const name = entry.subscriptionId
+        ? [...page.root.querySelector('[name=sourceKey]').options].find(
+            (o) => o.value === 'subscription:' + entry.subscriptionId,
+          )?.textContent
+        : undefined;
+      const translated = matchReasons.some((reason) =>
+        reason.startsWith('translation_'),
+      );
+      return `<article class="search-result"><div class="result-source"><label class="inline-checks"><input type="checkbox" data-select="${entry.entryId}" ${selection.has(entry.entryId) ? 'checked' : ''}>${e(name || titleOf(entry))}</label><time>${e((entry.publishedAt || entry.capturedAt).slice(0, 10))}</time></div><h3><button data-entry="${entry.entryId}">${render(entry.value.titlePath)}</button></h3>${translated ? '<small>译文匹配</small>' : ''}<p>${render(excerpt)}</p><div class="result-tags">${tags.map((t) => '<span class="tag-chip">' + render(t) + '</span>').join('')}</div><div class="result-actions"><a href="#/reading?doc=${entry.snapshotId}">阅读全文</a><button data-links="${entry.entryId}">查看联系</button></div></article>`;
+    })
     .join('');
 }
 let currentItems = [];
@@ -189,25 +214,126 @@ list.addEventListener('click', (ev) => {
 });
 toolButtons[0].onclick = () =>
   attempt(() => showRelations(selection.keys().next().value), toast);
-toolButtons[1].onclick = () => page.root.querySelector('#new-report').click();
+const explanation = page.root.querySelector('#result-explanation');
+const note = page.root.querySelector('#result-note');
+let active,
+  preview = false;
+const pendingResearch = new Map();
+function submitResearch(operation, params) {
+  const key = JSON.stringify([operation, params]);
+  if (!pendingResearch.has(key)) {
+    const response = research(operation, {
+      requestKey: crypto.randomUUID(),
+      ...params,
+    }).finally(() => pendingResearch.delete(key));
+    pendingResearch.set(key, response);
+  }
+  return pendingResearch.get(key);
+}
+export function snapshotIds() {
+  if (lastMode !== 'search') return [];
+  return selection.size
+    ? [...selection.keys()]
+    : currentItems.map((i) => i.entry.entryId);
+}
+export function invalidateResults(message = '') {
+  ++serial;
+  active?.controller.abort();
+  active = undefined;
+  nextCursor = undefined;
+  currentItems = [];
+  newsItems = [];
+  preview = false;
+  selection.clear();
+  tools();
+  list.replaceChildren();
+  explanation.textContent = '';
+  empty.hidden = false;
+  note.textContent = message;
+  page.root.querySelector('#result-title').textContent = '查询结果';
+  page.root.querySelector('#result-scope').textContent = '';
+}
+page.onStop(() => {
+  if (active?.read) invalidateResults('搜索已取消，请重新搜索。');
+});
+function paintEntries(r, append, aggregation) {
+  nextCursor = r.nextCursor;
+  currentItems = append ? [...currentItems, ...r.items] : r.items;
+  if (!append) list.replaceChildren();
+  list.querySelector('#next-results')?.remove();
+  list.insertAdjacentHTML(
+    'beforeend',
+    entryRows(r.items) +
+      (nextCursor && !preview
+        ? '<button class="secondary-action compact-action" id="next-results">下一页</button>'
+        : ''),
+  );
+  page.root.querySelector('#result-title').textContent =
+    (aggregation ? r.name : preview ? '文字结果' : '查询结果') +
+    ' · ' +
+    r.totalCount +
+    ' 条';
+  if (aggregation) {
+    page.root.querySelector('#result-scope').textContent = '聚合 · 已保存引用';
+    if (r.unavailableCount && !append)
+      list.insertAdjacentHTML(
+        'beforeend',
+        '<p class="field-note">' +
+          e(r.unavailableCount) +
+          ' 条引用已移除或在当前范围不可见。</p>',
+      );
+  }
+  empty.hidden = Boolean(list.textContent.trim());
+}
 export async function executeSearch(
   {mode, evidence, query, question, webQuery, aggregation},
   append = false,
 ) {
+  const key = JSON.stringify([
+    mode,
+    evidence,
+    query,
+    question,
+    webQuery,
+    aggregation,
+    append,
+  ]);
+  if (active?.key === key) return;
+  active?.controller.abort();
+  const controller = new AbortController();
+  active = {key, controller, read: mode !== 'ask' && evidence === 'local'};
   const token = ++serial;
+  preview = false;
   lastMode = mode;
+  lastQuery = query;
   if (!append) {
+    currentItems = [];
+    newsItems = [];
+    nextCursor = undefined;
     selection.clear();
     tools();
     list.replaceChildren();
   }
-  empty.hidden = false;
-  page.root.querySelector('#result-note').textContent = '正在读取';
-  page.root.querySelector('#result-explanation').textContent = '';
+  empty.hidden = append;
+  note.textContent =
+    mode === 'ask'
+      ? evidence === 'mixed'
+        ? '正在查询库内和网页资料并生成回答…'
+        : '正在查找资料并生成回答…'
+      : evidence === 'web'
+        ? '正在搜索网页…'
+        : '正在检索…';
+  explanation.textContent = append ? '正在读取下一页…' : '';
+  const more = list.querySelector('#next-results');
+  if (more) more.disabled = true;
   try {
     if (mode === 'news') {
       lastQuery = query;
-      const r = await ingestion('news_list', {...query, limit: 20});
+      const r = await ingestion(
+        'news_list',
+        {...query, limit: 20},
+        controller.signal,
+      );
       if (token !== serial) return;
       newsItems = append ? [...newsItems, ...r.items] : r.items;
       nextCursor = r.nextCursor;
@@ -225,8 +351,7 @@ export async function executeSearch(
             : ''),
       );
     } else if (mode === 'ask') {
-      const r = await research('research_answer', {
-        requestKey: crypto.randomUUID(),
+      const r = await submitResearch('research_answer', {
         question,
         mode: evidence,
         query,
@@ -236,12 +361,10 @@ export async function executeSearch(
       const answer = r.answer || r.summary || '';
       list.innerHTML = `<article class="answer-card"><h3>回答</h3><p>${e(typeof answer === 'string' ? answer : JSON.stringify(answer)).replaceAll('\n', '<br>')}</p>${(r.points || r.claims || []).map((p) => `<p>${e(p.text || p.statement)} ${(p.evidenceRefs || []).map((n) => `[${e(n)}]`).join(' ')}</p>${claimQuotes(p.quotes, r.evidence)}`).join('')}<div class="answer-references">${(r.evidence || []).map((ref) => `<div>[${e(ref.handle)}] ${ref.entryId ? `<button class="quiet-button" data-entry="${ref.entryId}">${e(ref.titlePath || '引用原文')}</button>` : safeUrl(ref.url) ? `<a href="${e(safeUrl(ref.url))}" target="_blank" rel="noreferrer">${e(ref.titlePath || ref.url)}</a>` : e(ref.titlePath || '网页资料')}</div>`).join('')}</div>${(r.limitations || []).map((t) => `<small>${e(t)}</small>`).join('<br>')}</article>`;
     } else if (evidence === 'web') {
-      const r = await research('web_search', {
-        requestKey: crypto.randomUUID(),
-        query: question,
-      });
+      const r = await submitResearch('web_search', {query: question});
       if (token !== serial) return;
       list.dataset.session = r.sessionId;
+      explanation.textContent = (r.warnings || []).join(' ');
       list.innerHTML = r.results
         .map(
           (a, i) =>
@@ -251,49 +374,100 @@ export async function executeSearch(
     } else {
       lastQuery = query;
       lastAggregation = aggregation;
-      const r = aggregation
-        ? await request('entries/aggregations/read', {
-            viewId: aggregation.viewId,
-            includePrivate: query.includePrivate,
-            onlyPrivate: query.onlyPrivate ?? false,
-            limit: 20,
-            ...(query.after ? {after: query.after} : {}),
+      const search = (params) =>
+        request(
+          'entries/search',
+          {...params, cards: true, limit: 20},
+          'POST',
+          controller.signal,
+        );
+      let first;
+      if (
+        !append &&
+        !aggregation &&
+        query.retrievalMode === 'hybrid' &&
+        query.text
+      ) {
+        first = search({...query, retrievalMode: 'lexical'})
+          .then((r) => {
+            if (
+              token !== serial ||
+              active?.controller !== controller ||
+              !r.items.length
+            )
+              return;
+            preview = true;
+            paintEntries(r, false);
+            explanation.textContent = '正在补充语义结果…';
+            return r;
           })
-        : await request('entries/search', {...query, limit: 20});
-      if (token !== serial) return;
-      page.root.querySelector('#result-explanation').textContent =
-        r.retrievalFallback
-          ? r.retrievalFallback === 'index_incomplete'
-            ? '部分内容尚未生成向量，已同时使用文字搜索。'
-            : '向量服务未启用或暂不可用，已使用文字搜索。'
-          : '';
-      nextCursor = r.nextCursor;
-      currentItems = append ? [...currentItems, ...r.items] : r.items;
-      list.querySelector('#next-results')?.remove();
-      list.insertAdjacentHTML(
-        'beforeend',
-        entryRows(r.items) +
-          (nextCursor
-            ? '<button class="secondary-action compact-action" id="next-results">下一页</button>'
-            : ''),
-      );
-      page.root.querySelector('#result-title').textContent =
-        `${aggregation ? r.name : '查询结果'} · ${r.totalCount} 条`;
-      if (aggregation) {
-        page.root.querySelector('#result-scope').textContent =
-          '聚合 · 已保存引用';
-        if (r.unavailableCount && !append)
-          list.insertAdjacentHTML(
-            'beforeend',
-            `<p class="field-note">${r.unavailableCount} 条引用已移除或在当前范围不可见。</p>`,
-          );
+          .catch(() => undefined);
       }
+      let r;
+      try {
+        r = aggregation
+          ? await request(
+              'entries/aggregations/read',
+              {
+                viewId: aggregation.viewId,
+                includePrivate: query.includePrivate,
+                onlyPrivate: query.onlyPrivate ?? false,
+                cards: true,
+                limit: 20,
+                ...(query.after ? {after: query.after} : {}),
+              },
+              'POST',
+              controller.signal,
+            )
+          : await search(query);
+      } catch (error) {
+        const lexical = await first;
+        if (token !== serial) return;
+        if (append) throw error;
+        if (!lexical || error.status === 403 || error.status === 401) {
+          list.replaceChildren();
+          explanation.textContent = '';
+          selection.clear();
+          currentItems = [];
+          tools();
+          throw error;
+        }
+        lastQuery = {...query, retrievalMode: 'lexical'};
+        r = {...lexical, retrievalFallback: 'timeout'};
+      }
+      if (token !== serial) return;
+      const fallback = r.retrievalFallback;
+      explanation.textContent = !fallback
+        ? ''
+        : fallback === 'index_incomplete'
+          ? r.retrievalMode === 'semantic'
+            ? '部分资料尚无向量，当前仅显示已索引的资料。'
+            : r.retrievalMode === 'hybrid'
+              ? '部分资料尚无向量，已合并文字结果。'
+              : '暂无可用向量，已使用文字搜索。'
+          : fallback === 'timeout'
+            ? '语义检索未完成，保留文字结果。'
+            : '向量服务不可用，已使用文字搜索。';
+      preview = false;
+      paintEntries(r, append, aggregation);
     }
+    if (append && explanation.textContent === '正在读取下一页…')
+      explanation.textContent = '';
     empty.hidden = Boolean(list.textContent.trim());
     page.root.querySelector('#result-note').textContent = '没有匹配的内容';
   } catch (error) {
     if (token !== serial) return;
+    if (append) {
+      explanation.textContent = failure(error);
+      return;
+    }
     empty.hidden = false;
-    page.root.querySelector('#result-note').textContent = failure(error);
+    note.textContent = failure(error);
+  } finally {
+    if (token === serial) {
+      active = undefined;
+      controller.abort();
+      if (more) more.disabled = false;
+    }
   }
 }

@@ -175,7 +175,6 @@ export const researchCommandSchemas = {
       webQuery: z
         .string()
         .trim()
-        .min(1)
         .max(256)
         .refine((s) => Array.from(s).length <= 128)
         .optional(),

@@ -1,3 +1,4 @@
+import {informationEntrySearchKey} from './information_entry.js';
 import type {CurrentInformationEntry} from './information_entry_contract.js';
 import {
   editorialOpening,
@@ -17,6 +18,19 @@ export function entryContent(entry: Readonly<CurrentInformationEntry>) {
   const content = project(entry);
   if (Object.isFrozen(entry.value)) projections.set(entry.value, content);
   return content;
+}
+
+const normalizedBodies = new WeakMap<
+  CurrentInformationEntry['value'],
+  string
+>();
+export function normalizedEntryBody(entry: CurrentInformationEntry) {
+  let body = normalizedBodies.get(entry.value);
+  if (body === undefined) {
+    body = informationEntrySearchKey(entryContent(entry).body);
+    if (Object.isFrozen(entry.value)) normalizedBodies.set(entry.value, body);
+  }
+  return body;
 }
 
 /** Cite a single continuous span. Limits and stored citation positions use Unicode code points. */

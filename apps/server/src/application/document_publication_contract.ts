@@ -155,6 +155,7 @@ export interface DocumentPublicationRepository {
     workspaceId: string,
     includePrivate: boolean,
     entryIds?: readonly string[],
+    match?: {literals: readonly string[]; subscriptionId?: string},
   ): Promise<PublishedContentView>;
   organizationWork?(
     limit: number,

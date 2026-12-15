@@ -640,16 +640,11 @@ export function prepareAiEntryTagRevision(
 }
 
 export function informationEntrySearchKey(value: string): string {
-  const firstNfc = value.normalize('NFC');
-  let lowered = '';
-  for (const codePoint of firstNfc) {
-    const code = codePoint.codePointAt(0);
-    lowered +=
-      code !== undefined && code >= 0x41 && code <= 0x5a
-        ? String.fromCodePoint(code + 0x20)
-        : codePoint;
-  }
-  return lowered.normalize('NFC');
+  if (!/[^\p{ASCII}]/u.test(value)) return value.toLowerCase();
+  return value
+    .normalize('NFC')
+    .replace(/[A-Z]+/gu, (ascii) => ascii.toLowerCase())
+    .normalize('NFC');
 }
 
 function isAssessmentScore(value: EntryAssessmentScore | undefined): boolean {

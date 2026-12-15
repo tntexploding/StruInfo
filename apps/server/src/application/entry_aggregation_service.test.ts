@@ -139,6 +139,40 @@ async function setup() {
 }
 
 describe('entry aggregation experiment', () => {
+  it('keeps articles with distinct external keys under their shared subscription', async () => {
+    const {capture, rows} = await setup();
+    rows.forEach((row, i) => {
+      rows[i] = {
+        ...row,
+        sourceKey: 'feed#' + String(i),
+        subscriptionId: id(i < 2 ? 77 : 78),
+      };
+    });
+    const result = await capture({
+      query: {subscriptionId: id(77)},
+      topicIds: [],
+    });
+    expect(result.savedQueries.views[0]?.aggregation?.entryIds).toEqual([
+      id(2),
+      id(3),
+    ]);
+  });
+  it('saves visible hybrid references in result order without rerunning text or embedding', async () => {
+    const {capture, service, rows} = await setup();
+    const opts = {
+      query: {text: 'different wording', retrievalMode: 'hybrid'},
+      entryIds: [id(3), id(2)],
+      topicIds: [],
+    };
+    await capture(opts);
+    expect(
+      (await service.read({viewId: id(900)})).items.map((x) => x.entry.entryId),
+    ).toEqual(opts.entryIds);
+    rows.shift();
+    await expect(capture({...opts, expectedRevision: 1})).rejects.toMatchObject(
+      {code: 'aggregation_changed'},
+    );
+  });
   it('combines filters with current topic membership and persists references only', async () => {
     const {root, capture} = await setup();
     const result = await capture();

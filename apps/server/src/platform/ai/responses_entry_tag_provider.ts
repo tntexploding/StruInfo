@@ -39,7 +39,7 @@ import {
   RESPONSE_METADATA_INSTRUCTIONS,
 } from './responses_metadata.js';
 
-export const OPENAI_TAG_PROMPT_VERSION = 'struinfo.openai-entry-tags.v28';
+export const OPENAI_TAG_PROMPT_VERSION = 'struinfo.openai-entry-tags.v29';
 
 const MAXIMUM_RESPONSE_BYTES = 1024 * 1024;
 
@@ -169,7 +169,7 @@ export class ResponsesEntryTagProvider implements AiTagProposalProviderPort {
         ANNOTATION_INSTRUCTIONS,
         'annotationUnit says whether this item is one section or a whole document. Position is its one-based position in the source, independent of this request batch. Judge only the supplied unit. For partial, set partialEvidenceId to the ID of a body passage that itself shows the local gap and explain that passage in note. For every other status set partialEvidenceId to null. An annual summary can be fully annotated without the underlying paper, proof or other sections. Never infer a missing ending from a section boundary or an image.',
         'For an existing term return ref, wording, primary and evidenceId. For a new term also return label and meaning. Set meaning to "" unless the cited passage defines the label. In that case copy the definition after the term verbatim, in its original language. Both kinds of label can be primary or secondary.',
-        'Return one JSON object with an items array. Each row has exactly entryId, expectedRevision, summary, subjectEvidenceIds, annotations. Write the main subject in summary first. In subjectEvidenceIds select one or two body passages that state that subject; use [] if none do. A heading, tool inventory or implementation detail alone cannot establish the subject. Use source names or confirmed aliases for central named entities in summary. Copy each entryId and revision exactly once. Write annotations directly on the row and use only its own evidence.',
+        'Return one JSON object with an items array. Each row has exactly entryId, expectedRevision, summary, subjectEvidenceIds, annotations. Write the main subject in summary first. In subjectEvidenceIds list the distinct body passages that directly establish the main subject. Use [] if none do. A heading, tool inventory or implementation detail alone cannot establish the subject. Use source names or confirmed aliases for central named entities in summary. Copy each entryId and revision exactly once. Write annotations directly on the row and use only its own evidence.',
         'Use strict JSON with double-quoted keys and strings. Escape quotes and line breaks. No trailing commas. Check the items wrapper, each required field and evidence IDs before returning. Keep summary within 240 characters. Limit each entry to 48 labels and 16 distinct claims. Prefer fewer supported claims. Never emit blank labels.',
         'For a named person or organization copy the name as written in the evidence. For actions, identify who did what to whom. Use as evidenceId the passage that directly states the actor and the action. A related organization in a different passage is not the actor. Distinguish the author, the source of a theory and the people described. Omit uncertain attributions. Check the spelling of new labels. Keep names in the original alphabet.',
         RESPONSE_METADATA_INSTRUCTIONS,
@@ -211,7 +211,7 @@ export class ResponsesEntryTagProvider implements AiTagProposalProviderPort {
                     summary: {type: 'string', minLength: 1, maxLength: 240},
                     subjectEvidenceIds: {
                       type: 'array',
-                      maxItems: passageIds.length ? 2 : 0,
+                      maxItems: passageIds.length,
                       items: passageIds.length
                         ? {type: 'string', enum: passageIds}
                         : {type: 'string'},
@@ -267,10 +267,7 @@ export class ResponsesEntryTagProvider implements AiTagProposalProviderPort {
           );
         }
         const summary = boundedText(item.summary, 240);
-        const evidenceIds = z
-          .array(z.string().min(1).max(80))
-          .max(2)
-          .parse(item.subjectEvidenceIds);
+        const {subjectEvidenceIds: evidenceIds} = subjectReferences.parse(item);
         return {
           ...identity,
           result: {
@@ -288,7 +285,7 @@ export class ResponsesEntryTagProvider implements AiTagProposalProviderPort {
         return {
           ...identity,
           errorCode: 'ai_provider_invalid_response' as const,
-          errorDetail: validationDetail(error),
+          errorDetail: validationDetail(error, item),
         };
       }
     });
@@ -435,13 +432,32 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function validationDetail(error: unknown): string {
+const subjectReferences = z.object({
+  subjectEvidenceIds: z.array(z.string().min(1).max(80)),
+});
+
+function validationDetail(error: unknown, item: unknown): string {
   if (error instanceof AiTagProposalProviderError)
     return error.detail ?? 'response_format';
   if (error instanceof z.ZodError)
     return error.issues
       .slice(0, 3)
-      .map((issue) => `${issue.path.join('.')}:${issue.code}`)
+      .map((issue) => {
+        const detail = `${issue.path.join('.') || 'annotations'}:${issue.code}`;
+        if (issue.code !== 'too_big' || !isRecord(item)) return detail;
+        let value: unknown =
+          issue.path[0] === 'subjectEvidenceIds' ? item : item.annotations;
+        for (const key of issue.path) {
+          if (typeof key === 'number' && Array.isArray(value))
+            value = value[key];
+          else if (typeof key === 'string' && isRecord(value))
+            value = value[key];
+          else return detail;
+        }
+        return typeof value === 'string' || Array.isArray(value)
+          ? `${detail}:actual_${String(value.length)}:max_${String(issue.maximum)}`
+          : detail;
+      })
       .join(';')
       .slice(0, 160);
   const known: Record<string, string> = {

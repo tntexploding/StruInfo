@@ -684,6 +684,34 @@ function createFixture(isPrivate = false) {
   };
 }
 
+it('finds a collection by its source heading, not the first item title', async () => {
+  const f = createFixture();
+  const documents = new DocumentUseCases(OWNER, f.dependencies);
+  const first = (
+    await documents.materialize({
+      snapshotId: SNAPSHOT,
+      includePrivate: false,
+      mode: 'deterministic',
+    })
+  ).entries[0];
+  if (!first) throw new Error('Missing synthetic entry');
+  f.seed([
+    {
+      ...first,
+      entryId: RELATED,
+      value: {...first.value, documentOrder: 1, titlePath: 'Second'},
+    },
+    {...first, value: {...first.value, titlePath: 'First item'}},
+  ]);
+  expect(
+    (await documents.list(false, false, {query: 'Synthetic'})).documents,
+  ).toMatchObject([{title: 'Synthetic', entryCount: 2}]);
+  expect(
+    (await documents.list(false, false, {query: 'First item'})).totalCount,
+  ).toBe(0);
+  expect(f.readBlob).toHaveBeenCalledTimes(1);
+});
+
 it('keeps pending and rejected receipts out of the library while preserving source reads and legacy documents', async () => {
   const fixture = createFixture();
   let intake: IntakeRecord[] = [];
@@ -731,7 +759,16 @@ it('keeps pending and rejected receipts out of the library while preserving sour
   const accepted = intake[0];
   if (!accepted) throw new Error('Synthetic receipt missing');
   accepted.value.receipt = 'accepted';
-  expect((await documents.list()).totalCount).toBe(1);
+  accepted.value.reception = {channel: 'history'};
+  expect(
+    (await documents.list(false, false, {query: 'Synthetic'})).documents,
+  ).toMatchObject([{title: 'Synthetic', entryCount: 0}]);
+  fixture.readBlob.mockClear();
+  accepted.value.reception = {channel: 'history', title: 'Weekly edition'};
+  expect(
+    (await documents.list(false, false, {query: 'Weekly'})).documents,
+  ).toMatchObject([{title: 'Weekly edition', entryCount: 0}]);
+  expect(fixture.readBlob).not.toHaveBeenCalled();
 });
 
 it('keeps edits in the document workbench and excludes draft neighbours from published relations', async () => {

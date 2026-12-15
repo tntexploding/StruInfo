@@ -1,11 +1,15 @@
-import {entryContent} from './entry_content.js';
+import {entryContent, normalizedEntryBody} from './entry_content.js';
 import type {
   CurrentInformationEntry,
   EntryTextSearchField,
 } from './information_entry_contract.js';
 import type {AnnotationVocabulary} from './structured_annotations.js';
 import {entryTagWords} from './entry_tags.js';
-import {tokenizeInformationEntryText} from './information_entry_search_index.js';
+import {informationEntrySearchKey} from './information_entry.js';
+import {
+  matchingSearchTerms,
+  tokenizeInformationEntryText,
+} from './information_entry_search_index.js';
 const COMMON = new Set(
   'the a an and or of to in on for is are was were be been with from what which how why can could should would do does did please explain describe compare tell me about these those this that have has us it its we you your according 根据 关于 哪些 什么 如何 怎样 为什么 请问 介绍 解释 说明 这些 那些 目前 现在 内容 材料 文档 资料 以及 是否 我们 他们 可以 有何 有什么 的是 是什么'.split(
     ' ',
@@ -21,6 +25,7 @@ export function lexicalQuestionScores(
   const terms = [...new Set(tokenizeInformationEntryText(question))].filter(
     (term) => Array.from(term).length > 1 && !COMMON.has(term),
   );
+  if (!terms.length) return new Map();
   const indexed = entries.map((entry) => {
     const content = fields.includes('original')
       ? entry.value
@@ -39,11 +44,15 @@ export function lexicalQuestionScores(
             )
           : [],
       ),
-      body: new Set(
+      body:
         fields.includes('body') || fields.includes('original')
-          ? tokenizeInformationEntryText(content.body)
-          : [],
-      ),
+          ? matchingSearchTerms(
+              fields.includes('original')
+                ? informationEntrySearchKey(content.body)
+                : normalizedEntryBody(entry),
+              terms,
+            )
+          : new Set<string>(),
     };
   });
   const frequency = new Map(

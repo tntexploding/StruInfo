@@ -186,17 +186,40 @@ function editReport(report) {
       }),
   );
 }
-function openNew() {
+function openNew(fromSelection = false) {
   openDialog('新建报告', reportForm(), (root) => {
     const form = $('#report-form', root);
-    restore(form, reportDraft);
+    restore(
+      form,
+      fromSelection
+        ? {
+            ...reportDraft,
+            kind: 'topic',
+            topics: '',
+            sources: '',
+            timeField: 'received',
+            maxItems: '0',
+            selection: 'selected',
+          }
+        : {...reportDraft, selection: 'conditions'},
+    );
     const selected = form.querySelector(
       '[name=selection] option[value=selected]',
     );
-    selected.disabled = !selection.size;
+    selected.disabled =
+      !selection.size ||
+      selection.size > 512 ||
+      [...selection.values()].some((e) => e.value.isPrivate);
+    if (fromSelection && !selected.disabled)
+      form.elements.namedItem('selection').value = 'selected';
     selected.textContent = `勾选的资料 · ${selection.size} 条`;
     void attempt(() => fillVocabulary(form), toast);
+    let generation = 0;
+    let preview;
     const update = () => {
+      generation++;
+      preview = undefined;
+      $('#report-preview-status').hidden = true;
       const kind = form.elements.namedItem('kind').value;
       $('#report-date-field').hidden = kind === 'topic';
       form.elements.namedItem('date').required = kind !== 'topic';
@@ -217,7 +240,7 @@ function openNew() {
           ? '加入 AI 生成队列'
           : '生成原文摘录';
       $('#report-generate').disabled = true;
-      reportDraft = read(form);
+      if (!fromSelection) reportDraft = read(form);
     };
     form.oninput = update;
     form.onchange = update;
@@ -226,20 +249,42 @@ function openNew() {
       ev.preventDefault();
       if (!valid(form)) return;
       void attempt(async () => {
-        const r = await reports('report_preview', reportRequest(read(form)));
+        const serial = ++generation;
+        const params = reportRequest(read(form));
+        const r = await reports('report_preview', params);
+        if (serial !== generation || !form.isConnected) return;
+        preview = params;
+        const count = params.selectedEntryIds?.length;
         $('#report-preview-status').hidden = false;
         $('#report-preview-status').textContent =
-          `符合条件 ${r.sources.length} 条`;
+          count === undefined
+            ? '符合条件 ' + r.sources.length + ' 条'
+            : '已选 ' +
+              count +
+              ' 条，符合条件 ' +
+              r.sources.length +
+              ' 条。' +
+              (count !== r.sources.length
+                ? '请检查日期、选材条件和重复资料。'
+                : '');
         $('#report-generate').disabled = !r.sources.length;
       }, toast);
     };
     $('#report-generate').onclick = () =>
       attempt(async () => {
         const button = $('#report-generate');
+        if (
+          !preview ||
+          JSON.stringify(preview) !== JSON.stringify(reportRequest(read(form)))
+        ) {
+          update();
+          toast('选材已变化，请重新预览。');
+          return;
+        }
         button.disabled = true;
         const r = await reports('report_create', {
           requestKey: crypto.randomUUID(),
-          request: reportRequest(read(form)),
+          request: preview,
         });
         if (r.report.state.status !== 'ready')
           await reports('report_generate', {
@@ -250,8 +295,7 @@ function openNew() {
         await refresh();
         toast('报告任务已创建');
       }, toast).finally(() => {
-        const button = $('#report-generate');
-        if (button) button.disabled = false;
+        if (preview && form.isConnected) $('#report-generate').disabled = false;
       });
   });
 }
@@ -324,7 +368,8 @@ function editSchedule(record) {
   });
 }
 export function initReports() {
-  $('#new-report').onclick = openNew;
+  $('#new-report').onclick = () => openNew();
+  $('#result-tools button:last-child').onclick = () => openNew(true);
   $('#open-schedule').onclick = () => attempt(openSchedules, toast);
   $('.report-history').onclick = (ev) => {
     if (ev.target.closest('[data-reload-reports]')) {

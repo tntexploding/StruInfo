@@ -35,6 +35,7 @@ export function decodeEntrySearchBody(
     ENTRY_SEARCH_CONTENT_KEYWORD_LIMIT,
   );
   const sourceKey = optionalBoundedText(body.sourceKey, 2_048);
+  const subscriptionId = body.subscriptionId;
   const snapshotId = body.snapshotId ?? undefined;
   const typeKeyword = body.typeKeyword ?? undefined;
   const typeCustomName = optionalBoundedText(body.typeCustomName, 80);
@@ -64,6 +65,10 @@ export function decodeEntrySearchBody(
       (body.textMode !== undefined || body.textFields !== undefined)) ||
     contentKeyword === null ||
     sourceKey === null ||
+    (subscriptionId !== undefined &&
+      (sourceKey !== undefined ||
+        typeof subscriptionId !== 'string' ||
+        !CANONICAL_UUID.test(subscriptionId))) ||
     typeCustomName === null ||
     domainCustomName === null ||
     (snapshotId !== undefined &&
@@ -120,6 +125,7 @@ export function decodeEntrySearchBody(
     retrievalMode: retrievalMode as (typeof ENTRY_RETRIEVAL_MODES)[number],
     ...(contentKeyword === undefined ? {} : {contentKeyword}),
     ...(sourceKey === undefined ? {} : {sourceKey}),
+    ...(subscriptionId === undefined ? {} : {subscriptionId}),
     ...(snapshotId === undefined ? {} : {snapshotId}),
     ...(typeKeyword === undefined
       ? {}

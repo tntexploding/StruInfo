@@ -489,6 +489,50 @@ describe('single tag output', () => {
     expect(() => decode('E0:P999')).toThrow('Unknown annotation evidence');
   });
 
+  it('keeps distinct local references beyond two and rejects a foreign passage', async () => {
+    const base = entry();
+    const body = [
+      'Sample data.',
+      'First source.',
+      'Second source.',
+      'Third source.',
+    ].join('\n\n');
+    const subject = {...base, value: {...base.value, body}};
+    const passages = annotationModelSubject(subject).passages;
+    expect(passages).toHaveLength(4);
+    const ids = passages.map((p) => p.id);
+    const claim = {
+      statement: 'Sample data.',
+      speaker: '',
+      time: '',
+      conditions: '',
+      stance: 'reports',
+      evidenceId: ids[0],
+      supportingEvidenceIds: [...ids, ids[1]],
+    };
+    const reply = {
+      summary: 'Sample data',
+      subjectEvidenceIds: [...ids, ids[0]],
+      annotations: {status: 'complete', note: '', labels: [], claims: [claim]},
+    };
+    const provider = new ResponsesEntryTagProvider(config, () =>
+      Promise.resolve(responseEnvelope(reply)),
+    );
+    const result = await provider.proposeTags(subject);
+    expect(
+      result.annotations.claims[0]?.supportingEvidence?.map((e) => e.quote),
+    ).toEqual(passages.slice(1).map((p) => p.text));
+    reply.subjectEvidenceIds = [...ids, 'E1:P0'];
+    await expect(provider.proposeTags(subject)).rejects.toMatchObject({
+      detail: 'unknown_evidence',
+    });
+    reply.subjectEvidenceIds = ids;
+    claim.supportingEvidenceIds.push('E1:P0');
+    await expect(provider.proposeTags(subject)).rejects.toMatchObject({
+      detail: 'unknown_evidence',
+    });
+  });
+
   it('reports the invalid field without retaining model text', async () => {
     const invalid = payload();
     const [label] = invalid.annotations.labels;
@@ -499,7 +543,7 @@ describe('single tag output', () => {
     );
     await expect(p.proposeTags(entry())).rejects.toMatchObject({
       code: 'ai_provider_invalid_response',
-      detail: 'labels.0.wording:too_big',
+      detail: 'labels.0.wording:too_big:actual_121:max_120',
     });
     const results = await new ResponsesEntryTagProvider(config, () =>
       Promise.resolve(
@@ -514,7 +558,17 @@ describe('single tag output', () => {
         }),
       ),
     ).proposeTagsBatch([entry()]);
-    expect(results[0]).toMatchObject({errorDetail: 'labels.0.wording:too_big'});
+    expect(results[0]).toMatchObject({
+      errorDetail: 'labels.0.wording:too_big:actual_121:max_120',
+    });
+    const overflow = {...payload(), subjectEvidenceIds: ['x'.repeat(81)]};
+    await expect(
+      new ResponsesEntryTagProvider(config, () =>
+        Promise.resolve(responseEnvelope(overflow)),
+      ).proposeTags(entry()),
+    ).rejects.toMatchObject({
+      detail: 'subjectEvidenceIds.0:too_big:actual_81:max_80',
+    });
   });
   it('uses stable cross-entry identities and keeps different meanings separate', async () => {
     const base = entry();

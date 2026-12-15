@@ -19,6 +19,19 @@ export function publishedEntryRepository(
   return {
     materializeEntries: (rows) => raw.materializeEntries(rows),
     reviseEntry: (write) => raw.reviseEntry(write),
+    async loadPublishedMatches(
+      workspaceId,
+      literals,
+      entryIds,
+      subscriptionId,
+    ) {
+      return (
+        await publications.loadPublished(workspaceId, false, entryIds, {
+          literals,
+          ...(subscriptionId ? {subscriptionId} : {}),
+        })
+      ).entries;
+    },
     async loadCurrentEntries(workspaceId, includePrivate) {
       return (await publications.loadPublished(workspaceId, includePrivate))
         .entries;

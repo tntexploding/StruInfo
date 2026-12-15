@@ -1828,6 +1828,107 @@ describe('owner configured document execution', () => {
       now.mockRestore();
     }
   });
+  it.each(['succeeded', 'failed'])(
+    'retries only the invalid tag row even after a split retry: %s',
+    async (outcome) => {
+      const f = fixture(undefined, gate(1, 1));
+      const generate = requireOperationValue(
+        f.actions.generate.getMockImplementation(),
+      );
+      f.actions.generate.mockImplementation((task, step) => {
+        if (step.kind === 'split' && step.attempt === 1)
+          return Promise.reject(
+            new OperationError('rejected', 'ai_provider_timeout'),
+          );
+        if (step.kind === 'tags' && outcome === 'failed')
+          return Promise.reject(
+            new OperationError('rejected', 'ai_provider_invalid_response'),
+          );
+        return generate(task, step);
+      });
+      const steps: AgentTaskStep[] = [E, P, S].map((targetId) => ({
+        kind: 'tags',
+        targetId,
+        expectedRevision: 1,
+        attempt: 0,
+        complete: false,
+      }));
+      f.actions.tagSteps.mockResolvedValue(steps);
+      f.actions.tagGroup.mockImplementation((_task, first) =>
+        Promise.resolve(first.attempt === 0 ? steps : [first]),
+      );
+      f.actions.generateTagGroup.mockImplementation(
+        async (group: AgentTaskStep[]) => {
+          const current = requireOperationValue([...f.rows.values()][0]);
+          return Promise.all(
+            group.map(async (step) => {
+              const run = await generate(current, step);
+              if (step.targetId !== P) return {run};
+              const bad = {
+                ...run,
+                status: 'failed' as const,
+                proposals: [],
+                errorCode: 'ai_provider_invalid_response',
+                currentStep: '标签校验失败：response_json:syntax@3720',
+              };
+              f.runs.set(bad.runId, bad);
+              return {run: bad};
+            }),
+          );
+        },
+      );
+      const task = await f.service.start(owner, 'partial-tag-retry', document);
+      const held = await f.done(task.taskId);
+      const clock = vi
+        .spyOn(Date, 'now')
+        .mockReturnValue(
+          Date.parse(
+            requireOperationValue(held.state.automaticRetry?.notBefore),
+          ),
+        );
+      try {
+        await f.service.pollPriceDeferred();
+        const state = () =>
+          requireOperationValue(f.rows.get(task.taskId)).state;
+        await vi.waitFor(() => {
+          expect(state()).toMatchObject({
+            status: 'paused',
+            calls: 3,
+            automaticRetry: {used: 1},
+            lastModelFailure: {
+              stage: 'tags',
+              detail: 'response_json:syntax@3720',
+            },
+          });
+        });
+        expect(
+          state()
+            .steps.filter((s) => s.kind === 'tags' && s.complete)
+            .map((s) => s.targetId),
+        ).toEqual([E, S]);
+        expect(f.actions.publish).not.toHaveBeenCalled();
+        clock.mockReturnValue(
+          Date.parse(requireOperationValue(state().automaticRetry?.notBefore)),
+        );
+        await f.service.pollPriceDeferred();
+        await vi.waitFor(() => {
+          expect(state().status).toBe(outcome);
+        });
+        expect(state().calls).toBe(4);
+        expect(f.actions.generateTagGroup).toHaveBeenCalledTimes(1);
+        expect(
+          f.actions.generate.mock.calls
+            .filter(([, s]) => s.kind === 'tags')
+            .map(([, s]) => s.targetId),
+        ).toEqual([P]);
+        expect(f.actions.publish).toHaveBeenCalledTimes(
+          outcome === 'succeeded' ? 1 : 0,
+        );
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
   it('stops after the configured retry allowance', async () => {
     const f = fixture(undefined, gate(1, 1));
     f.actions.generate.mockRejectedValue(
