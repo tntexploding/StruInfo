@@ -241,6 +241,30 @@ describe('P6 DeepSeek public research', () => {
     expect(await f.repository.list('charge')).toEqual([]);
     expect(f.web.search).not.toHaveBeenCalled();
   });
+  it('uses the current public question when no override is supplied, and checks availability first', async () => {
+    const f = await searchFixture();
+    const q = {
+      requestKey: 'default',
+      mode: 'mixed',
+      question: 'memory',
+      query: {sourceKey: 'internal'},
+    };
+    await f.service.answer(owner, q);
+    expect(f.web.search).toHaveBeenCalledWith('memory', 5);
+    await expect(
+      f.service.answer(owner, {
+        ...q,
+        requestKey: 'long',
+        question: 'x'.repeat(129),
+      }),
+    ).rejects.toMatchObject({code: 'web_query_too_long'});
+    const off = await searchFixture(false);
+    await expect(off.service.answer(owner, q)).rejects.toMatchObject({
+      code: 'web_search_disabled',
+    });
+    expect(off.local.retrieve).not.toHaveBeenCalled();
+    expect(off.web.search).not.toHaveBeenCalled();
+  });
   it('rejects private scopes before either search or model work', async () => {
     const f = await searchFixture();
     await expect(

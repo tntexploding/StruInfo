@@ -412,6 +412,14 @@ describe('report material selection', () => {
     ).toEqual([b.entryId]);
     expect(
       selectReportSources(
+        {...request, selectedEntryIds: [duplicateBody.entryId]},
+        entries,
+        records,
+        entries,
+      ).sources.map((s) => s.entryId),
+    ).toEqual([duplicateBody.entryId]);
+    expect(
+      selectReportSources(
         {...request, selectedEntryIds: []},
         entries,
         records,

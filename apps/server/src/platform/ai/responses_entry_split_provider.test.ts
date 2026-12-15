@@ -1536,6 +1536,43 @@ it('keeps a substantive product explanation and an editorial directory when mark
   ).toHaveLength(2);
 });
 
+it('names numbered items from their own text and keeps an image gallery with its description', async () => {
+  const sections = [
+    '## 言论\n\n1、\n\n第一句话。',
+    '2、\n\n第二句话。还有说明。',
+    '3、\n\n第三句话。\n\n-- [作者](https://example.invalid/by)\n\n## 往年回顾\n\n[往年](https://example.invalid/archive)（#1）\n\n（完）',
+    '上一项的介绍。',
+    '| ![查看原图](/a.png) | ![查看原图](/b.png) |\n\n---',
+    '下一项的介绍。',
+  ].map((text, ordinal) => ({text, ordinal}));
+  const provider = new ResponsesEntrySplitProvider(BASE_CONFIG, () =>
+    Promise.resolve(
+      responseEnvelope({
+        summary: 'Independent items',
+        documentMode: 'independent_entries',
+        groups: ['言论', '言论', '言论', '上一项', '下一项', '下一项'].map(
+          (titlePath, startOrdinal) => ({
+            titlePath,
+            startOrdinal,
+            role: 'content',
+            context: 'self',
+          }),
+        ),
+      }),
+    ),
+  );
+  const {groups} = await provider.proposeSplit(sections);
+  expect(
+    groups.map((g) => [g.titlePath, g.startOrdinal, g.endOrdinal]),
+  ).toEqual([
+    ['言论', 0, 0],
+    ['第二句话。', 1, 1],
+    ['第三句话。', 2, 2],
+    ['上一项', 3, 4],
+    ['下一项', 5, 5],
+  ]);
+});
+
 it('attaches misclassified link and book appendices without losing coverage or merging independent articles', async () => {
   const sections = [
     {

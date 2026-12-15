@@ -1,8 +1,8 @@
 import {preference, savePreference} from '../../runtime/preferences.js';
 import {bindDivider} from '../../layout-controls.js';
 import {pageContext} from '../../runtime/route.js';
-import {executeSearch} from './results.js';
-import {request, ingestion, attempt} from './api.js';
+import {executeSearch, invalidateResults, snapshotIds} from './results.js';
+import {request, ingestion, research, attempt} from './api.js';
 
 import {paintIcons} from '../../data.js';
 import {$, all, toast} from './sample-ui.js';
@@ -36,6 +36,66 @@ export async function mount() {
     mode = 'search',
     evidence = 'local';
   let legacyFilters = {};
+  let webBlock = '正在检查联网设置…';
+  const webQuery = () => option('webQuery').trim() || input.value.trim();
+  function resetWebQuery() {
+    appliedOptions.delete('webQuery');
+    $('#web-query').value = '';
+    $('#web-query').setCustomValidity('');
+  }
+  function invalidate() {
+    if (currentView === 'results')
+      invalidateResults(
+        mode === 'ask'
+          ? '问题或范围已变更，请重新提问。'
+          : '搜索条件已变更，请重新搜索。',
+      );
+  }
+  function notice() {
+    const online = evidence !== 'local';
+    const privateScope = value(scope, 'privacy') !== 'public';
+    const blocked = privateScope && (mode === 'ask' || online);
+    const message = blocked
+      ? '当前包含隐私资料。请切回公开范围后再使用 AI 或联网。'
+      : online
+        ? webBlock ||
+          (Array.from(webQuery()).length > 128
+            ? '联网最多发送 128 个字，请缩短搜索词。'
+            : webQuery()
+              ? '将联网搜索「' + webQuery() + '」'
+              : '搜索栏内容将用于联网搜索。')
+        : '';
+    $('#query-submit').disabled = blocked || Boolean(online && webBlock);
+    const note = $('#query-notice');
+    note.hidden = !message;
+    note.textContent = message;
+    note.title = message;
+  }
+  function onlineChoices() {
+    const select = $('#evidence-mode');
+    select.querySelector('[value=web]').disabled = Boolean(webBlock);
+    $('#mixed-option').disabled = mode !== 'ask' || Boolean(webBlock);
+    $('#web-note span').textContent = webBlock || '联网时仅发送搜索词。';
+    $('#web-note').hidden = !webBlock && select.value === 'local';
+    notice();
+  }
+  async function checkWeb() {
+    try {
+      const r = await research('research_status');
+      webBlock = !r.configured
+        ? '尚未配置联网服务。'
+        : !r.settings.enabled
+          ? '联网搜索已关闭。'
+          : r.requests >= r.settings.dailyRequests
+            ? '今天的联网次数已用完。'
+            : '';
+    } catch (error) {
+      if (error.name === 'AbortError') return;
+      webBlock = '读取联网设置失败。请重新打开设置。';
+    }
+    onlineChoices();
+    placeConfig();
+  }
   const value = (form, name) => form.elements.namedItem(name)?.value ?? '';
   function closeConfig() {
     if (config.matches(':popover-open')) config.hidePopover();
@@ -92,6 +152,7 @@ export async function mount() {
   function sync() {
     evidence = mode === 'news' ? 'local' : option('evidenceMode');
     const news = mode === 'news';
+    $('#save-query').disabled = mode !== 'search' || evidence !== 'local';
     configToggle.hidden = news;
     all('[data-article-filter]', scope).forEach((el) => (el.hidden = news));
     all('[data-news-filter]', scope).forEach((el) => (el.hidden = !news));
@@ -104,17 +165,18 @@ export async function mount() {
     );
     const mixed = $('#mixed-option');
     mixed.hidden = mode !== 'ask';
-    mixed.disabled = mode !== 'ask';
+    onlineChoices();
     $('#local-options').hidden = draftEvidence === 'web';
     const retrievalSelect = options.elements.namedItem('retrievalMode');
+    if (retrievalSelect.disabled && !privateScope)
+      retrievalSelect.value = option('retrievalMode') || 'hybrid';
     retrievalSelect.disabled = privateScope;
     if (privateScope) retrievalSelect.value = 'lexical';
     $('#matching-details').hidden = mode === 'ask';
     $('#web-query-field').hidden = !(
       mode === 'ask' && draftEvidence !== 'local'
     );
-    $('#web-query').required = mode === 'ask' && draftEvidence !== 'local';
-    $('#web-note').hidden = draftEvidence === 'local';
+    if ($('#web-query-field').hidden) $('#web-query').setCustomValidity('');
     $('#query-submit').textContent = mode === 'ask' ? '提问' : '搜索';
     $('#config-label').textContent = mode === 'ask' ? '提问设置' : '搜索设置';
     $('#config-title').textContent = mode === 'ask' ? '提问设置' : '搜索设置';
@@ -125,12 +187,8 @@ export async function mount() {
         : evidence === 'web'
           ? '输入公开搜索词'
           : '输入关键词';
-    input.maxLength = mode === 'ask' ? 600 : evidence === 'web' ? 128 : 300;
-    const blocked = privateScope && (mode === 'ask' || evidence !== 'local');
-    $('#query-submit').disabled = blocked;
-    const notice = $('#query-notice');
-    notice.hidden = !blocked;
-    notice.textContent = '当前包含隐私资料。请切回公开范围后再使用 AI 或联网。';
+    input.maxLength = mode === 'ask' ? 600 : 300;
+
     const count =
       [
         'contentKeyword',
@@ -148,13 +206,15 @@ export async function mount() {
         : count
           ? count + ' 项筛选'
           : '全部公开资料';
-    updateResult();
     placeConfig();
   }
   all('[data-mode]').forEach((b) =>
     b.addEventListener('click', () => {
+      if (b.dataset.mode === mode) return;
+      invalidateResults();
+      resetWebQuery();
       mode = b.dataset.mode;
-      if (mode === 'search' && option('evidenceMode') === 'mixed') {
+      if (option('evidenceMode') !== 'local') {
         options.elements.namedItem('evidenceMode').value = 'local';
         appliedOptions.set('evidenceMode', 'local');
       }
@@ -187,8 +247,12 @@ export async function mount() {
   scope.addEventListener('input', () => {
     scope.elements.namedItem('timeTo').setCustomValidity('');
     sync();
+    invalidate();
   });
-  scope.addEventListener('change', sync);
+  scope.addEventListener('change', () => {
+    sync();
+    invalidate();
+  });
   scope.addEventListener('submit', (e) => {
     e.preventDefault();
     $('#search-form').requestSubmit();
@@ -196,6 +260,7 @@ export async function mount() {
   $('#clear-filters').addEventListener('click', () => {
     legacyFilters = {};
     scope.reset();
+    invalidate();
     scope.elements.namedItem('dimensionId').onchange?.();
     scope.elements.namedItem('timeTo').setCustomValidity('');
     sync();
@@ -211,10 +276,13 @@ export async function mount() {
       return;
     }
     if (!validScope() || $('#query-submit').disabled) return;
-    if (mode === 'ask' && evidence !== 'local' && !option('webQuery').trim()) {
-      config.showPopover();
-      placeConfig();
-      $('#web-query').focus();
+    if (evidence !== 'local' && Array.from(webQuery()).length > 128) {
+      if (mode === 'ask') {
+        config.showPopover();
+        placeConfig();
+        $('#web-query').focus();
+        toast('问题超过 128 个字，请填写较短的联网搜索词。');
+      } else toast('联网搜索最多输入 128 个字。');
       return;
     }
     view('results');
@@ -223,15 +291,21 @@ export async function mount() {
       evidence,
       query: readQuery(),
       question: input.value.trim(),
-      webQuery: option('webQuery').trim(),
+      webQuery: mode === 'ask' ? webQuery() : input.value.trim(),
     });
   });
   input.addEventListener('input', () => {
+    resetWebQuery();
+    notice();
+    invalidate();
     clear.hidden = !input.value;
     if (!input.value.trim() && currentView !== 'idle') view('idle');
   });
   clear.addEventListener('click', () => {
     input.value = '';
+    resetWebQuery();
+    invalidateResults();
+    notice();
     clear.hidden = true;
     view('idle');
     input.focus();
@@ -265,10 +339,31 @@ export async function mount() {
     }
     sync();
   });
+  $('#web-query').addEventListener('input', () =>
+    $('#web-query').setCustomValidity(''),
+  );
   options.addEventListener('submit', (e) => {
     e.preventDefault();
+    if (
+      !$('#web-query-field').hidden &&
+      Array.from($('#web-query').value.trim()).length > 128
+    )
+      $('#web-query').setCustomValidity('最多 128 个字。');
     if (!options.reportValidity()) return;
-    appliedOptions = new FormData(options);
+    if (value(options, 'evidenceMode') !== 'local' && webBlock) {
+      toast(webBlock);
+      return;
+    }
+    if (value(options, 'evidenceMode') === 'local') resetWebQuery();
+    const next = new FormData(options);
+    if (!next.has('retrievalMode'))
+      next.set('retrievalMode', option('retrievalMode') || 'hybrid');
+    if (
+      String(new URLSearchParams(next)) !==
+      String(new URLSearchParams(appliedOptions))
+    )
+      invalidate();
+    appliedOptions = next;
     sync();
     closeConfig();
     configToggle.focus({preventScroll: true});
@@ -298,11 +393,23 @@ export async function mount() {
   config.addEventListener('toggle', (e) => {
     configToggle.setAttribute('aria-expanded', String(e.newState === 'open'));
     if (e.newState === 'open') {
+      for (const field of options.querySelectorAll('[name]')) {
+        if (field.type === 'checkbox')
+          field.checked = appliedOptions
+            .getAll(field.name)
+            .includes(field.value);
+        else field.value = option(field.name);
+      }
+      sync();
+      void checkWeb();
       placeConfig();
       $('#close-config').focus({preventScroll: true});
     }
   });
-  page.observe(new ResizeObserver(placeConfig), config);
+  page.observe(
+    new ResizeObserver(() => requestAnimationFrame(placeConfig)),
+    config,
+  );
   $('#close-config').addEventListener('click', () =>
     configToggle.focus({preventScroll: true}),
   );
@@ -382,8 +489,12 @@ export async function mount() {
       query.textMode = option('textMode');
       query.textFields = appliedOptions.getAll('textFields');
     }
-    for (const key of ['contentKeyword', 'sourceKey'])
-      if (value(scope, key)) query[key] = value(scope, key);
+    if (value(scope, 'contentKeyword'))
+      query.contentKeyword = value(scope, 'contentKeyword');
+    const source = value(scope, 'sourceKey');
+    if (source.startsWith('subscription:'))
+      query.subscriptionId = source.slice(13);
+    else if (source) query.sourceKey = source;
     const filter = {
       ...(value(scope, 'readingState')
         ? {readingState: value(scope, 'readingState')}
@@ -429,7 +540,13 @@ export async function mount() {
       'contentKeyword',
       'sourceKey',
     ])
-      if (key === 'sourceKey') restoreSelect(key, query[key]);
+      if (key === 'sourceKey')
+        restoreSelect(
+          key,
+          query.subscriptionId
+            ? 'subscription:' + query.subscriptionId
+            : query[key],
+        );
       else if (scope.elements.namedItem(key))
         scope.elements.namedItem(key).value = query[key] ?? '';
     restoreSelect('dimensionId', query.annotationFilter?.dimensionId);
@@ -455,6 +572,7 @@ export async function mount() {
     appliedOptions = new FormData(options);
     sync();
     if (!execute) {
+      invalidate();
       open.left = true;
       renderSide('left');
       all('.filter-group', scope).forEach((group) => {
@@ -482,7 +600,12 @@ export async function mount() {
   renderSide('right');
   sync();
   initReports();
-  initSavedQueries({read: readQuery, apply: applyQuery});
+  initSavedQueries({
+    read: () =>
+      mode === 'search' && evidence === 'local' ? readQuery() : undefined,
+    apply: applyQuery,
+    snapshotIds,
+  });
 
   function fillOptions(el, items, label) {
     const selected = el.value;
@@ -496,14 +619,34 @@ export async function mount() {
     el.disabled = false;
   }
   page.onStart(() => {
+    void checkWeb();
     void attempt(async () => {
       const response = await request('source-subscriptions');
+      const sources = response.subscriptions
+        .filter((s) => s.receiving?.contentMode !== 'news')
+        .map((s) => ['subscription:' + s.subscriptionId, s.label]);
+      const sourceSelect = scope.elements.namedItem('sourceKey');
+      fillOptions(sourceSelect, sources, '全部来源');
       fillOptions(
         scope.elements.namedItem('newsSource'),
         response.subscriptions
           .filter((s) => s.receiving?.contentMode === 'news')
           .map((s) => [s.subscriptionId, s.label]),
         '全部快讯来源',
+      );
+      const docs = await request(
+        'entry-documents?includePrivate=false&limit=1',
+      );
+      fillOptions(
+        sourceSelect,
+        [
+          ...sources,
+          ...(docs.facets?.manualSources ?? []).map((s) => [
+            s,
+            s.replace(/#sha256:[a-f0-9]+$/u, ''),
+          ]),
+        ],
+        '全部来源',
       );
     }, toast);
     void attempt(async () => {
@@ -532,21 +675,11 @@ export async function mount() {
             .map((t) => [t.id, t.label]),
           '不限词条',
         );
-      dimensions.onchange = fill;
+      dimensions.onchange = () => {
+        terms.value = '';
+        fill();
+      };
       fill();
-    }, toast);
-    void attempt(async () => {
-      const response = await request(
-        'entry-documents?includePrivate=false&limit=1',
-      );
-      fillOptions(
-        scope.elements.namedItem('sourceKey'),
-        (response.facets?.sources || []).map((s) => [
-          s,
-          s.replace(/#sha256:[a-f0-9]+$/, ''),
-        ]),
-        '全部来源',
-      );
     }, toast);
   });
 }

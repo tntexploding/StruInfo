@@ -80,7 +80,10 @@ export function selectReportSources(
       .filter((r) => r.value.decision === 'admitted')
       .map((r) => [intakeTargetSnapshot(r), r]),
   );
+  const selectedIds =
+    request.selectedEntryIds && new Set(request.selectedEntryIds);
   const eligible = entries.filter((e) => {
+    if (selectedIds && !selectedIds.has(e.entryId)) return false;
     const intake = admission.get(e.snapshotId);
     if (
       e.value.isPrivate ||
@@ -210,18 +213,13 @@ export function selectReportSources(
       b.source.date.localeCompare(a.source.date) ||
       a.entry.entryId.localeCompare(b.entry.entryId),
   );
-  const selected = candidates.filter(
-    (c) =>
-      !request.selectedEntryIds ||
-      request.selectedEntryIds.includes(c.entry.entryId),
-  );
-  if (selected.length > 512)
+  if (candidates.length > 512)
     throw new OperationError('rejected', 'report_source_limit_exceeded');
   return {
     period,
     totalEligible: candidates.length,
     duplicateCount,
-    sources: selected.map((c, i) => ({...c.source, handle: i + 1})),
+    sources: candidates.map((c, i) => ({...c.source, handle: i + 1})),
   };
 }
 function fold(value: string) {

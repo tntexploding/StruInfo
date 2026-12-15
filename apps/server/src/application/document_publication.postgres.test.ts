@@ -357,6 +357,62 @@ describe.skipIf(!port)('P1 disposable PostgreSQL publication', () => {
     };
   }
 
+  it('reads indexed publication text, subscription identity and packed vectors with public visibility checks', async () => {
+    const f = await fixture('# Synthetic guide\n\nAlpha 芯片 cafe\u0301.\n');
+    await f.prepare();
+    await f.confirm();
+    expect(
+      await f.repo.informationEntries.loadAnnotationTerms?.(f.w, 'definitions'),
+    ).toBeDefined();
+    const subscriptionId = randomUUID();
+    const prior = required(await f.intakeRepo.read(f.snapshotId));
+    await f.intakeRepo.save(f.snapshotId, prior.version, {
+      ...prior.value,
+      captureOrigin: {kind: 'subscription', subscriptionId},
+    });
+    const service = new InformationEntryRetrievalService({
+      entries: f.knowledge,
+      workspaceId: f.w,
+      associations: f.repo.informationEntryAssociations,
+      index: f.repo.informationEntrySearchIndex,
+      embeddingProvider: {
+        providerKey: 'synthetic',
+        model: 'test',
+        embed: (texts) => Promise.resolve(texts.map(() => [0.25, -0.5, 0.75])),
+      },
+    });
+    const query = {
+      text: 'ALPHA',
+      includePrivate: false,
+      limit: 5,
+      subscriptionId,
+      retrievalMode: 'lexical' as const,
+    };
+    expect((await service.search(query)).totalCount).toBe(1);
+    for (const text of ['芯片', 'café', 'cafe\u0301'])
+      expect((await service.search({...query, text})).totalCount).toBe(1);
+    expect(
+      (await service.search({...query, subscriptionId: randomUUID()}))
+        .totalCount,
+    ).toBe(0);
+    await service.refresh(10);
+    const semantic = {
+      ...query,
+      text: 'unrelated word',
+      retrievalMode: 'semantic' as const,
+    };
+    for (let i = 0; i < 2; i++)
+      expect(
+        (await service.search(semantic)).items[0]?.semanticMatch?.score,
+      ).toBe(10000);
+    const record = required(await f.intakeRepo.read(f.snapshotId));
+    await f.intakeRepo.save(f.snapshotId, record.version, {
+      ...record.value,
+      receipt: 'rejected',
+    });
+    expect((await service.search(query)).totalCount).toBe(0);
+    expect((await service.search(semantic)).totalCount).toBe(0);
+  });
   it('news stays outside article entries and becomes readable only after acceptance', async () => {
     const f = await fixture();
     const sourceId = randomUUID();

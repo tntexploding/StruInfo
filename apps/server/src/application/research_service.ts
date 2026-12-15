@@ -51,7 +51,7 @@ export class ResearchService {
       answer?: InformationEntryQuerySynthesisProviderPort;
       queue: AiWorkQueue;
       checkAllowed: () => Promise<void>;
-      visibleEntryIds: () => Promise<ReadonlySet<string>>;
+      visibleEntryIds: (ids: readonly string[]) => Promise<ReadonlySet<string>>;
       capture: (
         authority: ExecutionAuthority,
         key: string,
@@ -270,7 +270,9 @@ export class ResearchService {
       .object({evidence: z.array(z.object({entryId: z.string().optional()}))})
       .parse(result);
     if (refs.evidence.some((e) => e.entryId)) {
-      const visible = await this.deps.visibleEntryIds();
+      const visible = await this.deps.visibleEntryIds(
+        refs.evidence.flatMap((e) => (e.entryId ? [e.entryId] : [])),
+      );
       if (refs.evidence.some((e) => e.entryId && !visible.has(e.entryId)))
         throw new OperationError('forbidden', 'research_evidence_unavailable');
     }
@@ -294,53 +296,74 @@ export class ResearchService {
       contentKind?: 'body' | 'summary';
     })[] = [];
     const warnings: string[] = [];
-    if (q.mode !== 'web') {
-      if (!this.deps.local)
-        throw new OperationError('rejected', 'local_retrieval_unavailable');
-      const local = await this.deps.local.retrieve({
-        requestId: randomUUID(),
-        question: q.question,
-        retrieveForQuestion: true,
-        query,
-      });
+    if (q.mode !== 'web' && !this.deps.local)
+      throw new OperationError('rejected', 'local_retrieval_unavailable');
+    const publicQuery = q.webQuery?.length ? q.webQuery : q.question;
+    if (q.mode !== 'local') {
+      if (Array.from(publicQuery).length > 128)
+        throw new OperationError('invalid_input', 'web_query_too_long');
+      const status = await this.status(a);
+      if (!status.configured)
+        throw new OperationError('rejected', 'deepseek_search_unconfigured');
+      if (!status.settings.enabled)
+        throw new OperationError('forbidden', 'web_search_disabled');
+      if (status.requests >= status.settings.dailyRequests)
+        throw new OperationError('rejected', 'web_daily_limit');
+    }
+    const [local, web] = await Promise.all([
+      q.mode === 'web'
+        ? undefined
+        : this.deps.local?.retrieve({
+            requestId: randomUUID(),
+            question: q.question,
+            retrieveForQuestion: true,
+            query,
+          }),
+      q.mode === 'local'
+        ? undefined
+        : this.search(a, {requestKey: q.requestKey, query: publicQuery}).catch(
+            (error: unknown) => {
+              if (q.mode === 'web' || error instanceof OperationError)
+                throw error;
+              warnings.push('联网搜索未完成，本次回答仅使用库内材料。');
+              return undefined;
+            },
+          ),
+    ]);
+    if (local) {
+      if (local.retrievalFallback)
+        warnings.push(
+          local.retrievalFallback === 'index_incomplete'
+            ? '部分库内资料缺少向量，语义检索范围有限。'
+            : '向量服务不可用，库内资料使用文字检索。',
+        );
       evidence.push(
         ...local.evidence
           .slice(0, q.mode === 'mixed' ? 4 : 8)
           .map((e) => ({...e, origin: 'local' as const})),
       );
     }
-    if (q.mode !== 'local') {
-      if (!q.webQuery)
-        throw new OperationError('invalid_input', 'web_query_required');
-      try {
-        const web = await this.search(a, {
-          requestKey: q.requestKey,
-          query: q.webQuery,
+    if (web) {
+      warnings.push(...web.warnings);
+      for (const [index, row] of web.results
+        .slice(0, 8 - evidence.length)
+        .entries()) {
+        const text = row.contentKind === 'body' ? row.content : row.summary;
+        const excerpt = Array.from(text).slice(0, 2800).join('');
+        evidence.push({
+          handle: 'W' + String(index + 1).padStart(2, '0'),
+          titlePath: row.title,
+          excerpt,
+          truncated: excerpt.length < text.length,
+          contentKeywords: [],
+          domains: [],
+          origin: 'web',
+          url: row.url,
+          retrievedAt: row.retrievedAt,
+          contentKind: row.contentKind,
+          sessionId: web.sessionId,
+          index,
         });
-        warnings.push(...web.warnings);
-        for (const [index, row] of web.results
-          .slice(0, 8 - evidence.length)
-          .entries()) {
-          const text = row.contentKind === 'body' ? row.content : row.summary;
-          const excerpt = Array.from(text).slice(0, 2800).join('');
-          evidence.push({
-            handle: 'W' + String(index + 1).padStart(2, '0'),
-            titlePath: row.title,
-            excerpt,
-            truncated: excerpt.length < text.length,
-            contentKeywords: [],
-            domains: [],
-            origin: 'web',
-            url: row.url,
-            retrievedAt: row.retrievedAt,
-            contentKind: row.contentKind,
-            sessionId: web.sessionId,
-            index,
-          });
-        }
-      } catch (error) {
-        if (q.mode === 'web') throw error;
-        warnings.push('联网搜索未完成，本次回答仅使用库内材料。');
       }
     }
     if (!evidence.length)

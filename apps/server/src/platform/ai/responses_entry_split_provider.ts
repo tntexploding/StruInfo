@@ -37,7 +37,7 @@ import {
   RESPONSE_METADATA_INSTRUCTIONS,
 } from './responses_metadata.js';
 
-export const OPENAI_SPLIT_PROMPT_VERSION = 'struinfo.openai-entry-split.v29';
+export const OPENAI_SPLIT_PROMPT_VERSION = 'struinfo.openai-entry-split.v30';
 const MAXIMUM_RESPONSE_BYTES = 1024 * 1024;
 
 export class ResponsesEntrySplitProvider implements AiSplitProposalProviderPort {
@@ -278,6 +278,7 @@ function createRequest(
       'Mark each group context self, previous or next; the application merges adjacent dependencies. With a whole document return one group starting at 0. In an independent collection, separate self-contained linked stories or tools even if they share a category heading. For example, three unrelated source-linked recommendations in packets 1, 2 and 3 need separate starts, not one broad Tools group. linkedItemStarts, when present, identifies source-linked numbered packets, not proof that numbered steps in a tutorial are independent.',
       'Within an independent collection, inspect nested numbering such as (1), (2), or （1）, （2） under Other news. Separate different events or subjects into their own groups even when each consists of one short paragraph and an image. Keep a comparison, a procedure or continuations about one subject together. A category-only heading starts the following item, never ends the previous one. For a group with an attached cover or preface, titlePath names the substantive article heading.',
       'A weekly, monthly, quarterly or annual review can contain independent reports despite a common industry or time period. Judge the substantive subjects, not the shared publication title. Inspect every paragraph under broad headings such as Other news or Bits and Bytes. Separate unrelated incidents, companies, funding rounds or tools; retain sentences about one incident together. Some packets are sentences from a single source paragraph: their separation is only a choice, not a command to split. Mark a collection-wide introduction as framing and attach it to the first substantive item; do not give an introduction the title of a case whose body lies in a later group.',
+      'Name each numbered contribution from its own text. Do not repeat the shared column heading. Keep image-only gallery rows with their preceding description before a horizontal rule.',
       RESPONSE_METADATA_INSTRUCTIONS,
     ].join(' '),
     input: JSON.stringify({

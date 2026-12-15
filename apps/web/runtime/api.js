@@ -158,14 +158,26 @@ export async function request(
   }
 }
 export function createClient(getOptions = () => ({})) {
-  const read = (path, body, method) =>
-    request(path, body, method, getOptions());
-  const command = async (route, operation, input = {}) =>
-    check((await read(route + '/commands', {operation, input})).result);
+  const read = (path, body, method, signal) => {
+    const options = getOptions();
+    if (!signal) return request(path, body, method, options);
+    return request(path, body, method, {
+      ...options,
+      signal: options.signal
+        ? AbortSignal.any([options.signal, signal])
+        : signal,
+    });
+  };
+  const command = async (route, operation, input = {}, signal) =>
+    check(
+      (await read(route + '/commands', {operation, input}, 'POST', signal))
+        .result,
+    );
   return {
     request: read,
     command,
-    ingestion: (operation, input) => command('ingestion', operation, input),
+    ingestion: (operation, input, signal) =>
+      command('ingestion', operation, input, signal),
     tasks: (operation, input) => command('ai-tasks', operation, input),
     price: (operation, input) => command('ai-price', operation, input),
     research: (operation, input) => command('research', operation, input),
@@ -229,6 +241,11 @@ export function failure(error) {
       '现有模板仍未通过匹配，请调整模板或仅将本篇交给 AI。',
     stale_split_recipes: '模板目录已更新，请重新打开后操作',
     recipe_copy_required: '使用中的模板需要保存为新版本',
+    web_query_too_long: '联网搜索最多发送 128 个字，请在提问设置中缩短搜索词。',
+    web_search_disabled: '联网搜索已关闭。请在设置中开启。',
+    deepseek_search_unconfigured: '尚未配置联网搜索服务。',
+    web_daily_limit: '今天的联网搜索次数已用完。',
+    research_evidence_unavailable: '引用资料已变更，请重新提问。',
     aggregation_requires_text_search:
       '聚合使用文字筛选，请先将搜索方式改为文字搜索',
     aggregation_topics_unavailable: '主题服务暂不可用',

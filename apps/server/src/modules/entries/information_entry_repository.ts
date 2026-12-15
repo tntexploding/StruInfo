@@ -46,6 +46,13 @@ export interface InformationEntryEmptySnapshotMaterializeResult {
 }
 
 export interface InformationEntryRepositoryPort {
+  /** Literal candidates from confirmed publications, including unindexed entries. */
+  loadPublishedMatches?(
+    workspaceId: string,
+    literals: readonly string[],
+    entryIds: readonly string[],
+    subscriptionId?: string,
+  ): Promise<readonly CurrentInformationEntry[]>;
   /** Distinct current public terms; no article bodies. */
   loadAnnotationTerms?(
     workspaceId: string,
@@ -60,6 +67,7 @@ export interface InformationEntryRepositoryPort {
       entryCount: number;
       annotatedEntryCount: number;
       title?: string;
+      singleTitle?: string;
       types?: readonly string[];
       tagNames?: readonly string[];
       readingState?: string;

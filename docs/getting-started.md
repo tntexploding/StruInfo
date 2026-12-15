@@ -51,7 +51,8 @@ STRUIINFO_RUNTIME_DATABASE_URL_SECRET_FILE
 STRUIINFO_MIGRATION_DATABASE_URL_SECRET_FILE
 ```
 
-可额外设置 `STRUIINFO_HTTP_PORT=32100` 更换访问端口；默认是 3000。然后执行：
+文字索引使用 PostgreSQL 的 `pg_trgm`。如果迁移账号没有安装扩展的权限，先由数据库所有者在目标库执行 `CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;`。
+可额外设置 `STRUIINFO_HTTP_PORT=32100` 更换访问端口，默认是 3000。然后执行：
 
 ```bash
 docker compose -f compose.production.yaml config --quiet

@@ -321,6 +321,27 @@ describe('InformationEntryRetrievalService', () => {
     expect(embed).not.toHaveBeenCalled();
   });
 
+  it('skips cancelled work and shares a query embedding across concurrent reads', async () => {
+    const fixture = harness();
+    await fixture.service.rebuild();
+    fixture.embed.mockClear();
+    const request = {
+      text: 'concept alpha',
+      retrievalMode: 'hybrid' as const,
+      includePrivate: false,
+      limit: 10,
+    };
+    await expect(
+      fixture.service.search(request, AbortSignal.abort()),
+    ).rejects.toMatchObject({name: 'AbortError'});
+    expect(fixture.embed).not.toHaveBeenCalled();
+    await Promise.all([
+      fixture.service.search(request),
+      fixture.service.search(request),
+    ]);
+    expect(fixture.embed).toHaveBeenCalledTimes(1);
+  });
+
   it('ranks semantic results and keeps lexical-only evidence in hybrid mode', async () => {
     const fixture = harness();
     await fixture.service.rebuild();

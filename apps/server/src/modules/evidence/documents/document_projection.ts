@@ -298,6 +298,10 @@ function renderHtmlBlocks(node: HtmlNode, blocks: string[]): void {
       }
       return;
     }
+    if (tagName === 'hr') {
+      blocks.push('---');
+      return;
+    }
     if (tagName === 'p' || tagName === 'address' || tagName === 'figcaption') {
       pushInlineBlock(blocks, node);
       return;

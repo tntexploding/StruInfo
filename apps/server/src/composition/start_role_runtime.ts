@@ -101,6 +101,7 @@ import {
   AiTagProposalService,
 } from '../modules/processing/index.js';
 import {
+  connectorTitle,
   SourceConnectorRegistry,
   SourceSubscriptionService,
   type GitSourceSubscriptionReaderPort,
@@ -367,8 +368,10 @@ export async function startRoleRuntime(
             modelFetch,
           ),
         });
-  const confirmedEntryAliases = async () => [
-    ...annotationRecallAliases(await annotationVocabulary()),
+  const confirmedEntryAliases = async (
+    vocabulary?: Awaited<ReturnType<typeof annotationVocabulary>>,
+  ) => [
+    ...annotationRecallAliases(vocabulary ?? (await annotationVocabulary())),
     ...((await storage.reviewPreferences.load(config.workspaceId)).vocabulary
       ?.aliases ?? []),
   ];
@@ -1045,11 +1048,15 @@ export async function startRoleRuntime(
     repository: researchRepository,
     queue: sharedAiQueue,
     checkAllowed: () => aiPrice.assertAllowed(),
-    visibleEntryIds: async () =>
+    visibleEntryIds: async (ids) =>
       new Set(
         (
-          await knowledgeEntries.loadCurrentEntries(config.workspaceId, false)
-        ).map((e) => e.entryId),
+          await documentPublications.loadPublished(
+            config.workspaceId,
+            false,
+            ids,
+          )
+        ).entries.map((e) => e.entryId),
       ),
     ...(aiQuerySynthesis ? {local: aiQuerySynthesis} : {}),
     ...(config.aiProposalProvider
@@ -1238,6 +1245,7 @@ export async function startRoleRuntime(
                   reviewOnly: true,
                   reception: {
                     channel: 'history',
+                    title: connectorTitle(document.sourceUtf8),
                     historyImportKey,
                     strategy: source.receiving ?? DEFAULT_SOURCE_RECEIVING,
                   },

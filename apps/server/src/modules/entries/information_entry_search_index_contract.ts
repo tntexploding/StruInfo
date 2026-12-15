@@ -102,7 +102,20 @@ export interface InformationEntrySearchIndexRefreshResult {
   readonly progress: Readonly<InformationEntrySearchIndexRefreshProgress>;
 }
 
+export type SearchVector = Pick<
+  InformationEntryEmbeddingChunk,
+  'start' | 'end'
+> & {vector: readonly number[] | Float64Array};
 export interface InformationEntrySearchIndexRepositoryPort {
+  /** Complete vectors for the requested confirmed revisions, excluding private rows. */
+  loadSearchVectors?(
+    workspaceId: string,
+    entries: readonly CurrentInformationEntry[],
+    provider: string,
+    model: string,
+  ): Promise<
+    ReadonlyMap<string, {digest: string; chunks: readonly SearchVector[]}>
+  >;
   loadRefreshBatch?(
     workspaceId: string,
     request: Readonly<InformationEntrySearchIndexRefreshRequest>,
@@ -191,6 +204,7 @@ export interface InformationEntryRetrievalServicePort {
   readonly semanticSearchAvailable: boolean;
   search(
     request: Readonly<InformationEntrySearchRequest>,
+    signal?: AbortSignal,
   ): Promise<Readonly<InformationEntrySearchResult>>;
   related?(
     entryId: string,

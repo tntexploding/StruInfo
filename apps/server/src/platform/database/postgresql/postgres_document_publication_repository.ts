@@ -20,7 +20,8 @@ type Row = Readonly<Record<string, unknown>>;
 const publicationFrom = `FROM struinfo.document_publication_pointer p
   JOIN struinfo.document_publication_version v USING (workspace_id, document_id, publication_id)
   JOIN struinfo.document_organization_work w USING (workspace_id, publication_id)`;
-const selectPublication = `SELECT v.*, w.status, w.current_version, w.error_code, w.budget_id ${publicationFrom}`;
+const selectPublication = `SELECT v.publication_id, v.confirmed_at, v.content_text,
+  w.status, w.current_version, w.error_code, w.budget_id ${publicationFrom}`;
 
 /** One transaction freezes reading, advances the pointer and records deferred work. */
 export class PostgresDocumentPublicationRepository implements DocumentPublicationRepository {
@@ -259,19 +260,58 @@ export class PostgresDocumentPublicationRepository implements DocumentPublicatio
     return rows.rows.map(decodeStatus);
   }
 
+  // Cache immutable versions only. Each read still checks the current pointer,
+  // intake decision and current privacy of both sources and individual entries.
+  private readonly published = new Map<
+    string,
+    ReturnType<typeof publicationContentSchema.parse>['entries']
+  >();
   public async loadPublished(
     workspaceId: string,
     includePrivate: boolean,
     entryIds?: readonly string[],
+    match?: {literals: readonly string[]; subscriptionId?: string},
   ) {
     if (workspaceId !== this.workspaceId) return {entries: []};
-    if (entryIds?.length === 0) return {entries: []};
+    if (entryIds?.length === 0 && !match) return {entries: []};
+    const cached = new Map(this.published);
+    const params: unknown[] = [workspaceId, includePrivate, [...cached.keys()]];
+    const filters: string[] = [];
+    if (entryIds?.length && (!match || match.literals.length)) {
+      params.push(entryIds);
+      filters.push(
+        'struinfo.publication_entry_ids(v.content_text) && $' +
+          String(params.length) +
+          '::uuid[]',
+      );
+    }
+    for (const literal of match?.literals ?? []) {
+      params.push(
+        '%' +
+          JSON.stringify(literal).slice(1, -1).replace(/[!%_]/gu, '!$&') +
+          '%',
+      );
+      filters.push(
+        '(COALESCE(v.search_nfc,v.content_text) COLLATE "C") ILIKE $' +
+          String(params.length) +
+          " ESCAPE '!'",
+      );
+    }
+    const subset = filters.length ? 'AND (' + filters.join(' OR ') + ')' : '';
+    let source = '';
+    if (match?.subscriptionId) {
+      params.push(match.subscriptionId);
+      source =
+        "AND i.state_text::jsonb#>>'{captureOrigin,subscriptionId}'=$" +
+        String(params.length);
+    }
     return runPostgresTransaction(
       this.pool,
       'repeatable_read_only',
       async (client) => {
         const rows = await client.query(
-          `SELECT v.content_text, (r.is_private OR original_source.is_private) AS source_private,
+          `SELECT v.publication_id, CASE WHEN v.publication_id=ANY($3::uuid[]) THEN NULL ELSE v.content_text END AS content_text,
+            i.state_text::jsonb#>>'{captureOrigin,subscriptionId}' AS subscription_id, (r.is_private OR original_source.is_private) AS source_private,
             ARRAY(SELECT e.entry_id::text FROM struinfo.information_entry e
               WHERE e.workspace_id=v.workspace_id AND e.snapshot_id=v.snapshot_id AND e.is_private) AS private_entry_ids
         ${publicationFrom}
@@ -281,34 +321,52 @@ export class PostgresDocumentPublicationRepository implements DocumentPublicatio
         JOIN struinfo.snapshot original ON original.workspace_id=p.workspace_id AND original.snapshot_id=p.document_id
         JOIN struinfo.resource original_source ON original_source.workspace_id=original.workspace_id AND original_source.resource_id=original.resource_id
         WHERE p.workspace_id=$1 AND i.state_text::jsonb->>'decision'='admitted'
-          AND ($3::text[] IS NULL OR EXISTS (
-            SELECT 1 FROM jsonb_array_elements(v.content_text::jsonb->'entries') e
-            WHERE e->>'entryId'=ANY($3::text[])))
+          ${subset} ${source}
           AND COALESCE(i.state_text::jsonb->>'receipt','accepted')='accepted'
           AND i.state_text::jsonb #>> '{reception,strategy,contentMode}' IS DISTINCT FROM 'news'
           AND ($2::boolean OR (NOT r.is_private AND NOT original_source.is_private AND NOT EXISTS (
             SELECT 1 FROM struinfo.information_entry e
             WHERE e.workspace_id=v.workspace_id AND e.snapshot_id=v.snapshot_id AND e.is_private)))`,
-          [workspaceId, includePrivate, entryIds ?? null],
+          params,
         );
-        return {
-          entries: rows.rows
-            .flatMap((r) =>
-              publicationContentSchema
-                .parse(JSON.parse(String(r.content_text)))
-                .entries.map((e) =>
-                  r.source_private === true ||
-                  (r.private_entry_ids as string[]).includes(e.entryId)
-                    ? {...e, value: {...e.value, isPrivate: true}}
-                    : e,
-                ),
-            )
-            .filter(
-              (e) =>
-                (includePrivate || !e.value.isPrivate) &&
-                (!entryIds || entryIds.includes(e.entryId)),
-            ),
-        };
+        const wanted = entryIds && !match ? new Set(entryIds) : undefined;
+        const entries = rows.rows.flatMap((r) => {
+          const id = String(r.publication_id);
+          const items =
+            cached.get(id) ??
+            publicationContentSchema.parse(JSON.parse(String(r.content_text)))
+              .entries;
+          const privateIds = r.private_entry_ids as string[];
+          if (!includePrivate && !cached.has(id)) {
+            for (const item of items) Object.freeze(item.value);
+            this.published.set(id, items);
+            if (this.published.size > 4096) {
+              const oldest = this.published.keys().next().value;
+              if (oldest) this.published.delete(oldest);
+            }
+          }
+          cached.delete(id);
+          return items.flatMap((entry) => {
+            if (wanted && !wanted.has(entry.entryId)) return [];
+            const hidden =
+              r.source_private === true ||
+              privateIds.includes(entry.entryId) ||
+              entry.value.isPrivate;
+            if (hidden && !includePrivate) return [];
+            return [
+              {
+                ...entry,
+                ...(typeof r.subscription_id === 'string'
+                  ? {subscriptionId: r.subscription_id}
+                  : {}),
+                ...(hidden ? {value: {...entry.value, isPrivate: true}} : {}),
+              },
+            ];
+          });
+        });
+        if (!subset && !source && !includePrivate)
+          for (const id of cached.keys()) this.published.delete(id);
+        return {entries};
       },
     );
   }

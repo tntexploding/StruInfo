@@ -20,6 +20,33 @@ const IDEOGRAPHIC_CHARACTER =
   /^(?:\p{Script=Han}|\p{Script=Hiragana}|\p{Script=Katakana}|\p{Script=Hangul})$/u;
 const textEncoder = new TextEncoder();
 
+/** Exact membership in the same word/ideograph tokenizer, without building every posting. */
+export function matchingSearchTerms(
+  normalized: string,
+  terms: readonly string[],
+) {
+  const isWord = (character: string) =>
+    WORD_CHARACTER.test(character) && !IDEOGRAPHIC_CHARACTER.test(character);
+  return new Set(
+    terms.filter((term) => {
+      let at = normalized.indexOf(term);
+      if (at < 0) return false;
+      if (IDEOGRAPHIC_CHARACTER.test(Array.from(term)[0] ?? '')) return true;
+      while (at >= 0) {
+        const before = normalized.slice(Math.max(0, at - 2), at);
+        const after = normalized.codePointAt(at + term.length);
+        if (
+          !isWord(Array.from(before).at(-1) ?? '') &&
+          (after === undefined || !isWord(String.fromCodePoint(after)))
+        )
+          return true;
+        at = normalized.indexOf(term, at + 1);
+      }
+      return false;
+    }),
+  );
+}
+
 export function tokenizeInformationEntryText(text: string): readonly string[] {
   const normalized = informationEntrySearchKey(text);
   const tokens: string[] = [];
@@ -130,10 +157,14 @@ function embeddingChunks(
     if (!body.slice(range.start, range.end).trim()) continue;
     let start = range.start;
     while (start < range.end) {
+      const prefix = body.slice(start, Math.min(range.end, start + 3000));
+      // A BMP-only slice already has the requested number of code points.
       const bounded = truncateUtf8(
-        Array.from(body.slice(start, Math.min(range.end, start + 6001)))
-          .slice(0, 3000)
-          .join(''),
+        /[\uD800-\uDFFF]/.test(prefix)
+          ? Array.from(body.slice(start, Math.min(range.end, start + 6000)))
+              .slice(0, 3000)
+              .join('')
+          : prefix,
         maximum,
       );
       let length = bounded.length;
@@ -174,12 +205,14 @@ function embeddingChunks(
   return Object.freeze(chunks);
 }
 
+const verifiedInputs = new WeakMap<CurrentInformationEntry['value'], string>();
 export function hasCurrentInformationEntryEmbeddingInput(
   entry: Readonly<CurrentInformationEntry>,
-  projection: Readonly<InformationEntrySearchProjection>,
+  projection: Pick<InformationEntrySearchProjection, 'projectionSha256'>,
 ): boolean {
-  return (
-    createHash('sha256')
+  let digest = verifiedInputs.get(entry.value);
+  if (!digest) {
+    digest = createHash('sha256')
       .update(
         JSON.stringify(
           informationEntryEmbeddingChunks(entry).map(
@@ -188,8 +221,10 @@ export function hasCurrentInformationEntryEmbeddingInput(
         ),
         'utf8',
       )
-      .digest('hex') === projection.projectionSha256
-  );
+      .digest('hex');
+    if (Object.isFrozen(entry.value)) verifiedInputs.set(entry.value, digest);
+  }
+  return digest === projection.projectionSha256;
 }
 
 export function withInformationEntryEmbedding(
@@ -229,8 +264,8 @@ export function withInformationEntryEmbedding(
 }
 
 export function cosineSimilarityBasisPoints(
-  left: readonly number[],
-  right: readonly number[],
+  left: ArrayLike<number>,
+  right: ArrayLike<number>,
 ): number {
   if (left.length === 0 || left.length !== right.length) return 0;
   let dot = 0;

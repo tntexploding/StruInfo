@@ -992,7 +992,7 @@ export class SourceSubscriptionService implements SourceSubscriptionServicePort 
   }
 }
 
-function connectorTitle(bytes: Uint8Array): string {
+export function connectorTitle(bytes: Uint8Array): string {
   const text = new TextDecoder().decode(bytes);
   return (
     /^#\s+(.+)$/mu.exec(text)?.[1] ??

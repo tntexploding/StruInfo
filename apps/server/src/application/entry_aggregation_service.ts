@@ -27,6 +27,7 @@ const captureSchema = z
     viewId: z.uuid(),
     name: z.string(),
     query: z.unknown(),
+    entryIds: z.array(z.uuid()).min(1).optional(),
     topicIds: z.array(z.uuid()).max(32).default([]),
   })
   .strict();
@@ -74,13 +75,18 @@ export class EntryAggregationService {
     const parsed = captureSchema.safeParse(input);
     if (!parsed.success)
       throw new OperationError('invalid_input', 'invalid_request');
-    const {topicIds, ...body} = parsed.data;
+    const {topicIds, entryIds, ...body} = parsed.data;
     const write = decodeEntrySavedQueryWrite({...body, operation: 'save'});
     if (write?.operation !== 'save')
       throw new OperationError('invalid_input', 'invalid_request');
     const query = {...write.view.query, limit: 100};
     this.authority.require('entries.search', query.includePrivate);
-    if (query.retrievalMode !== 'lexical')
+    if (
+      entryIds &&
+      (topicIds.length || new Set(entryIds).size !== entryIds.length)
+    )
+      throw new OperationError('invalid_input', 'invalid_request');
+    if (!entryIds && query.retrievalMode !== 'lexical')
       throw new OperationError(
         'invalid_input',
         'aggregation_requires_text_search',
@@ -92,10 +98,17 @@ export class EntryAggregationService {
       (preferences.entrySavedQueries?.revision ?? 0) !== write.expectedRevision
     )
       throw new OperationError('conflict', 'saved_queries_revision_conflict');
-    let entries = await this.deps.entries.loadCurrentEntries(
-      this.authority.workspaceId,
-      query.includePrivate,
-    );
+    let entries =
+      entryIds && this.deps.entries.loadCurrentEntriesByIds
+        ? await this.deps.entries.loadCurrentEntriesByIds(
+            this.authority.workspaceId,
+            query.includePrivate,
+            entryIds,
+          )
+        : await this.deps.entries.loadCurrentEntries(
+            this.authority.workspaceId,
+            query.includePrivate,
+          );
     if (topicIds.length) {
       if (!this.deps.topics)
         throw new OperationError('rejected', 'aggregation_topics_unavailable');
@@ -116,33 +129,51 @@ export class EntryAggregationService {
         ),
       );
     }
-    const [associations, translations] = await Promise.all([
-      query.association
-        ? this.deps.associations.loadAssociationSnapshot(
-            this.authority.workspaceId,
-            query.includePrivate,
+    let references: string[];
+    if (entryIds) {
+      const visible = new Set(
+        entries
+          .filter((e) =>
+            query.onlyPrivate
+              ? e.value.isPrivate
+              : query.includePrivate || !e.value.isPrivate,
           )
-        : Promise.resolve({projections: [], overrides: []}),
-      loadCachedEntrySearchTranslations(
-        this.authority.workspaceId,
-        query,
-        this.deps.translations,
-      ),
-    ]);
-    const matches = searchCurrentInformationEntries(
-      entries,
-      {...query, limit: Math.max(entries.length, 1)},
-      associations,
-      undefined,
-      translations,
-      preferences.vocabulary?.aliases ?? [],
-      preferences.annotationVocabulary,
-    );
+          .map((e) => e.entryId),
+      );
+      if (entryIds.some((id) => !visible.has(id)))
+        throw new OperationError('conflict', 'aggregation_changed');
+      references = entryIds;
+    } else {
+      const [associations, translations] = await Promise.all([
+        query.association
+          ? this.deps.associations.loadAssociationSnapshot(
+              this.authority.workspaceId,
+              query.includePrivate,
+            )
+          : Promise.resolve({projections: [], overrides: []}),
+        loadCachedEntrySearchTranslations(
+          this.authority.workspaceId,
+          query,
+          this.deps.translations,
+        ),
+      ]);
+      const matches = searchCurrentInformationEntries(
+        entries,
+        {...query, limit: Math.max(entries.length, 1)},
+        associations,
+        undefined,
+        translations,
+        preferences.vocabulary?.aliases ?? [],
+        preferences.annotationVocabulary,
+      );
+      references = matches.items.map((item) => item.entry.entryId);
+    }
     const view = {
       ...write.view,
       aggregation: {
         topicIds: [...new Set(topicIds)],
-        entryIds: matches.items.map((item) => item.entry.entryId),
+        entryIds: references,
+        ...(entryIds ? {fixed: true as const} : {}),
         updatedAt: new Date().toISOString(),
       },
     };

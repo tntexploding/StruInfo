@@ -1,3 +1,4 @@
+import {selection} from './results.js';
 import {request, ingestion, attempt} from './api.js';
 import {
   $,
@@ -9,7 +10,7 @@ import {
   field,
 } from './sample-ui.js';
 
-export async function initSavedQueries({read, apply}) {
+export async function initSavedQueries({read, apply, snapshotIds}) {
   let records = [],
     revision = 0,
     editing;
@@ -43,6 +44,10 @@ export async function initSavedQueries({read, apply}) {
       [...($('#scope-form').elements.namedItem(name)?.options || [])].find(
         (o) => o.value === selected,
       )?.textContent || selected;
+    if (query.subscriptionId)
+      labels.push(
+        '来源：' + label('sourceKey', 'subscription:' + query.subscriptionId),
+      );
     if (query.text) labels.push('关键词：' + query.text);
     for (const [key, title] of [
       ['typeKeyword', '类型'],
@@ -112,6 +117,18 @@ export async function initSavedQueries({read, apply}) {
   function form(record, query) {
     const topicId = record?.aggregation?.topicIds[0] || '';
     const date = record?.aggregation?.updatedAt;
+    const fixed = record?.aggregation?.fixed && !editing;
+    const refs = fixed
+      ? record.aggregation.entryIds
+      : !record || editing
+        ? snapshotIds()
+        : [];
+    const isSemantic = query.retrievalMode && query.retrievalMode !== 'lexical';
+    const refLabel = fixed
+      ? '保留原有引用'
+      : selection.size
+        ? '保存勾选的资料'
+        : '保存已显示的结果';
     openDialog(
       record ? '管理聚合' : '新建聚合',
       '<form id="aggregation-form" class="dialog-form">' +
@@ -120,13 +137,23 @@ export async function initSavedQueries({read, apply}) {
           '名称',
           `<input name="name" maxlength="80" required autocomplete="off" value="${e(record?.name || '')}">`,
         ) +
+        (refs.length
+          ? field(
+              '保存范围',
+              '<select name="scope"><option value="fixed">' +
+                refLabel +
+                ' · ' +
+                refs.length +
+                ' 条</option><option value="conditions">按文字和筛选条件匹配全部资料</option></select>',
+            )
+          : '') +
         field(
           '主题',
           '<select name="topicId" disabled><option value="">不限主题</option></select>',
         ) +
         '</div>' +
         `<p class="form-status">${e(conditions(query))}</p>` +
-        '<p class="field-note">实验版。保存条件和条目引用，点击更新后重新匹配。</p>' +
+        '<p class="field-note" data-save-note></p>' +
         (date
           ? `<p class="field-note">上次更新：${e(new Date(date).toLocaleString())} · ${record.aggregation.entryIds.length} 条引用</p>`
           : '') +
@@ -143,6 +170,23 @@ export async function initSavedQueries({read, apply}) {
           topics = formEl.elements.namedItem('topicId');
         if (topicId) topics.add(new Option('已保存主题', topicId));
         topics.value = topicId;
+        const scope = formEl.elements.namedItem('scope');
+        const useReferences = () => scope?.value === 'fixed';
+        const choose = () => {
+          topics.closest('label').hidden = useReferences();
+          $('[data-save-note]', formEl).textContent = useReferences()
+            ? '只保存这 ' + refs.length + ' 条引用。'
+            : isSemantic
+              ? '按文字和筛选条件匹配全库，不含仅语义相似的结果。'
+              : '按当前条件匹配全部资料。更新聚合时重新匹配。';
+          formEl.querySelector('[type=submit]').textContent = useReferences()
+            ? '保存引用'
+            : isSemantic
+              ? '按文字条件保存'
+              : '保存并更新引用';
+        };
+        if (scope) scope.onchange = choose;
+        choose();
         name.oninput = () => name.setCustomValidity('');
         void attempt(async () => {
           const response = await ingestion('topics_list');
@@ -167,10 +211,6 @@ export async function initSavedQueries({read, apply}) {
               : '',
           );
           if (!formEl.reportValidity()) return;
-          if ((query.retrievalMode || 'lexical') !== 'lexical') {
-            toast('聚合使用文字筛选，请先将搜索方式改为文字搜索。');
-            return;
-          }
           if (query.includePrivate && !read()?.includePrivate) {
             toast('此聚合包含隐私条目，请先选择对应的查看范围再更新。');
             return;
@@ -182,8 +222,11 @@ export async function initSavedQueries({read, apply}) {
               operation: 'aggregate',
               viewId: record?.viewId || crypto.randomUUID(),
               name: name.value.trim(),
-              query,
-              topicIds: topics.value ? [topics.value] : [],
+              query: useReferences()
+                ? query
+                : {...query, retrievalMode: 'lexical'},
+              ...(useReferences() ? {entryIds: refs} : {}),
+              topicIds: !useReferences() && topics.value ? [topics.value] : [],
             });
             closeDialog();
             toast('聚合已保存');

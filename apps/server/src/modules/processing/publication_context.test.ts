@@ -8,6 +8,12 @@ import {
 } from './publication_context.js';
 
 describe('publication context projection', () => {
+  it('distinguishes a gallery from a captioned image or a data table', () => {
+    expect(isPublicationOnly('| ![查看原图](/1) | ![](/2) |')).toBe(true);
+    expect(isPublicationOnly('| ![测量结果](/1) | ![](/2) |')).toBe(false);
+    expect(isPublicationOnly('| ![](/1) | 42 |')).toBe(false);
+    expect(isPublicationOnly('![查看原图](/1)\n\n这里有说明。')).toBe(false);
+  });
   it('excludes broken dated pointers but keeps a following paragraph with evidence', () => {
     const article = '# Sample\n\nOne independent article.\n\n';
     const list =

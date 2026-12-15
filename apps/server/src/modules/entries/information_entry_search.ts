@@ -1,5 +1,5 @@
 import {withoutPublicationContext} from '../processing/publication_context.js';
-import {entryContent} from './entry_content.js';
+import {entryContent, normalizedEntryBody} from './entry_content.js';
 import {lexicalQuestionScores} from './information_entry_question_recall.js';
 import {entryTagWords} from './entry_tags.js';
 import {
@@ -101,7 +101,7 @@ export function searchCurrentInformationEntries(
   const textMode = request.textMode ?? 'substring';
   const textFields = canonicalTextSearchFields(request.textFields);
   const termScores =
-    query && textMode === 'fuzzy'
+    query && (textMode === 'fuzzy' || request.questionRecall)
       ? lexicalQuestionScores(visibleEntries, query, textFields, vocabulary)
       : new Map<string, number>();
   const matches = visibleEntries.flatMap((entry) => {
@@ -229,6 +229,7 @@ export function informationEntryQuerySha256(
     ...(request.annotationFilter
       ? {annotationFilter: request.annotationFilter}
       : {}),
+    ...(request.questionRecall ? {questionRecall: true} : {}),
     schemaVersion: 'struinfo.information-entry-search.v3',
     ...(request.retrievalMode === undefined ||
     request.retrievalMode === 'lexical'
@@ -241,6 +242,7 @@ export function informationEntryQuerySha256(
     }),
     contentKeyword: informationEntrySearchKey(request.contentKeyword ?? ''),
     sourceKey: request.sourceKey ?? '',
+    ...(request.subscriptionId ? {subscriptionId: request.subscriptionId} : {}),
     snapshotId: request.snapshotId ?? '',
     typeKeyword: request.typeKeyword ?? '',
     typeCustomName: informationEntrySearchKey(request.typeCustomName ?? ''),
@@ -277,6 +279,10 @@ function structuralFilterReasons(
       return undefined;
     }
     reasons.push('content_keyword');
+  }
+  if (request.subscriptionId !== undefined) {
+    if (entry.subscriptionId !== request.subscriptionId) return undefined;
+    reasons.push('source');
   }
   if (request.sourceKey !== undefined) {
     if (entry.sourceKey !== request.sourceKey) return undefined;
@@ -418,7 +424,14 @@ function matchInformationEntryText(
       addReason('translation_title', [currentTranslation.title]);
   }
   if (content && (original || selected.has('body'))) {
-    addReason('body', [content.body]);
+    const body = original
+      ? informationEntrySearchKey(content.body)
+      : normalizedEntryBody(entry);
+    const scoreBody = normalizedScore(body, query, mode);
+    if (scoreBody !== undefined) {
+      reasons.push('body');
+      score = Math.max(score, scoreBody);
+    }
     if (currentTranslation !== undefined)
       addReason('translation_body', [
         original
@@ -471,6 +484,14 @@ export function scoreInformationEntrySearchText(
 ): number | undefined {
   const normalizedCandidate = informationEntrySearchKey(candidate);
   const normalizedQuery = informationEntrySearchKey(query);
+  return normalizedScore(normalizedCandidate, normalizedQuery, mode);
+}
+
+function normalizedScore(
+  normalizedCandidate: string,
+  normalizedQuery: string,
+  mode: EntryTextSearchMode,
+) {
   if (normalizedQuery === '') return undefined;
   if (normalizedCandidate === normalizedQuery) return 10_000;
   if (mode === 'exact') return undefined;

@@ -345,6 +345,19 @@ function createSyntheticPdf(text: string): Uint8Array {
   return new TextEncoder().encode(pdf);
 }
 
+it('preserves the divider after a photo table', async () => {
+  const result = await projectStructuredDocument(
+    'html',
+    new TextEncoder().encode(
+      '<article><p>A description.</p><table><tr><td><img src="/1.png"></td></tr></table><hr><p>Next item.</p></article>',
+    ),
+  );
+  if (result.status !== 'projected') throw new Error('expected projection');
+  expect(new TextDecoder().decode(result.value.sourceUtf8)).toContain(
+    '| ![查看原图](/1.png) |\n\n---\n\nNext item.',
+  );
+});
+
 it('keeps tables and figure context together and removes sharing controls only', async () => {
   const result = await projectStructuredDocument(
     'html',

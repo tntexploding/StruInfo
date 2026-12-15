@@ -95,7 +95,11 @@ export class InformationEntryQuerySynthesisService implements InformationEntryQu
     const boundedQuery = Object.freeze({
       ...semanticQuery,
       ...(request.retrieveForQuestion
-        ? {text: request.question, textMode: 'fuzzy' as const}
+        ? {
+            text: request.question,
+            textMode: 'substring' as const,
+            questionRecall: true,
+          }
         : {}),
       includePrivate: false,
       onlyPrivate: false,
@@ -127,7 +131,13 @@ export class InformationEntryQuerySynthesisService implements InformationEntryQu
       ),
       request.question,
     );
-    return {querySha256: search.querySha256, evidence};
+    return {
+      querySha256: search.querySha256,
+      evidence,
+      ...(search.retrievalFallback
+        ? {retrievalFallback: search.retrievalFallback}
+        : {}),
+    };
   }
 }
 

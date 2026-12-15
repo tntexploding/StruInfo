@@ -382,10 +382,20 @@ export class M1cApiController {
     @Body() body: unknown,
     @Res() response: Response,
   ): Promise<void> {
-    writeLocalApiResponse(
-      response,
-      await this.#service.searchInformationEntries(body),
-    );
+    const controller = new AbortController();
+    const cancel = () => {
+      controller.abort();
+    };
+    response.once('close', cancel);
+    try {
+      const result = await this.#service.searchInformationEntries(
+        body,
+        controller.signal,
+      );
+      if (!controller.signal.aborted) writeLocalApiResponse(response, result);
+    } finally {
+      response.off('close', cancel);
+    }
   }
 
   @Post('entries/type-review')

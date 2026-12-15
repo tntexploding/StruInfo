@@ -1,5 +1,5 @@
 import {z} from 'zod';
-import {fromMarkdown} from 'mdast-util-from-markdown';
+import {isPlaceholderImage} from '../../modules/processing/publication_context.js';
 import {deriveUuidV5} from '../../modules/entries/information_entry_identity.js';
 import {type CurrentInformationEntry} from '../../modules/entries/information_entry_contract.js';
 import {
@@ -56,7 +56,7 @@ export const annotationResponseSchema = z
             conditions: z.string().max(400),
             time: z.string().max(160),
             evidenceId,
-            supportingEvidenceIds: z.array(evidenceId).max(2).default([]),
+            supportingEvidenceIds: z.array(evidenceId).default([]),
           })
           .strict(),
       )
@@ -64,7 +64,7 @@ export const annotationResponseSchema = z
   })
   .strict();
 export const ANNOTATION_INSTRUCTIONS =
-  'Every annotations object contains status, note, labels and claims. Use claims: [] when there are no explicit claims. Each label has ref, wording, primary and evidenceId. For an existing T reference these are its only fields: the program supplies the canonical label, meaning and dimension. For a new label choose a D dimension reference and include two additional fields: label and meaning. Use an empty wording for the canonical name or a short alternate wording from the cited passage. For a named entity, cite the passage that names it or a confirmed alias and uses the catalog meaning. A name inside another word or a URL does not identify that entity. Do not output dimensionId or termId. Each claim has statement, speaker, stance, conditions, time, evidenceId and optionally supportingEvidenceIds (up to two other passages in the same entry). Each label and explicit claim must select one evidenceId from this Entry passages. The program saves that exact source passage; do not copy or rewrite quotations. wording is a short name for the label, at most 120 characters. Use an empty wording when there is no distinct wording. Headings identify subjects; reference links do not establish facts about their targets. Never borrow collection prefaces or neighbouring items. Record author stance as supports, opposes or reports; do not judge truth. For numerical claims preserve units, population, denominator, date range and exceptions. For a conditional forecast, cite the prediction and copy its scenario qualifier verbatim into conditions, alongside any separately stated accounting scope. Cite an additional passage when a baseline, footnote or exception is stated there. If passages do not support the whole claim, narrow it or omit it. Report event time only if the cited passages date that event. A byline or publication date is not an event date. In interviews, distinguish the byline, questions, quoted speech and answers. Attribute introductory narration to the byline; name a guest there only for explicitly attributed speech. Unknown speaker, time and conditions use empty strings. Assess coverage of the supplied entry. Passage boundaries, headings and a lack of tags do not imply that the article was cut off. A partial note should identify the specific missing evidence or an explicit truncation. If later paragraphs follow an unfinished sentence, describe only that sentence. Include the sentence defining an adjusted rate or denominator when the claim uses that qualifier. Use unknown, partial or none when justified; empty arrays are valid. Do not invent labels to fill dimensions. Manual annotations are protected.';
+  'Every annotations object contains status, note, labels and claims. Use claims: [] when there are no explicit claims. Each label has ref, wording, primary and evidenceId. For an existing T reference these are its only fields: the program supplies the canonical label, meaning and dimension. For a new label choose a D dimension reference and include two additional fields: label and meaning. Use an empty wording for the canonical name or a short alternate wording from the cited passage. For a named entity, cite the passage that names it or a confirmed alias and uses the catalog meaning. A name inside another word or a URL does not identify that entity. Do not output dimensionId or termId. Each claim has statement, speaker, stance, conditions, time, evidenceId and optionally supportingEvidenceIds (distinct additional passages from the same entry that directly support the claim). Each label and explicit claim must select one evidenceId from this Entry passages. The program saves that exact source passage; do not copy or rewrite quotations. wording is a short name for the label, at most 120 characters. Use an empty wording when there is no distinct wording. Headings identify subjects; reference links do not establish facts about their targets. Never borrow collection prefaces or neighbouring items. Record author stance as supports, opposes or reports; do not judge truth. For numerical claims preserve units, population, denominator, date range and exceptions. For a conditional forecast, cite the prediction and copy its scenario qualifier verbatim into conditions, alongside any separately stated accounting scope. Cite an additional passage when a baseline, footnote or exception is stated there. If passages do not support the whole claim, narrow it or omit it. Report event time only if the cited passages date that event. A byline or publication date is not an event date. In interviews, distinguish the byline, questions, quoted speech and answers. Attribute introductory narration to the byline; name a guest there only for explicitly attributed speech. Unknown speaker, time and conditions use empty strings. Assess coverage of the supplied entry. Passage boundaries, headings and a lack of tags do not imply that the article was cut off. A partial note should identify the specific missing evidence or an explicit truncation. If later paragraphs follow an unfinished sentence, describe only that sentence. Include the sentence defining an adjusted rate or denominator when the claim uses that qualifier. Use unknown, partial or none when justified; empty arrays are valid. Do not invent labels to fill dimensions. Manual annotations are protected.';
 
 /** Constrain model choices to this request; stored tags always use workspace identities. */
 export function modelAnnotationSchema(
@@ -89,7 +89,7 @@ export function modelAnnotationSchema(
       : annotationResponseSchema.shape.labels.max(0);
   const claim = annotationResponseSchema.shape.claims.element.extend({
     evidenceId: passage,
-    supportingEvidenceIds: z.array(passage).max(2).default([]),
+    supportingEvidenceIds: z.array(passage).max(passageIds.length).default([]),
   });
   return z.toJSONSchema(
     annotationResponseSchema.extend({
@@ -98,38 +98,6 @@ export function modelAnnotationSchema(
       claims: z.array(claim).max(passageIds.length ? 16 : 0),
     }),
   );
-}
-
-function isPlaceholderImage(text: string): boolean {
-  if (!/^\s*(?:!\[|\[!\[|\[图片[：:])/u.test(text)) return false;
-  const placeholder =
-    /^(?:查看原图|原图|封面图?|图片|图像|插图|照片|(?:cover(?: (?:image|photo|art))?|image|photo|picture|view (?:original|full[- ]size)(?: image)?|click to enlarge))?$/iu;
-  const [block, next] = fromMarkdown(text).children;
-  if (next || block?.type !== 'paragraph') return false;
-  return block.children.every((child) => {
-    if (child.type === 'text') return !child.value.trim();
-    let node = child;
-    if (node.type === 'link') {
-      if (
-        node.children.length !== 1 ||
-        !placeholder.test(node.title?.trim() ?? '')
-      )
-        return false;
-      const inner = node.children[0];
-      // Older projections rendered images as explicit, labelled links.
-      if (inner?.type === 'text') {
-        const label = /^图片[：:]\s*(.*)$/u.exec(inner.value.trim());
-        return !!label && placeholder.test(label[1]?.trim() ?? '');
-      }
-      if (inner?.type !== 'image') return false;
-      node = inner;
-    }
-    return (
-      node.type === 'image' &&
-      placeholder.test(node.alt?.trim() ?? '') &&
-      placeholder.test(node.title?.trim() ?? '')
-    );
-  });
 }
 
 function annotationPassages(entry: CurrentInformationEntry) {
@@ -442,14 +410,15 @@ export function decodeAnnotationResponse(
   } else if (parsed.partialEvidenceId != null) {
     throw new Error('Annotation status conflicts with content.');
   }
-  const subjectPassages = subject?.evidenceIds.map((id) => {
-    const p = passages.find((item) => item.id === id && !item.placeholder);
-    if (!p) throw new Error('Unknown annotation evidence.');
+  const byId = new Map(passages.map((p) => [p.id, p]));
+  const subjectPassages = [...new Set(subject?.evidenceIds)].map((id) => {
+    const p = byId.get(id);
+    if (!p || p.placeholder) throw new Error('Unknown annotation evidence.');
     return p;
   });
   const subjectText = subject && visibleAnnotationText(subject.summary);
   const subjectSources = subjectPassages
-    ?.filter((p) => !/^#{1,6}[ \t]+[^\n]*$/u.test(p.text.trim()))
+    .filter((p) => !/^#{1,6}[ \t]+[^\n]*$/u.test(p.text.trim()))
     .map((p) => ({
       id: p.id,
       text: annotationProse(visibleAnnotationText(p.text)),
@@ -474,7 +443,7 @@ export function decodeAnnotationResponse(
       .slice(0, 400);
   }
   const evidence = (id: string) => {
-    const passage = passages.find((p) => p.id === id);
+    const passage = byId.get(id);
     if (!passage) throw new Error('Unknown annotation evidence.');
     return {start: passage.start, end: passage.end, quote: passage.text};
   };
@@ -583,7 +552,6 @@ export function decodeAnnotationResponse(
       if (
         primary &&
         subjectText &&
-        subjectSources &&
         (named || (latinName && /[A-Z]/u.test(term.label)))
       ) {
         const anchor = subjectSources.find(
@@ -664,7 +632,7 @@ export function decodeAnnotationResponse(
           [primary, ...supporting].map((p) => p.quote).join('\n'),
         );
         for (const rate of rates(claim.statement + ' ' + claim.conditions)) {
-          if (supporting.length >= 2 || present.has(rate)) continue;
+          if (present.has(rate)) continue;
           const neighbors = passages.filter(
             (p, i) =>
               !p.placeholder &&

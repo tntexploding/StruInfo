@@ -149,6 +149,7 @@ export class EntryUseCases {
   }
   public async search(
     input: Readonly<InformationEntrySearchRequest>,
+    signal?: AbortSignal,
   ): Promise<EntrySearchResult> {
     this.#authority.require('entries.search', input.includePrivate);
     const request = decodeEntrySearchBody(input);
@@ -162,8 +163,10 @@ export class EntryUseCases {
       this.#dependencies.informationEntryRetrieval !== undefined &&
       (retrievalMode !== 'lexical' || !request.includePrivate)
     ) {
-      const result =
-        await this.#dependencies.informationEntryRetrieval.search(request);
+      const result = await this.#dependencies.informationEntryRetrieval.search(
+        request,
+        signal,
+      );
       return {
         status: 'ok' as const,
         ...result,
@@ -200,14 +203,15 @@ export class EntryUseCases {
       aliases,
       await this.#dependencies.annotationVocabulary?.(),
     );
-    const privateDocuments = request.annotationFilter
-      ? {totalCount: 0, items: []}
-      : await this.#searchPrivateDocuments(
-          request,
-          entries,
-          associationSnapshot,
-          aliases,
-        );
+    const privateDocuments =
+      request.annotationFilter || request.subscriptionId
+        ? {totalCount: 0, items: []}
+        : await this.#searchPrivateDocuments(
+            request,
+            entries,
+            associationSnapshot,
+            aliases,
+          );
     return {
       status: 'ok' as const,
       ...result,

@@ -93,7 +93,7 @@ export class ReportService {
     authority.require('entries.search');
     const request = reportRequestSchema.parse(input);
     const [data, snapshots] = await Promise.all([
-      this.current(),
+      this.current(request.selectedEntryIds),
       this.deps.evidence.listSnapshots(this.deps.workspaceId),
     ]);
     return selectReportSources(

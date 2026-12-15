@@ -1,3 +1,4 @@
+import {searchCards} from './search_cards.js';
 import type {InformationEntryRepositoryPort} from '../modules/entries/information_entry_repository.js';
 import {loadAnnotationVocabulary} from '../application/annotation_vocabulary.js';
 import {annotationRecallAliases} from '../modules/entries/structured_annotations.js';
@@ -270,7 +271,10 @@ export interface M1cApiServicePort {
     body: unknown,
   ): Promise<M1cHttpResult>;
   reviewInformationEntryTypes(body: unknown): Promise<M1cHttpResult>;
-  searchInformationEntries(body: unknown): Promise<M1cHttpResult>;
+  searchInformationEntries(
+    body: unknown,
+    signal?: AbortSignal,
+  ): Promise<M1cHttpResult>;
   informationEntrySearchIndexStatus(): Promise<M1cHttpResult>;
   refreshInformationEntrySearchIndex(body: unknown): Promise<M1cHttpResult>;
   rebuildInformationEntrySearchIndex(): Promise<M1cHttpResult>;
@@ -993,6 +997,14 @@ export class M1cApiService implements M1cApiServicePort {
 
   public async readEntryAggregation(body: unknown): Promise<M1cHttpResult> {
     try {
+      if (isRecord(body) && body.cards === true) {
+        const params = {...body};
+        delete params.cards;
+        return httpResult(
+          200,
+          searchCards(await this.#aggregations.read(params)),
+        );
+      }
       return httpResult(200, await this.#aggregations.read(body));
     } catch (error) {
       return error instanceof OperationError
@@ -1005,7 +1017,10 @@ export class M1cApiService implements M1cApiServicePort {
     if (
       !isRecord(body) ||
       Object.keys(body).some(
-        (key) => !['entryId', 'includePrivate', 'onlyPrivate'].includes(key),
+        (key) =>
+          !['entryId', 'includePrivate', 'onlyPrivate', 'published'].includes(
+            key,
+          ),
       ) ||
       typeof body.entryId !== 'string' ||
       !CANONICAL_UUID.test(body.entryId) ||
@@ -1016,8 +1031,12 @@ export class M1cApiService implements M1cApiServicePort {
     )
       return inputFailure('body');
     try {
-      const {workspaceId, informationEntryRepository: repository} =
+      const {workspaceId, informationEntryRepository, knowledgeEntries} =
         this.#dependencies;
+      const repository =
+        body.published === true
+          ? (knowledgeEntries ?? informationEntryRepository)
+          : informationEntryRepository;
       const rows =
         repository.loadCurrentEntriesByIds === undefined
           ? await repository.loadCurrentEntries(
@@ -1722,7 +1741,10 @@ export class M1cApiService implements M1cApiServicePort {
     }
   }
 
-  public async searchInformationEntries(body: unknown): Promise<M1cHttpResult> {
+  public async searchInformationEntries(
+    body: unknown,
+    signal?: AbortSignal,
+  ): Promise<M1cHttpResult> {
     const request = decodeEntrySearchBody(body);
     if (request === undefined) return inputFailure('body');
     try {
@@ -1748,7 +1770,17 @@ export class M1cApiService implements M1cApiServicePort {
           privateDocuments: {totalCount: 0, items: []},
         });
       }
-      return httpResult(200, await this.#entries.search(request));
+      const result = await this.#entries.search(request, signal);
+      return httpResult(
+        200,
+        isRecord(body) && body.cards === true
+          ? searchCards(
+              result,
+              request.text,
+              request.textFields?.includes('original'),
+            )
+          : result,
+      );
     } catch (error) {
       if (error instanceof OperationError) return operationFailure(error);
       if (error instanceof InformationEntrySearchCursorError) {

@@ -1,6 +1,7 @@
 import type {AiSplitProposalSection} from '../../modules/processing/ai_split_proposal.js';
 import {
   isReferenceOnly,
+  markdownHeadings,
   withoutPublicationContext,
 } from '../../modules/processing/publication_context.js';
 
@@ -234,6 +235,36 @@ export function splitSourceTitle(
       titleKey(proposed[2]) === titleKey(linked.text)
     )
       return group.titlePath;
+  }
+  // A numbered quotation can inherit its column name from a previous group.
+  // Only replace a title that actually belongs to that preceding heading.
+  const numbering = /^\s*[(（]?\d{1,3}[、.)）]\s*/u;
+  if (!selected?.leading && numbering.test(opening)) {
+    for (let i = group.startOrdinal - 1; i >= 0; i--) {
+      const previous = markdownHeadings(sections[i]?.text ?? '').at(-1);
+      if (!previous) continue;
+      if (titleKey(previous.title) === proposedKey) {
+        const line = lines
+          .map((s) =>
+            s
+              .replace(numbering, '')
+              .replace(/^\s*>\s*/u, '')
+              .trim(),
+          )
+          .find(
+            (s) =>
+              s &&
+              !/^(?:#|!\[|\[!\[|---|https?:)/u.test(s) &&
+              !isReferenceOnly(s),
+          );
+        if (line)
+          return Array.from(line.split(/(?<=[。！？])|\.\s/u)[0] ?? line)
+            .slice(0, 60)
+            .join('')
+            .trim();
+      }
+      break;
+    }
   }
   const nextHeadings =
     /^(?:#{1,6}\s+[^\n]+\s*)+/u.exec(

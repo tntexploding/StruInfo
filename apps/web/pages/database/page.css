@@ -117,10 +117,10 @@ summary::-webkit-details-marker{display:none}
 .query-mode{display:flex;align-items:center;gap:2px;padding:3px;border:1px solid #ffffff16;border-radius:11px;background:#ffffff04}
 :scope.database-options .query-mode button{min-height:30px;padding:4px 12px;border:1px solid transparent;border-radius:7px;background:transparent;color:var(--muted);font-size:14px;font-weight:400;white-space:nowrap}
 :scope.database-options .query-mode button[aria-pressed=true]{color:var(--ink);background:#ffffff0a;border-color:#ffffff0c}
-:scope.database-options .query-mode button[data-mode=ask][aria-pressed=true]{color:#b6daeb;background:#9ed3e914;border-color:#9ed3e924}
+:scope.database-options .query-mode button[data-mode=ask][aria-pressed=true]{color:var(--ai);background:#9ed3e914;border-color:#9ed3e924}
 :scope.database-options .search-module[data-mode=ask] .search-form:focus-within{border-color:#9ed3e97a;box-shadow:0 0 0 3px #9ed3e90a}
 :scope.database-options .search-module[data-mode=ask] .submit-search{background:#a5cede;border-color:#b4d8e7;color:var(--muted)}
-:scope.database-options .query-notice{margin:10px 0 0;font-size:14px;color:#c5b187;text-align:center}
+:scope.database-options .query-notice{margin:10px 0 0;font-size:14px;color:var(--accent);text-align:center;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;max-width:100%}
 :scope.database-options .db-layout[data-view=results] .search-secondary{justify-content:space-between}
 :scope.database-options .blank-config{width:500px;min-height:0;padding:20px 22px}
 .config-form{display:grid;gap:17px;margin-top:19px}
@@ -137,7 +137,11 @@ summary::-webkit-details-marker{display:none}
 .result-empty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:28px 12px 60px;color:var(--muted);text-align:center}
 .result-empty>span[data-icon] svg{width:24px;height:24px;opacity:.5}
 .result-empty p{font-size:14px;margin:14px 0 7px;color:var(--muted)}
-.result-empty>span:last-child{font-size:14px;line-height:1.7}
+#result-explanation:not(:empty){flex:none;padding:8px 0;line-height:1.5}
+#web-note a{color:var(--accent);text-decoration:underline}
+:scope.database-options .search-stage:has(#query-notice:not([hidden])) .result-space{top:250px}
+.search-result mark{color:inherit;background:color-mix(in srgb,var(--accent) 28%,transparent);border-radius:3px}
+#query-results{overflow:auto;min-height:0;flex:1}
 .result-tools{flex:none;display:flex;justify-content:flex-end;gap:8px;border-top:1px solid #ffffff0b;padding:9px 0}
 :scope.database-options .options-dialog{inset:0;margin:auto;width:min(700px,calc(100vw - 32px));max-width:none;max-height:calc(100dvh - 48px);padding:0;border:1px solid #ffffff36;border-radius:18px;color:var(--ink);overflow:hidden}
 .options-dialog::backdrop{background:#00000052;backdrop-filter:blur(3px)}
