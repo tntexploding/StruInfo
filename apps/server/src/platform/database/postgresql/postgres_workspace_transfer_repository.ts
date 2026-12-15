@@ -37,6 +37,7 @@ import {runPostgresTransaction} from './postgres_transaction.js';
 import {canonicalUuid} from './postgres_values.js';
 import {
   BACKUP_TABLE_NAMES,
+  backupTableColumns,
   type PageSink,
   type PageSource,
 } from '../../../workspace_transfer/workspace_stream.js';
@@ -404,9 +405,14 @@ async function readTables(
 }
 
 function selectTableSql(tableName: string): string {
-  return `SELECT to_jsonb(t) AS row_payload FROM struinfo.${tableName} AS t WHERE workspace_id = $1`;
+  // The bundle owns the column list. PostgreSQL regenerates search fields on insert.
+  const columns = backupTableColumns(tableName).join(', ');
+  return `SELECT to_jsonb(payload) AS row_payload FROM
+    (SELECT ${columns} FROM struinfo.${tableName} AS t WHERE workspace_id = $1) AS payload`;
 }
 
 function insertTableSql(tableName: string): string {
-  return `INSERT INTO struinfo.${tableName} SELECT * FROM jsonb_populate_recordset(NULL::struinfo.${tableName}, $1::jsonb)`;
+  const columns = backupTableColumns(tableName).join(', ');
+  return `INSERT INTO struinfo.${tableName} (${columns})
+    SELECT ${columns} FROM jsonb_populate_recordset(NULL::struinfo.${tableName}, $1::jsonb)`;
 }

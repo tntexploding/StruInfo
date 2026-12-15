@@ -82,6 +82,12 @@ const invalid = (): never => {
   throw new M1cWorkspaceTransferError('bundle_invalid');
 };
 
+export function backupTableColumns(name: string): readonly string[] {
+  return (
+    TABLES.find(({table}) => table.name === name)?.table.columns ?? invalid()
+  );
+}
+
 class Contents {
   private index = -1;
   readonly tableCounts: Record<string, number> = {};
