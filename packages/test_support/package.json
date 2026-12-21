@@ -2,7 +2,7 @@
   "name": "@struinfo/test-support",
   "version": "0.5.4",
   "private": true,
-  "license": "MIT",
+  "license": "SEE LICENSE IN ../../LICENSE",
   "type": "module",
   "files": [
     "dist"

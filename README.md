@@ -39,6 +39,6 @@ PDF 导入需要文本层。当前运行范围为单所有者、单实例。
 - 使用：[系统助手](docs/system-assistant.md)、[联网与报告](docs/network-research-and-reports.md)、[AI 与外部 Agent](docs/agent-interface.md)。
 - 运维：[配置](docs/runtime-configuration.md)、[备份与升级](docs/production-operations.md)、[Windows 启停](docs/windows-instance-control.md)。
 - 开发：[贡献指南](CONTRIBUTING.md)、[依赖记录](docs/dependencies/README.md)。
-- 许可：[MIT](LICENSE)、[第三方声明](THIRD_PARTY_NOTICES.md)。
+- 许可：[MITNC-1.0（MIT + NO CLAUDE）](LICENSE)、[第三方声明](THIRD_PARTY_NOTICES.md)。
 
 [历史技术文档](docs/archive/README.md)已归档。

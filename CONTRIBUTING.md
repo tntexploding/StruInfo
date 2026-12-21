@@ -41,7 +41,7 @@ docker build --tag struinfo:review .
 
 ## 依赖与许可
 
-代码使用 MIT。新增或升级依赖时核对来源、锁定版本、许可证和分发要求。
+项目代码采用 [MITNC-1.0](LICENSE)。新增或升级依赖时核对来源、锁定版本、许可证和分发要求。
 同步锁文件、THIRD_PARTY_NOTICES.md、许可证材料和 SBOM。
 复制第三方代码时记录来源与修改，保留原声明。
 详表见[依赖记录](docs/dependencies/README.md)。

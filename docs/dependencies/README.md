@@ -1,6 +1,6 @@
 # Dependency inventory
 
-Package manifests and `pnpm-lock.yaml` select the installed versions. The SPDX inventory and `THIRD_PARTY_NOTICES.md` record their sources and legal material. StruInfo uses MIT; each third-party package retains its own license.
+Package manifests and `pnpm-lock.yaml` select the installed versions. The SPDX inventory and `THIRD_PARTY_NOTICES.md` record their sources and legal material. StruInfo uses [MITNC-1.0](../../LICENSE). Each third-party package retains its own license.
 
 ## Current release: v0.5.4
 
