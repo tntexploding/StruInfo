@@ -76,7 +76,10 @@ describe('PostgresInformationDocumentTagRepository', () => {
         },
       },
     ]);
-    expect(parameters).toContainEqual([WORKSPACE_ID, false]);
+    expect(parameters).toEqual([
+      [WORKSPACE_ID, false, null],
+      [WORKSPACE_ID, false, null],
+    ]);
   });
 });
 
