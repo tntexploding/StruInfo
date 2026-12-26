@@ -39,7 +39,7 @@ JOIN struinfo.resource AS r
   ON r.workspace_id = s.workspace_id AND r.resource_id = s.resource_id
 LEFT JOIN struinfo.fragment AS f
   ON f.workspace_id = s.workspace_id AND f.snapshot_id = s.snapshot_id
-WHERE s.workspace_id = $1
+WHERE s.workspace_id = $1 AND ($2::uuid[] IS NULL OR s.snapshot_id=ANY($2))
 GROUP BY
   s.workspace_id, s.snapshot_id, s.resource_id, r.resource_kind,
   r.source_key, r.canonical_uri, r.is_private, s.captured_at, s.published_at,
@@ -126,12 +126,30 @@ export class PostgresEvidenceReadRepository implements EvidenceReadRepositoryPor
 
   public async listSnapshots(
     workspaceIdInput: string,
+    snapshotIds?: readonly string[],
   ): Promise<readonly Readonly<EvidenceSnapshotSummary>[]> {
     const workspaceId = canonicalUuid(workspaceIdInput);
     const result = await this.#pool.query<Row>(LIST_EVIDENCE_SNAPSHOTS_SQL, [
       workspaceId,
+      snapshotIds ?? null,
     ]);
     return Object.freeze(result.rows.map(mapSnapshotSummary));
+  }
+
+  public async visibleSnapshotIds(
+    workspaceId: string,
+    snapshotIds: readonly string[],
+    includePrivate: boolean,
+  ) {
+    const result = await this.#pool.query<Row>(
+      `SELECT s.snapshot_id::text
+       FROM struinfo.snapshot s
+       JOIN struinfo.resource r USING (workspace_id, resource_id)
+       WHERE s.workspace_id=$1 AND s.snapshot_id=ANY($2::uuid[])
+         AND ($3::boolean OR NOT r.is_private)`,
+      [canonicalUuid(workspaceId), snapshotIds, includePrivate],
+    );
+    return new Set(result.rows.map((r) => text(r.snapshot_id)));
   }
 
   public async listSnapshotPage(

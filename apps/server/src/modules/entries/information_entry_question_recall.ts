@@ -16,21 +16,32 @@ const COMMON = new Set(
   ),
 );
 /** Weighted term recall shared by search, questions and report evidence. */
-export function lexicalQuestionScores(
+export function* lexicalQuestionScores(
   entries: readonly Readonly<CurrentInformationEntry>[],
   question: string,
   fields: readonly EntryTextSearchField[],
   vocabulary: AnnotationVocabulary,
-): ReadonlyMap<string, number> {
+): Generator<void, ReadonlyMap<string, number>> {
   const terms = [...new Set(tokenizeInformationEntryText(question))].filter(
     (term) => Array.from(term).length > 1 && !COMMON.has(term),
   );
   if (!terms.length) return new Map();
-  const indexed = entries.map((entry) => {
+  const indexed: {
+    entry: CurrentInformationEntry;
+    title: ReadonlySet<string>;
+    tags: ReadonlySet<string>;
+    body: ReadonlySet<string>;
+  }[] = [];
+  let until = performance.now() + 12;
+  for (const entry of entries) {
+    if (performance.now() >= until) {
+      yield;
+      until = performance.now() + 12;
+    }
     const content = fields.includes('original')
       ? entry.value
       : entryContent(entry);
-    return {
+    indexed.push({
       entry,
       title: new Set(
         fields.includes('title')
@@ -53,8 +64,8 @@ export function lexicalQuestionScores(
               terms,
             )
           : new Set<string>(),
-    };
-  });
+    });
+  }
   const frequency = new Map(
     terms.map((term) => [
       term,

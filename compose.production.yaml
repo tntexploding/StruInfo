@@ -24,7 +24,8 @@ services:
     restart: unless-stopped
     stop_grace_period: 30s
     environment:
-      NODE_OPTIONS: --max-old-space-size=2048
+      # Give each address time to connect before trying the next IP family.
+      NODE_OPTIONS: --max-old-space-size=2048 --network-family-autoselection-attempt-timeout=2000
       STRUIINFO_CONFIG_PATH: /run/struinfo/runtime.env
       DATABASE_URL_FILE: /run/secrets/runtime_database_url
     volumes:

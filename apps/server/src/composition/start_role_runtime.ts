@@ -20,6 +20,7 @@ import {PostgresTopicRepository} from '../platform/database/postgresql/postgres_
 import {ResponsesTopicProvider} from '../platform/ai/responses_topic_provider.js';
 import {AnnotationService} from '../application/annotation_service.js';
 import {SourceHistoryService} from '../application/source_history_service.js';
+import {resolveHistoryTask} from '../application/source_history_processing.js';
 import {SourceHistoryCheckpoint} from '../storage/source_history_checkpoint.js';
 import {
   hasIndexBudget,
@@ -28,6 +29,7 @@ import {
 import {SourceDescriptionService} from '../application/source_description_service.js';
 import {SourceSplitService} from '../application/source_split_service.js';
 import {SourceDescriptionReader} from '../platform/sources/source_description_reader.js';
+import {supplementWebBody} from '../platform/sources/policy_attachment.js';
 import {PublicSourceHistoryReader} from '../platform/sources/source_history_reader.js';
 import {McpSourceConnector} from '../platform/sources/mcp_source_connector.js';
 import {importSourceConnectorDocuments} from '../modules/subscriptions/source_connector.js';
@@ -64,6 +66,7 @@ import {
 } from '../platform/ai/aliyun_information_entry_embedding_provider.js';
 import {priceAwareFetch} from '../platform/ai/price_aware_fetch.js';
 import {LocalModelUsageJournal} from '../platform/ai/model_usage_journal.js';
+import {TagFailureStore} from '../platform/ai/tag_failure_store.js';
 import {
   INGESTION_ACTOR_ID,
   ingestionTaskKey,
@@ -111,6 +114,7 @@ import {
   ResponsesEntryAssociationProvider,
   ResponsesEntrySplitProvider,
   ResponsesEntryTagProvider,
+  ANSWER_MAXIMUM_OUTPUT_TOKENS,
   ResponsesInformationEntryQuerySynthesisProvider,
   OpenAiInformationEntryEmbeddingProvider,
 } from '../platform/ai/index.js';
@@ -282,6 +286,65 @@ export async function startRoleRuntime(
       },
     },
   );
+  // Workspace lifetime limits. A change to a limit never changes the ledger key.
+  const spendingJournal = (purpose: 'answer' | 'report') => {
+    const field = purpose === 'answer' ? 'answerLimitCny' : 'reportLimitCny';
+    const model = config.aiProposalProvider?.model ?? 'unconfigured';
+    const priced =
+      config.aiProposalProvider?.providerKey === 'deepseek-responses-v1' &&
+      model === 'deepseek-flash';
+    return new LocalModelUsageJournal(
+      config.dataRoot + '/exports',
+      config.workspaceId,
+      undefined,
+      {
+        purpose,
+        readBudget: async () => {
+          const policy = (
+            await storage.reviewPreferences.load(config.workspaceId)
+          ).aiPricePolicy;
+          const limitCny = policy?.[field] ?? 0;
+          return {
+            format: 'struinfo.ai-batch-budget.v1',
+            workspaceId: config.workspaceId,
+            batchId: purpose,
+            model,
+            limitCny,
+            paused: !priced || !limitCny,
+            offPeakOnly: false,
+            // StruInfo estimates per million tokens for deepseek-flash.
+            inputCnyPerMillion: 1,
+            cachedInputCnyPerMillion: 0.02,
+            outputCnyPerMillion: 4,
+          };
+        },
+        pause: async () => {
+          await updateReviewPreferences(
+            storage.reviewPreferences,
+            config.workspaceId,
+            (current) => {
+              const policy = current.aiPricePolicy ?? {
+                revision: 0,
+                enabled: false,
+              };
+              return {
+                next: patchReviewPreferences(current, {
+                  aiPricePolicy: {
+                    ...policy,
+                    revision: policy.revision + 1,
+                    [field]: 0,
+                  },
+                }),
+                result: undefined,
+              };
+            },
+          );
+        },
+      },
+    );
+  };
+  const answerJournal = spendingJournal('answer');
+  const reportJournal = spendingJournal('report');
   const aiPrice = new AiPriceService(
     config.workspaceId,
     storage.reviewPreferences,
@@ -291,6 +354,10 @@ export async function startRoleRuntime(
       configured: Boolean(config.dashScopeApiKey),
       budgetStatus: () => embeddingJournal.budgetStatus(),
     },
+    async () => ({
+      answer: await answerJournal.budgetStatus(),
+      report: await reportJournal.budgetStatus(),
+    }),
   );
   const usageJournal = new LocalModelUsageJournal(
     config.dataRoot + '/exports',
@@ -303,6 +370,32 @@ export async function startRoleRuntime(
   const sharedAiQueue = new AiWorkQueue(
     async () => (await aiPrice.executionSettings()).maxConcurrentRequests,
   );
+  const queryPrice = {assertAllowed: () => aiPrice.assertQueryAllowed()};
+  const answerFetch = priceAwareFetch(
+    queryPrice,
+    globalThis.fetch,
+    answerJournal,
+    sharedAiQueue,
+  );
+  const reportFetch = priceAwareFetch(
+    aiPrice,
+    globalThis.fetch,
+    reportJournal,
+    sharedAiQueue,
+  );
+  const checkAnswerBudget = async () => {
+    const b = await answerJournal.budgetStatus(
+      undefined,
+      ANSWER_MAXIMUM_OUTPUT_TOKENS,
+    );
+    if (!b?.limitCny)
+      throw new OperationError('rejected', 'answer_budget_required');
+    if (b.paused)
+      throw new OperationError('rejected', 'ai_pricing_unavailable');
+    if (b.remainingCny <= (b.minimumCny ?? 0))
+      throw new OperationError('rejected', 'answer_budget_insufficient');
+    await queryPrice.assertAllowed();
+  };
   const batchFetch = priceAwareFetch(
     aiPrice,
     globalThis.fetch,
@@ -342,6 +435,7 @@ export async function startRoleRuntime(
       storage.reviewPreferences,
       repositories.informationEntries,
     );
+  const tagFailures = new TagFailureStore(config.workspaceId, logger);
   const aiTagProposals =
     config.aiProposalProvider === undefined
       ? undefined
@@ -353,6 +447,7 @@ export async function startRoleRuntime(
             config.aiProposalProvider,
             modelFetch,
             annotationVocabulary,
+            tagFailures.record,
           ),
         });
   const aiAssociationProposals =
@@ -446,7 +541,7 @@ export async function startRoleRuntime(
             config.dashScopeApiKey,
             embeddingSettings,
             priceAwareFetch(
-              aiPrice,
+              queryPrice,
               globalThis.fetch,
               embeddingJournal,
               sharedAiQueue,
@@ -469,9 +564,10 @@ export async function startRoleRuntime(
           entries: knowledgeEntries,
           associations: repositories.informationEntryAssociations,
           retrieval: informationEntryRetrieval,
+          checkAnswerBudget,
           provider: new ResponsesInformationEntryQuerySynthesisProvider(
             config.aiProposalProvider,
-            modelFetch,
+            answerFetch,
           ),
         });
   const entryTranslations = new EntryTranslationService({
@@ -504,7 +600,7 @@ export async function startRoleRuntime(
         client,
         capture,
         origin,
-        reception ? {reception} : {},
+        reception ? {reception, newsBlobs: storage.blobStore} : {},
       ),
     );
   const intelligence = config.aiProposalProvider
@@ -558,6 +654,8 @@ export async function startRoleRuntime(
         subscriptionId: snapshotId,
         configuration: {pageUrl, additionalPaths: []},
       }),
+    supplementBody: (doc, snapshotId) =>
+      supplementWebBody(intakeWeb, doc, snapshotId),
     ...(intelligence ? {provider: intelligence} : {}),
   });
   const publication = new DocumentPublicationService(
@@ -643,16 +741,13 @@ export async function startRoleRuntime(
       : {}),
   });
   const reports = new ReportService({
-    withBudget: (batchId, call) =>
-      modelUsageScope.run(
-        {
-          batchId,
-          record: async () => {
-            /* Costs remain in the shared durable journal. */
-          },
-        },
-        call,
-      ),
+    checkBudget: async () => {
+      const budget = await reportJournal.budgetStatus();
+      if (!budget?.limitCny || budget.remainingCny <= 0)
+        throw new OperationError('rejected', 'report_budget_required');
+      if (budget.paused)
+        throw new OperationError('rejected', 'ai_pricing_unavailable');
+    },
     filterEntries: async (request, entries) => {
       const confirmed = request.cutoff
         ? await documentPublications.confirmationTimes()
@@ -697,7 +792,7 @@ export async function startRoleRuntime(
       ? {
           provider: new ResponsesReportProvider(
             config.aiProposalProvider,
-            modelFetch,
+            reportFetch,
           ),
         }
       : {}),
@@ -710,19 +805,24 @@ export async function startRoleRuntime(
     workspaceId: config.workspaceId,
     repository: researchRepository,
     reports,
-    eventEntries: async () => {
-      const [entries, times] = await Promise.all([
-        knowledgeEntries.loadCurrentEntries(config.workspaceId, false),
-        documentPublications.confirmationTimes(),
-      ]);
-      return entries.map((e) => ({
-        ...e,
-        capturedAt: times.get(e.snapshotId) ?? e.capturedAt,
-      }));
-    },
-    entries: () =>
-      knowledgeEntries.loadCurrentEntries(config.workspaceId, false),
-    budgetStatus: () => usageJournal.budgetStatus(),
+    eventEntries: async (confirmedSince) =>
+      (
+        await documentPublications.loadPublished(
+          config.workspaceId,
+          false,
+          undefined,
+          {literals: [], confirmedSince},
+        )
+      ).entries,
+    entries: (ids) =>
+      ids && knowledgeEntries.loadCurrentEntriesByIds
+        ? knowledgeEntries.loadCurrentEntriesByIds(
+            config.workspaceId,
+            false,
+            ids,
+          )
+        : knowledgeEntries.loadCurrentEntries(config.workspaceId, false),
+    budgetStatus: () => reportJournal.budgetStatus(),
   });
   const agentTasks = new AgentTaskService(
     config.workspaceId,
@@ -798,12 +898,14 @@ export async function startRoleRuntime(
     evidence: repositories.evidence,
     evidenceForSubscription: (subscriptionId, reception) =>
       captureRepository({kind: 'subscription', subscriptionId}, reception),
-    latestHistorySnapshot: async (sourceId, uri) => {
+    latestSourceSnapshot: async (sourceId, uri, gitDirectory) => {
       const [receipt] = await documentIntakeRepository.publicSourceReceipts(
         [sourceId],
         uri,
+        false,
+        gitDirectory,
       );
-      return receipt?.channel === 'history' ? receipt.snapshotId : undefined;
+      return receipt;
     },
     pendingCounts: () => ingestionRepository.pendingSourceCounts(),
     evidenceRead: repositories.evidenceRead,
@@ -1047,7 +1149,9 @@ export async function startRoleRuntime(
     workspaceId: config.workspaceId,
     repository: researchRepository,
     queue: sharedAiQueue,
-    checkAllowed: () => aiPrice.assertAllowed(),
+    checkAllowed: queryPrice.assertAllowed,
+    withImmediateAnswer: (run) => aiPrice.withImmediateAnswer(run),
+    checkAnswerBudget,
     visibleEntryIds: async (ids) =>
       new Set(
         (
@@ -1063,7 +1167,7 @@ export async function startRoleRuntime(
       ? {
           answer: new ResponsesInformationEntryQuerySynthesisProvider(
             config.aiProposalProvider,
-            modelFetch,
+            answerFetch,
           ),
         }
       : {}),
@@ -1187,7 +1291,7 @@ export async function startRoleRuntime(
         await Promise.all(
           refs.map(async ({id, taskId}) => {
             const value = (await documentIntakeRepository.read(id))?.value;
-            const task = taskId
+            const original = taskId
               ? await agentTaskRepository.read(config.workspaceId, taskId)
               : jobs.find(
                   (j) =>
@@ -1195,9 +1299,15 @@ export async function startRoleRuntime(
                     j.request.snapshotId === id &&
                     !j.state.supersededBy,
                 );
+            const task = original?.state.supersededBy
+              ? await resolveHistoryTask(original, (nextId) =>
+                  agentTaskRepository.read(config.workspaceId, nextId),
+                )
+              : original;
             return [
               id,
               {
+                taskId: task?.taskId,
                 receipt: value?.receipt,
                 decision: value?.decision,
                 publishedEntries:
@@ -1388,8 +1498,9 @@ export async function startRoleRuntime(
           }),
         }
       : undefined;
-  starters.push(() =>
-    Promise.resolve({
+  starters.push(async () => {
+    await tagFailures.cleanup();
+    return {
       name: 'agent-tasks',
       stopAccepting: () => {
         assistantHttp?.service.stop();
@@ -1406,11 +1517,9 @@ export async function startRoleRuntime(
           assistantHttp?.service.settle(),
         ]);
       },
-      close: () => {
-        return Promise.resolve();
-      },
-    }),
-  );
+      close: () => tagFailures.close(),
+    };
+  });
   starters.push(() =>
     listenerFactory.start({
       health,

@@ -139,10 +139,9 @@ function readSource(s) {
   };
 }
 export async function load() {
-  const [result, status, intake] = await Promise.all([
+  const [result, status] = await Promise.all([
     request('source-subscriptions'),
-    ingestion('ingestion_status'),
-    ingestion('intake_status'),
+    ingestion('ingestion_status', {view: 'policy'}),
   ]);
   sourceRevision = result.revision;
   connectors.splice(
@@ -161,11 +160,7 @@ export async function load() {
       initial: s.label.slice(0, 2),
       kind: Object.keys(typeNames).find((k) => typeNames[k] === s.kind),
       connector: s.kind,
-      count: intake.records.filter(
-        (r) =>
-          r.value.receipt === 'pending' &&
-          r.value.captureOrigin?.subscriptionId === s.subscriptionId,
-      ).length,
+      count: s.receivingStatus?.pendingCount ?? 0,
       enabled: s.enabled,
     })),
   );

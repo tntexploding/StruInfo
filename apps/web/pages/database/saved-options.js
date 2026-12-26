@@ -1,3 +1,4 @@
+import {pageContext} from '../../runtime/route.js';
 import {selection} from './results.js';
 import {request, ingestion, attempt} from './api.js';
 import {
@@ -10,7 +11,7 @@ import {
   field,
 } from './sample-ui.js';
 
-export async function initSavedQueries({read, apply, snapshotIds}) {
+export function initSavedQueries({read, apply, snapshotIds}) {
   let records = [],
     revision = 0,
     editing;
@@ -189,7 +190,7 @@ export async function initSavedQueries({read, apply, snapshotIds}) {
         choose();
         name.oninput = () => name.setCustomValidity('');
         void attempt(async () => {
-          const response = await ingestion('topics_list');
+          const response = await ingestion('topics_list', {view: 'options'});
           if (!root.contains(topics)) return;
           topics.replaceChildren(
             new Option('不限主题', ''),
@@ -264,10 +265,17 @@ export async function initSavedQueries({read, apply, snapshotIds}) {
     }
     form(editing, query);
   };
-  await attempt(async () => {
-    const r = await request('entries/saved-queries');
-    records = r.savedQueries.views;
-    revision = r.savedQueries.revision;
-  }, toast);
-  render();
+  let loaded = false;
+  pageContext('database').onStart(() => {
+    if (loaded) return;
+    void attempt(async () => {
+      const r = await request('entries/saved-queries');
+      if (r.savedQueries.revision >= revision) {
+        records = r.savedQueries.views;
+        revision = r.savedQueries.revision;
+        render();
+      }
+      loaded = true;
+    }, toast);
+  });
 }

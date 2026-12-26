@@ -31,7 +31,7 @@ WORKDIR /opt/struinfo/apps/server
 
 LABEL org.opencontainers.image.title="StruInfo" \
   org.opencontainers.image.version="${STRUIINFO_VERSION}" \
-  org.opencontainers.image.licenses="MIT" \
+  org.opencontainers.image.licenses="LicenseRef-MITNC-1.0" \
   org.opencontainers.image.source="https://github.com/tntexploding/StruInfo"
 
 # Build tools stay in the glibc build stage. The runtime uses only JavaScript

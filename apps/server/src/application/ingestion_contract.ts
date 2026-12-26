@@ -85,6 +85,7 @@ export function ingestionTaskKey(snapshotId: string) {
 }
 export const ingestionStatusQuerySchema = z
   .object({
+    view: z.enum(['policy', 'overview']).optional(),
     limit: z.number().int().min(1).max(100).default(50),
     status: z
       .enum([

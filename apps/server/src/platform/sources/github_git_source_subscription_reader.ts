@@ -8,10 +8,12 @@ import {
 } from '../../modules/subscriptions/index.js';
 import {
   MAX_SOURCE_CONNECTOR_DOCUMENTS,
+  SourceConnectorError,
   type SourceConnectorDocument,
   type SourceConnectorReadResult,
 } from '../../modules/subscriptions/source_connector.js';
 import type {ReviewGitSourceSubscription} from '../../storage/review_preferences_store.js';
+import {checkSourceAccess} from './source_access.js';
 
 const SHA1 = /^[0-9a-f]{40}$/u;
 const MAX_SOURCE_BYTES = 1024 * 1024;
@@ -183,7 +185,7 @@ export class GithubGitSourceSubscriptionReader implements GitSourceSubscriptionR
     const target = commit;
     const documents = new Array<SourceConnectorDocument>(batch.length);
     let next = 0;
-    // Read a small number in parallel. GitHub API is used only for commit/tree metadata.
+    // Keep the tree's exact blob as the fallback for a broken raw download.
     const workers = await Promise.allSettled(
       Array.from({length: Math.min(4, batch.length)}, async () => {
         while (next < batch.length) {
@@ -194,6 +196,7 @@ export class GithubGitSourceSubscriptionReader implements GitSourceSubscriptionR
           const bytes = await this.#readBytes(
             `https://raw.githubusercontent.com/${repository}/${target}/${path}`,
             MAX_SOURCE_BYTES,
+            `https://api.github.com/repos/${repository}/git/blobs/${file.sha}`,
           );
           if (bytes.byteLength !== file.size)
             throw new SourceSubscriptionReaderError('source_invalid');
@@ -291,7 +294,11 @@ export class GithubGitSourceSubscriptionReader implements GitSourceSubscriptionR
     }
   }
 
-  async #readBytes(url: string, maximum: number): Promise<Uint8Array> {
+  async #readBytes(
+    url: string,
+    maximum: number,
+    blobFallback?: string,
+  ): Promise<Uint8Array> {
     const controller = new AbortController();
     const timer = globalThis.setTimeout(() => {
       controller.abort();
@@ -302,7 +309,9 @@ export class GithubGitSourceSubscriptionReader implements GitSourceSubscriptionR
         redirect: 'error',
         signal: controller.signal,
         headers: Object.freeze({
-          Accept: 'application/vnd.github+json',
+          Accept: url.includes('/git/blobs/')
+            ? 'application/vnd.github.raw+json'
+            : 'application/vnd.github+json',
           'User-Agent': 'StruInfo-local/1',
           'X-GitHub-Api-Version': '2022-11-28',
         }),
@@ -310,6 +319,7 @@ export class GithubGitSourceSubscriptionReader implements GitSourceSubscriptionR
       if (response.status === 404) {
         throw new SourceSubscriptionReaderError('source_not_found');
       }
+      await checkSourceAccess(response);
       if (!response.ok) {
         throw new SourceSubscriptionReaderError('source_unavailable');
       }
@@ -335,6 +345,26 @@ export class GithubGitSourceSubscriptionReader implements GitSourceSubscriptionR
       return Uint8Array.from(Buffer.concat(chunks));
     } catch (error) {
       if (error instanceof SourceSubscriptionReaderError) throw error;
+      if (error instanceof SourceConnectorError) {
+        if (error.code === 'connector_human_verification')
+          throw new SourceSubscriptionReaderError('source_human_verification');
+        throw new SourceSubscriptionReaderError('source_unavailable');
+      }
+      const cause = error instanceof TypeError ? error.cause : undefined;
+      if (
+        blobFallback &&
+        (controller.signal.aborted ||
+          (isRecord(cause) &&
+            typeof cause.code === 'string' &&
+            [
+              'ECONNRESET',
+              'ETIMEDOUT',
+              'UND_ERR_SOCKET',
+              'UND_ERR_CONNECT_TIMEOUT',
+            ].includes(cause.code)))
+      ) {
+        return await this.#readBytes(blobFallback, maximum);
+      }
       throw new SourceSubscriptionReaderError('source_unavailable');
     } finally {
       globalThis.clearTimeout(timer);

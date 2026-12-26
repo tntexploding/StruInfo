@@ -18,8 +18,14 @@ import {
 } from '../modules/processing/ai_entry_batch.js';
 import {MAXIMUM_AI_SPLIT_ENTRIES} from '../modules/processing/ai_split_proposal.js';
 import type {DocumentIntakeService} from './document_intake_service.js';
-import type {DocumentIntelligenceProvider} from './document_intake_contract.js';
-import {intakeTargetSnapshot} from './document_intake_contract.js';
+import type {
+  DocumentIntelligenceProvider,
+  IntakeRecheck,
+} from './document_intake_contract.js';
+import {
+  intakeTargetSnapshot,
+  isNewsReceipt,
+} from './document_intake_contract.js';
 import type {RecallAlias} from './relation_candidate_recall.js';
 import type {BlobStore} from '../storage/blob_store.js';
 import {AiSplitProposalService} from '../modules/processing/ai_split_proposal_service.js';
@@ -78,15 +84,13 @@ export interface AgentTaskActionsDependencies {
 }
 export class AgentTaskActions {
   public constructor(private readonly deps: AgentTaskActionsDependencies) {}
-  public async isNews(snapshotId: string) {
-    return (
-      (await this.deps.intake?.record(snapshotId))?.value.reception?.strategy
-        ?.contentMode === 'news'
-    );
+  private async requireArticle(snapshotId: string) {
+    const record = await this.deps.intake?.record(snapshotId);
+    if (isNewsReceipt(record?.value))
+      throw new OperationError('rejected', 'news_article_processing_disabled');
+    return record;
   }
   public async freezeSourceSplit(request: AgentTaskRequest) {
-    if ('snapshotId' in request && (await this.isNews(request.snapshotId)))
-      return undefined;
     return request.kind === 'document' || request.kind === 'split'
       ? this.deps.sourceSplit?.freeze(request.snapshotId)
       : undefined;
@@ -112,11 +116,14 @@ export class AgentTaskActions {
     const request = task.request;
     if (request.kind !== 'document')
       throw new OperationError('rejected', 'task_state_incomplete');
-    const recipe = requireOperationValue(
-      task.state.sourceSplit?.recipes.find(
-        (r) => r.recipeId === step.sourceSplit?.recipeId,
-      ),
-    );
+    const recipe =
+      step.sourceSplit?.reason === 'intake_sections'
+        ? 'intake_sections'
+        : requireOperationValue(
+            task.state.sourceSplit?.recipes.find(
+              (r) => r.recipeId === step.sourceSplit?.recipeId,
+            ),
+          );
     const service = requireOperationValue(this.deps.sourceSplit);
     // Only preparation may fall back. A failed write must never start another split.
     const progress = {prepared: false};
@@ -141,6 +148,7 @@ export class AgentTaskActions {
     } catch (error) {
       if (
         progress.prepared ||
+        recipe === 'intake_sections' ||
         recipe.scope.kind === 'document' ||
         !(error instanceof OperationError) ||
         ![
@@ -199,18 +207,9 @@ export class AgentTaskActions {
       return;
     }
     if (request.kind === 'document' || request.kind === 'split') {
-      const news = await this.isNews(request.snapshotId);
-      if (
-        news &&
-        (request.kind === 'split' || request.reprocess || !request.intake)
-      )
-        throw new OperationError(
-          'rejected',
-          'news_article_processing_disabled',
-        );
+      const record = await this.requireArticle(request.snapshotId);
       if (
         request.kind === 'document' &&
-        !news &&
         (!this.deps.tags || (!request.reprocess && !this.deps.split))
       )
         throw new OperationError('rejected', 'ai_not_configured');
@@ -225,7 +224,6 @@ export class AgentTaskActions {
           'forbidden',
           'private_model_transfer_forbidden',
         );
-      const record = await this.deps.intake?.record(request.snapshotId);
       const receipt = record?.value.receipt;
       if (
         request.kind === 'document' &&
@@ -255,11 +253,7 @@ export class AgentTaskActions {
         throw new OperationError('conflict', 'snapshot_already_materialized');
     } else {
       const entry = await this.entry(request.entryId);
-      if (await this.isNews(entry.snapshotId))
-        throw new OperationError(
-          'rejected',
-          'news_article_processing_disabled',
-        );
+      await this.requireArticle(entry.snapshotId);
       if (entry.revision !== request.expectedRevision)
         throw new OperationError('conflict', 'stale_entry_revision');
       if (
@@ -293,6 +287,7 @@ export class AgentTaskActions {
         if (request.entryId === request.relatedEntryId)
           throw new OperationError('invalid_input', 'invalid_relation_pair');
         const related = await this.entry(request.relatedEntryId);
+        await this.requireArticle(related.snapshotId);
         if (
           related.revision !== request.expectedRelatedRevision ||
           (await this.overrideRevision(
@@ -309,6 +304,8 @@ export class AgentTaskActions {
       const record = await requireOperationValue(this.deps.intake).record(
         task.request.snapshotId,
       );
+      if (isNewsReceipt(record?.value))
+        return 'news_article_processing_disabled';
       if (
         record?.value.receipt === 'accepted' &&
         record.value.receiptTaskId === task.taskId
@@ -360,17 +357,26 @@ export class AgentTaskActions {
       task.request.intake,
     );
   }
-  public async reviewIntake(task: AgentTask) {
+  public async reviewIntake(task: AgentTask, recheck?: IntakeRecheck) {
     if (
       (task.request.kind !== 'document' && task.request.kind !== 'intake') ||
       !task.request.intake
     )
       throw new OperationError('rejected', 'task_state_incomplete');
+    const failure = task.state.lastModelFailure;
+    const truncatedAttempts =
+      failure?.stage === 'intake' &&
+      failure.code === 'ai_provider_incomplete_response'
+        ? task.state.steps.find((s) => s.kind === 'intake' && !s.complete)
+            ?.attempt
+        : undefined;
     const record = await requireOperationValue(this.deps.intake).review(
       task.request.snapshotId,
       task.request.intake,
       task.request.kind === 'intake' ||
         (await this.requiresReceiptAcceptance(task.request)),
+      recheck,
+      truncatedAttempts,
     );
     return record?.version;
   }
@@ -498,13 +504,6 @@ export class AgentTaskActions {
     const entries = new Map(
       (await this.entries()).map((entry) => [entry.entryId, entry]),
     );
-    const lastFailure = task.state.lastModelFailure;
-    if (
-      first.attempt > 0 &&
-      lastFailure?.stage === 'tags' &&
-      lastFailure.code === 'ai_provider_invalid_response'
-    )
-      return [first];
     const maximum = entryBatchSizeForAttempt(first.attempt);
     for (const step of task.state.steps) {
       if (
@@ -514,7 +513,23 @@ export class AgentTaskActions {
         step.attempt >= 3
       )
         continue;
-      if ((await this.loadRun(step))?.proposals.length) continue;
+      const run = await this.loadRun(step);
+      if (run?.proposals.length) continue;
+      // Broken JSON affects the entire reply. Retry a smaller batch. An
+      // individual validation error needs that row's own correction prompt.
+      if (step.attempt > 0) {
+        const last = task.state.lastModelFailure;
+        const individual = run
+          ? run.errorCode === 'ai_provider_invalid_response' &&
+            !run.currentStep?.startsWith('标签校验失败：response_json:')
+          : last?.stage === 'tags' &&
+            last.code === 'ai_provider_invalid_response' &&
+            !last.detail?.startsWith('response_json:');
+        if (individual) {
+          if (step.targetId === first.targetId) return [first];
+          continue;
+        }
+      }
       const entry = entries.get(step.targetId);
       if (!entry)
         throw new OperationError('not_found', 'public_entry_not_found');
@@ -655,7 +670,12 @@ export class AgentTaskActions {
       ).loadRun(this.deps.workspaceId, step.runId),
     );
   }
-  public async generate(task: AgentTask, step: AgentTaskStep, key: string) {
+  public async generate(
+    task: AgentTask,
+    step: AgentTaskStep,
+    key: string,
+    tagRetryDetail?: string,
+  ) {
     const services = this.services(task);
     if (step.kind === 'split') {
       const recipe =
@@ -671,7 +691,16 @@ export class AgentTaskActions {
           ...(task.request.kind === 'document'
             ? {maxEntriesPerDocument: task.request.maxEntries}
             : {}),
-          split: [profile?.split, recipe?.method].filter(Boolean).join('\n'),
+          split: [
+            profile?.split,
+            recipe?.method,
+            step.sourceSplit?.reviewStructure &&
+              'The intake review suggested ' +
+                step.sourceSplit.reviewStructure +
+                '. Verify against the supplied source. Distinguish independent stories from steps of one procedure or a reference list.',
+          ]
+            .filter(Boolean)
+            .join('\n'),
         },
         async () =>
           (
@@ -688,7 +717,11 @@ export class AgentTaskActions {
       throw new OperationError('conflict', 'stale_entry_revision');
     if (step.kind === 'tags')
       return (
-        await requireOperationValue(services.tags).start(step.targetId, key)
+        await requireOperationValue(services.tags).start(
+          step.targetId,
+          key,
+          tagRetryDetail,
+        )
       ).run;
     const related = await this.entry(
       requireOperationValue(step.relatedEntryId),

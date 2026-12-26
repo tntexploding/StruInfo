@@ -5,6 +5,7 @@ import {isIP} from 'node:net';
 import {XMLParser, XMLValidator} from 'fast-xml-parser';
 import {parseFragment, type DefaultTreeAdapterTypes} from 'parse5';
 import {readSourceResponse} from './source_redirect.js';
+import {checkSourceAccess} from './source_access.js';
 
 import {projectStructuredDocument} from '../../modules/evidence/index.js';
 import {
@@ -117,6 +118,7 @@ export class RssAtomSourceConnector implements SourceConnectorPort {
         cursor: encodeCursor(previousCursor),
       });
     }
+    await checkSourceAccess(response);
     if (!response.ok) {
       throw new SourceConnectorError('connector_unavailable');
     }

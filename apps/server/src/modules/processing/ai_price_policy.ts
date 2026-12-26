@@ -33,6 +33,8 @@ export const aiPricePolicySchema = z
     assistantPriceRestricted: z.boolean().optional(),
     maxConcurrentRequests: z.number().int().min(1).max(4).optional(),
     automaticRetryLimit: z.number().int().min(0).max(2).optional(),
+    answerLimitCny: z.number().nonnegative().max(10000).optional(),
+    reportLimitCny: z.number().nonnegative().max(10000).optional(),
     embedding: embeddingSettingsSchema.optional(),
   })
   .strict();

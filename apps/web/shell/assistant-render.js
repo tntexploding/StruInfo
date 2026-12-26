@@ -31,6 +31,7 @@ export const stateName = (state) =>
     queued: '排队',
     ready: '已生成',
     reviewed: '已审阅',
+    published: '已发布',
     paused: '已暂停',
     generating: '生成中',
     'waiting-window': '等待价格时段',
@@ -77,7 +78,7 @@ function taskView(result, operation) {
           'report',
           '打开报告',
           'secondary-action',
-          `data-report="${e(id)}"`,
+          `data-report="${e(id)}"${t.publishedVersion ? ` data-publication="${e(t.publishedVersion)}"` : ''}`,
         )
       : doc
         ? `<a class="secondary-action" href="#/reading?doc=${encodeURIComponent(doc)}">查看文档</a>`
@@ -109,7 +110,7 @@ function taskView(result, operation) {
       attrs + ' data-control="cancel"',
     );
   }
-  return `<div class="task-card" data-state="${e(status)}"><div class="task-state">${icon(status === 'failed' ? 'alert' : ['completed', 'ready', 'reviewed'].includes(status) ? 'check' : 'clock')}<span>${e(stateName(status))}</span><small>${isReport ? '报告任务' : '文档任务'}</small></div><h3>${e(title)}</h3>${detail ? `<p>${e(typeof detail === 'string' ? detail : JSON.stringify(detail))}</p>` : ''}${['running', 'generating'].includes(status) ? '<progress aria-label="正在处理"></progress>' : ''}<div class="operation-actions">${controls}</div></div>`;
+  return `<div class="task-card" data-state="${e(status)}"><div class="task-state">${icon(status === 'failed' ? 'alert' : ['completed', 'ready', 'reviewed', 'published'].includes(status) ? 'check' : 'clock')}<span>${e(stateName(status))}</span><small>${isReport ? '报告任务' : '文档任务'}</small></div><h3>${e(title)}</h3>${detail ? `<p>${e(typeof detail === 'string' ? detail : JSON.stringify(detail))}</p>` : ''}${['running', 'generating'].includes(status) ? '<progress aria-label="正在处理"></progress>' : ''}<div class="operation-actions">${controls}</div></div>`;
 }
 
 function resultView(event) {

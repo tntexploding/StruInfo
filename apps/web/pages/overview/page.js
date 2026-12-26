@@ -15,6 +15,7 @@ import {
   failure,
 } from './api.js';
 import {titleOf} from '../../runtime/documents.js';
+import {showPublication} from '../../shared/report-reader.js';
 const page = pageContext('overview');
 export async function mount() {
   const $ = (s, r = page.root) => r.querySelector(s),
@@ -27,8 +28,8 @@ export async function mount() {
     pending = [],
     animation,
     polling = false,
+    refreshRequested = false,
     inventoryAt = 0,
-    splitQualityAt = 0,
     taskSignature = '';
   const state = {stage: 0, running: false};
   const readCache = {};
@@ -90,9 +91,11 @@ export async function mount() {
     review: '待核对',
   };
   const taskState = (t) =>
-    t.runtimeStatus === 'running' || t.state?.status === 'generating'
-      ? 'running'
-      : t.state?.status || t.status || 'waiting';
+    t.runtimeStatus === 'interrupted'
+      ? 'paused'
+      : t.runtimeStatus === 'running' || t.state?.status === 'generating'
+        ? 'running'
+        : t.state?.status || t.status || 'waiting';
   const terminal = (t) =>
     ['completed', 'succeeded', 'cancelled', 'ready', 'reviewed'].includes(
       taskState(t),
@@ -128,7 +131,7 @@ export async function mount() {
       (el) => ($('strong', el).textContent = counts[el.dataset.stat] ?? '—'),
     );
   }
-  function notices() {
+  function notices(records = data?.pipeline.notices || []) {
     if (!data) return [];
     const items = [];
     const {policy, budget, summary, items: intakeTasks} = data.ingestion;
@@ -219,7 +222,7 @@ export async function mount() {
         tone: 'warn',
       });
     }
-    for (const n of data.pipeline.notices || []) {
+    for (const n of records) {
       if (!n.value.read)
         items.push({
           id: 'notice:' + n.id,
@@ -281,15 +284,19 @@ export async function mount() {
       ? '未配置'
       : data.price.policy.operationsAllowed === false
         ? '已停止'
-        : state.running
-          ? '处理中'
-          : '待机';
+        : data.price.policy.backgroundPaused
+          ? '已暂停'
+          : state.running
+            ? '处理中'
+            : '待机';
     $('#ai-control').innerHTML =
       icon(data.price.policy.operationsAllowed === false ? 'play' : 'pause') +
       (data.price.policy.operationsAllowed === false ? '允许 AI' : '停止 AI');
     $('#ai-control').disabled = false;
+    const paused = list.filter((t) => taskState(t) === 'paused').length;
     $('#queue-summary').textContent =
-      `运行 ${list.filter((t) => taskState(t) === 'running').length} / ${data.price.policy.maxConcurrentRequests ?? 1} · 等待 ${list.filter((t) => !['running', 'failed'].includes(taskState(t))).length}`;
+      `运行 ${list.filter((t) => taskState(t) === 'running').length} / ${data.price.policy.maxConcurrentRequests ?? 1} · 等待 ${list.filter((t) => !['running', 'failed', 'paused'].includes(taskState(t))).length}` +
+      (paused ? ` · 暂停 ${paused}` : '');
     $('#task-list').innerHTML = list.length
       ? list.slice(0, 6).map(taskRow).join('')
       : '<div class="list-empty"><strong>暂无处理任务</strong></div>';
@@ -304,15 +311,140 @@ export async function mount() {
         .join('') ||
       '<div class="list-empty"><strong>暂无新消息</strong></div>';
   }
+  function present() {
+    const {
+      jobs,
+      pricing,
+      reportList,
+      topicList,
+      policy,
+      quality,
+      splitQuality,
+      pipeline,
+    } = Object.fromEntries(
+      Object.entries(readCache).map(([k, v]) => [k, v.value]),
+    );
+    const summary = readCache.summary.value;
+    const snapshots = summary.recentDocuments;
+    const topicJobs = topicList.jobs.map((t) => ({
+      ...t,
+      taskId: 'topic:' + t.id,
+      kind: 'topic',
+      title: t.entries.map((e) => e.title).join('、') || '主题归组',
+      state: {
+        status: t.status,
+        phase: 'relations',
+        errorCode: t.errorCode,
+        steps: [],
+      },
+    }));
+    const reportJobs = reportList.reports.map((t) => ({
+      ...t,
+      taskId: 'report:' + t.reportId,
+      kind: 'report',
+      state: {status: t.status, phase: 'report', steps: []},
+    }));
+    data = {
+      snapshots: snapshots.filter((s) => !s.isPrivate),
+      summary,
+      tasks: [...jobs, ...topicJobs, ...reportJobs],
+      price: pricing,
+      reports: reportList.reports,
+      topics: topicList,
+      ingestion: policy,
+      quality,
+      splitQuality,
+      pipeline,
+    };
+    const metrics = {
+      documents: summary.documents,
+      entries: summary.entries,
+      tags: summary.tags,
+      relations: topicList.relationCount,
+      reports: data.reports.filter((r) =>
+        ['ready', 'reviewed'].includes(r.status),
+      ).length,
+    };
+    for (const [key, value] of Object.entries(metrics)) {
+      if (
+        value === undefined ||
+        ((key === 'relations' || key === 'reports') &&
+          readCache[key === 'relations' ? 'topicList' : 'reportList'].at === 0)
+      )
+        continue;
+      const delta = value - (observed?.[key] ?? value);
+      if (observed && delta > 0) {
+        pending.push({
+          key,
+          value,
+          amount: delta,
+          stage:
+            key === 'documents'
+              ? 0
+              : key === 'entries'
+                ? 2
+                : key === 'tags'
+                  ? 3
+                  : key === 'relations'
+                    ? 4
+                    : 5,
+        });
+      } else if (!pending.some((c) => c.key === key) && animation?.key !== key)
+        counts[key] = value;
+    }
+    observed = {...metrics};
+    if (!readCache.topicList.at) delete observed.relations;
+    if (!readCache.reportList.at) delete observed.reports;
+    render();
+    for (const issue of readFailures) {
+      const item = document.createElement('div');
+      item.className = 'notice-item';
+      item.dataset.tone = 'bad';
+      item.innerHTML =
+        icon('alert') +
+        '<div><p>' +
+        e(issue.label) +
+        '读取失败</p><small>' +
+        e(
+          issue.last
+            ? '显示 ' + new Date(issue.last).toLocaleTimeString() + ' 的结果'
+            : failure(issue.error),
+        ) +
+        '</small></div><button data-retry>重新读取</button>';
+      $('#message-list').prepend(item);
+    }
+    if (
+      readFailures.some((r) => ['jobs', 'pricing', 'policy'].includes(r.key))
+    ) {
+      $('#ai-state').textContent = '状态读取失败';
+      $('#ai-control').disabled = true;
+      $('#flow-status').textContent = '部分状态未更新';
+    }
+    $('#message-count').textContent =
+      notices().length + readFailures.length + ' 条';
+    $('#statistics-note').textContent = readFailures.some(
+      (r) => r.key === 'summary',
+    )
+      ? '统计未更新'
+      : '当前工作区';
+    nextAnimation();
+  }
+
   async function refresh() {
-    if (polling || document.hidden) return;
+    if (document.hidden || !page.active) return;
+    if (polling) {
+      refreshRequested = true;
+      return;
+    }
+    refreshRequested = false;
     polling = true;
+    const signal = page.signal;
     try {
-      const reads = [
+      const primary = [
         [
           'jobs',
           '文档任务',
-          () => tasks('tasks_list', {prioritizeActive: true}),
+          () => tasks('tasks_list', {prioritizeActive: true, view: 'overview'}),
           [],
         ],
         [
@@ -322,6 +454,14 @@ export async function mount() {
           {policy: {operationsAllowed: false}},
         ],
         [
+          'policy',
+          '自动处理',
+          () => ingestion('ingestion_status', {view: 'overview'}),
+          {modelConfigured: false},
+        ],
+      ];
+      const secondary = [
+        [
           'reportList',
           '报告任务',
           () => reports('reports_list', {prioritizeActive: true}),
@@ -330,214 +470,79 @@ export async function mount() {
         [
           'topicList',
           '主题与联系',
-          () => ingestion('topics_list'),
-          {topics: [], jobs: []},
+          () => ingestion('topics_list', {view: 'overview'}),
+          {jobs: []},
         ],
-        [
-          'policy',
-          '自动处理',
-          () => ingestion('ingestion_status'),
-          {modelConfigured: false},
-        ],
+      ];
+      const alerts = [
         [
           'quality',
           '来源质量',
-          () => ingestion('source_quality_status'),
+          () => ingestion('source_quality_status', {alertsOnly: true}),
           {sources: []},
+          60000,
         ],
         [
           'splitQuality',
           '模板匹配',
-          () =>
-            Date.now() - splitQualityAt < 60000
-              ? readCache.splitQuality.value
-              : ingestion('split_source_status').then((value) => {
-                  splitQualityAt = Date.now();
-                  return value;
-                }),
+          () => ingestion('split_source_status'),
           {sources: []},
+          60000,
         ],
         [
           'pipeline',
           '报告消息',
-          () => research('report_pipeline_status'),
+          () =>
+            research('report_pipeline_status', {
+              unreadOnly: true,
+              summaryOnly: true,
+            }),
           {notices: []},
+          30000,
         ],
       ];
-      const responses = await Promise.allSettled(
-        reads.map(async ([key, label, read]) => ({
-          key,
-          label,
-          value: await read(),
-        })),
-      );
-      if (!page.active) return;
-      readFailures = [];
-      responses.forEach((response, i) => {
-        const [key, label, , fallback] = reads[i];
-        if (response.status === 'fulfilled')
-          readCache[key] = {value: response.value.value, at: Date.now()};
-        else
-          readFailures.push({
-            key,
-            label,
-            error: response.reason,
-            last: readCache[key]?.at,
-          });
-        if (!readCache[key]) readCache[key] = {value: fallback, at: 0};
-      });
-      const {
-        jobs,
-        pricing,
-        reportList,
-        topicList,
-        policy,
-        quality,
-        splitQuality,
-        pipeline,
-      } = Object.fromEntries(
-        Object.entries(readCache).map(([k, v]) => [k, v.value]),
-      );
-      const signature = JSON.stringify([
-        jobs.map((t) => [t.taskId, t.version]),
-        topicList.jobs.map((t) => [t.id, t.version]),
-        reportList.reports.map((t) => [t.reportId, t.version]),
-      ]);
-      const reload =
-        !data ||
-        Date.now() - inventoryAt > 60000 ||
-        signature !== taskSignature;
-      let summary = data?.summary;
-      if (reload)
+      const inventory = [
+        'summary',
+        '内容统计',
+        () => request('entry-documents/summary'),
+        {recentDocuments: [], pendingCount: 0},
+      ];
+      const reload = !inventoryAt || Date.now() - inventoryAt > 60000;
+      if (reload) primary.push(inventory);
+      const failures = [];
+      for (const [key, , , fallback] of [...primary, ...secondary, ...alerts])
+        readCache[key] ??= {value: fallback, at: 0};
+      async function read([key, label, fetchValue, , ttl]) {
+        const cached = readCache[key];
+        if (ttl && cached.at && Date.now() - cached.at < ttl) return;
         try {
-          summary = await request('entry-documents/summary');
+          const value = await fetchValue();
+          if (!signal.aborted) readCache[key] = {value, at: Date.now()};
         } catch (error) {
-          if (error.name === 'AbortError') return;
-          readFailures.push({
-            key: 'summary',
-            label: '内容统计',
-            error,
-            last: inventoryAt,
-          });
+          if (!signal.aborted)
+            failures.push({key, label, error, last: cached.at});
         }
-      summary ||= {recentDocuments: [], pendingCount: 0};
-      if (!page.active) return;
-      const snapshots = summary.recentDocuments;
-      if (reload && !readFailures.some((r) => r.key === 'summary'))
-        inventoryAt = Date.now();
+      }
+      await Promise.all(primary.map(read));
+      if (signal.aborted) return;
+      readFailures = failures;
+      present();
+      const signature = JSON.stringify(
+        readCache.jobs.value.map((t) => [t.taskId, t.version]),
+      );
+      if (!reload && signature !== taskSignature) secondary.push(inventory);
+      // Show live progress before checking slower, infrequently changing alerts.
+      await Promise.all(secondary.map(read));
+      if (signal.aborted) return;
+      present();
+      await Promise.all(alerts.map(read));
+      if (signal.aborted) return;
       taskSignature = signature;
-      const topicJobs = topicList.jobs.map((t) => ({
-        ...t,
-        taskId: 'topic:' + t.id,
-        kind: 'topic',
-        title: t.entries.map((e) => e.title).join('、') || '主题归组',
-        state: {
-          status: t.status,
-          phase: 'relations',
-          errorCode: t.errorCode,
-          steps: [],
-        },
-      }));
-      const reportJobs = reportList.reports.map((t) => ({
-        ...t,
-        taskId: 'report:' + t.reportId,
-        kind: 'report',
-        state: {status: t.status, phase: 'report', steps: []},
-      }));
-      data = {
-        snapshots: snapshots.filter((s) => !s.isPrivate),
-        summary,
-        tasks: [...jobs, ...topicJobs, ...reportJobs],
-        price: pricing,
-        reports: reportList.reports,
-        topics: topicList,
-        ingestion: policy,
-        quality,
-        splitQuality,
-        pipeline,
-      };
-      const metrics = {
-        documents: summary.documents,
-        entries: summary.entries,
-        tags: summary.tags,
-        relations: new Set(
-          (topicList.topics || []).flatMap((t) =>
-            t.value.relations
-              .filter((r) => !r.blocked)
-              .map((r) =>
-                JSON.stringify([r.from.entryId, r.to.entryId, r.kind]),
-              ),
-          ),
-        ).size,
-        reports: data.reports.filter((r) =>
-          ['ready', 'reviewed'].includes(r.status),
-        ).length,
-      };
-      for (const [key, value] of Object.entries(metrics)) {
-        if (
-          value === undefined ||
-          ((key === 'relations' || key === 'reports') &&
-            readCache[key === 'relations' ? 'topicList' : 'reportList'].at ===
-              0)
-        )
-          continue;
-        const delta = value - (observed?.[key] ?? value);
-        if (observed && delta > 0) {
-          pending.push({
-            key,
-            value,
-            amount: delta,
-            stage:
-              key === 'documents'
-                ? 0
-                : key === 'entries'
-                  ? 2
-                  : key === 'tags'
-                    ? 3
-                    : key === 'relations'
-                      ? 4
-                      : 5,
-          });
-        } else if (
-          !pending.some((c) => c.key === key) &&
-          animation?.key !== key
-        )
-          counts[key] = value;
-      }
-      observed = metrics;
-      render();
-      for (const issue of readFailures) {
-        const item = document.createElement('div');
-        item.className = 'notice-item';
-        item.dataset.tone = 'bad';
-        item.innerHTML =
-          icon('alert') +
-          '<div><p>' +
-          e(issue.label) +
-          '读取失败</p><small>' +
-          e(
-            issue.last
-              ? '显示 ' + new Date(issue.last).toLocaleTimeString() + ' 的结果'
-              : failure(issue.error),
-          ) +
-          '</small></div><button data-retry>重新读取</button>';
-        $('#message-list').prepend(item);
-      }
-      if (
-        readFailures.some((r) => ['jobs', 'pricing', 'policy'].includes(r.key))
-      ) {
-        $('#ai-state').textContent = '状态读取失败';
-        $('#ai-control').disabled = true;
-        $('#flow-status').textContent = '部分状态未更新';
-      }
-      $('#message-count').textContent =
-        notices().length + readFailures.length + ' 条';
-      $('#statistics-note').textContent = readFailures.some(
-        (r) => r.key === 'summary',
-      )
-        ? '统计未更新'
-        : '当前工作区';
-      nextAnimation();
+      inventoryAt = failures.some((f) => f.key === 'summary')
+        ? 0
+        : readCache.summary.at;
+      readFailures = failures;
+      present();
     } catch (error) {
       $('#flow-status').textContent = '状态读取失败';
       if (error.name === 'AbortError') return;
@@ -546,6 +551,7 @@ export async function mount() {
       $('#ai-control').disabled = true;
     } finally {
       polling = false;
+      if (refreshRequested && page.active) void refresh();
     }
   }
   function openTask(id) {
@@ -600,7 +606,11 @@ export async function mount() {
       },
     );
   }
-  function showMessage(id) {
+  function refreshNotices() {
+    readCache.pipeline.at = 0;
+    return refresh();
+  }
+  function showMessage(id, records = data.pipeline.notices) {
     if (id === 'daily-budget' || id === 'daily-attention') {
       const {summary, budget, items} = data.ingestion;
       const errors = (items || [])
@@ -627,7 +637,26 @@ export async function mount() {
     else if (id.startsWith('source:'))
       location.assign('#/sources?source=' + encodeURIComponent(id.slice(7)));
     else if (id.startsWith('notice:')) {
-      const n = data.pipeline.notices.find((n) => n.id === id.slice(7));
+      const n = records.find((n) => n.id === id.slice(7));
+      if (n?.value.reportId && n.value.reportVersion) {
+        closeDialog();
+        void attempt(
+          () =>
+            showPublication(
+              {
+                reportId: n.value.reportId,
+                publishedVersion: n.value.reportVersion,
+              },
+              {
+                api: {reports, research},
+                signal: page.signal,
+                onRead: refreshNotices,
+              },
+            ),
+          toast,
+        );
+        return;
+      }
       if (n)
         dialog(
           n.value.title || '内容更新',
@@ -638,9 +667,10 @@ export async function mount() {
                 await research('notice_read', {
                   id: n.id,
                   expectedVersion: n.version,
+                  receiptOnly: true,
                 });
                 closeDialog();
-                await refresh();
+                await refreshNotices();
               }, toast)),
         );
     } else openTask(id);
@@ -674,21 +704,47 @@ export async function mount() {
           if (b) openTask(b.dataset.task);
         }),
     );
-  $('#messages-all').onclick = () =>
+  $('#messages-all').onclick = () => {
+    const records = [...(data?.pipeline.notices || [])];
+    let next = data?.pipeline.nextCursor;
+    const row = (n) =>
+      `<button class="dialog-article" data-message="${n.id}"><span><strong>${e(n.title)}</strong><small>${e(n.body)}</small></span>${icon('chevron')}</button>`;
     dialog(
       '消息',
-      notices()
-        .map(
-          (n) =>
-            `<button class="dialog-article" data-message="${n.id}"><span><strong>${e(n.title)}</strong><small>${e(n.body)}</small></span>${icon('chevron')}</button>`,
-        )
-        .join('') || '<p>暂无新消息</p>',
-      (d) =>
-        (d.onclick = (ev) => {
+      (notices(records).map(row).join('') || '<p>暂无新消息</p>') +
+        (next
+          ? '<button class="secondary-action" data-more-notices>更多通知</button>'
+          : ''),
+      (d) => {
+        d.onclick = (ev) => {
           const b = ev.target.closest('[data-message]');
-          if (b) showMessage(b.dataset.message);
-        }),
+          if (b) showMessage(b.dataset.message, records);
+          const more = ev.target.closest('[data-more-notices]');
+          if (!more) return;
+          more.disabled = true;
+          void attempt(async () => {
+            const result = await research('report_pipeline_status', {
+              after: next,
+              unreadOnly: true,
+              summaryOnly: true,
+            });
+            records.push(...result.notices);
+            next = result.nextCursor;
+            more.insertAdjacentHTML(
+              'beforebegin',
+              notices(result.notices)
+                .filter((n) => n.id.startsWith('notice:'))
+                .map(row)
+                .join(''),
+            );
+            if (!next) more.remove();
+          }, toast).finally(() => {
+            more.disabled = false;
+          });
+        };
+      },
     );
+  };
   $('#pipeline').onclick = (ev) => {
     const b = ev.target.closest('[data-step]');
     if (!b) return;

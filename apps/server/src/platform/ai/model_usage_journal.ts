@@ -83,33 +83,39 @@ export interface ModelUsageJournal {
 export class LocalModelUsageJournal implements ModelUsageJournal {
   private tail: Promise<unknown> = Promise.resolve();
   private failedPauseBatch: string | undefined;
+  private readonly embedding: boolean;
   private readonly budgetPath: string;
   private readonly journalPath: string;
   public constructor(
     exportsRoot: string,
     private readonly workspaceId: string,
     private readonly clock: () => Date = () => new Date(),
-    private readonly embedding?: {
+    private readonly managed?: {
+      purpose?: 'answer' | 'report';
       readBudget(): Promise<Budget>;
       pause(): Promise<void>;
     },
   ) {
     if (!z.uuid().safeParse(workspaceId).success) throw new AiBudgetWaitError();
+    this.embedding = !!managed && !managed.purpose;
     this.budgetPath = join(exportsRoot, workspaceId + '.ai-batch-budget.json');
     this.journalPath = join(
       exportsRoot,
-      workspaceId + (embedding ? '.embedding-usage.jsonl' : '.ai-usage.jsonl'),
+      workspaceId +
+        '.' +
+        (managed ? (managed.purpose ?? 'embedding') : 'ai') +
+        '-usage.jsonl',
     );
   }
   private async readBudget() {
-    if (this.embedding)
-      return budgetSchema.parse(await this.embedding.readBudget());
+    if (this.managed)
+      return budgetSchema.parse(await this.managed.readBudget());
     const source = await safeRead(this.budgetPath, 16_384);
     return source === undefined
       ? undefined
       : budgetSchema.parse(JSON.parse(source));
   }
-  public budgetStatus(embeddingBatchId?: string) {
+  public budgetStatus(embeddingBatchId?: string, outputTokens?: number) {
     return this.lock(async () => {
       const budget = await this.readBudget();
       if (budget === undefined) return null;
@@ -137,6 +143,9 @@ export class LocalModelUsageJournal implements ModelUsageJournal {
         spentCny: chargedNanoCny / 1e9,
         ...(batchSpentCny === undefined ? {} : {batchSpentCny}),
         ...(held ? {reservedCny: held / 1e9} : {}),
+        ...(outputTokens
+          ? {minimumCny: charge(budget, 2048, outputTokens, 0) / 1e9}
+          : {}),
         remainingCny:
           Math.max(0, Math.floor(budget.limitCny * 1e9) - chargedNanoCny) / 1e9,
         ...(budget.offPeakOnly && this.peakTime() ? {priceBlocked: true} : {}),
@@ -160,7 +169,9 @@ export class LocalModelUsageJournal implements ModelUsageJournal {
   }
   public reserve(request: string): Promise<ModelUsageTicket | undefined> {
     return this.lock(async () => {
-      const scope = modelUsageScope.getStore();
+      const scope = this.managed?.purpose
+        ? undefined
+        : modelUsageScope.getStore();
       const budget = await this.readBudget();
       if (budget === undefined) {
         if (scope) throw new AiBudgetWaitError();
@@ -240,7 +251,7 @@ export class LocalModelUsageJournal implements ModelUsageJournal {
         reservedNanoCny,
       };
       await this.append(record);
-      if (!this.embedding)
+      if (!this.managed)
         await scope?.record?.({
           id: record.id,
           batchId: record.batchId,
@@ -309,7 +320,7 @@ export class LocalModelUsageJournal implements ModelUsageJournal {
           : ticket.record.reservedNanoCny,
       };
       await this.append(settlement);
-      if (!this.embedding)
+      if (!this.managed)
         await modelUsageScope.getStore()?.record?.({
           id: ticket.record.id,
           batchId: ticket.record.batchId,
@@ -333,9 +344,9 @@ export class LocalModelUsageJournal implements ModelUsageJournal {
       // Pause the batch durably; later in-flight success cannot reopen it.
       // An older batch's response must not pause a replacement budget.
       if (immediateStop || repeatedFailure) {
-        if (this.embedding) {
+        if (this.managed) {
           this.failedPauseBatch = ticket.record.batchId;
-          await this.embedding.pause();
+          await this.managed.pause();
           this.failedPauseBatch = undefined;
           return;
         }
@@ -349,7 +360,7 @@ export class LocalModelUsageJournal implements ModelUsageJournal {
   private async pauseCurrent(batchId: string) {
     const current = await this.readBudget();
     if (
-      this.embedding ||
+      this.managed ||
       current?.workspaceId !== this.workspaceId ||
       current.batchId !== batchId ||
       current.paused

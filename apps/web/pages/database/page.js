@@ -1,11 +1,12 @@
 import {preference, savePreference} from '../../runtime/preferences.js';
+import {switchInput} from '../../shared/switch.js';
 import {bindDivider} from '../../layout-controls.js';
 import {pageContext} from '../../runtime/route.js';
 import {executeSearch, invalidateResults, snapshotIds} from './results.js';
-import {request, ingestion, research, attempt} from './api.js';
+import {request, research, attempt} from './api.js';
 
 import {paintIcons} from '../../data.js';
-import {$, all, toast} from './sample-ui.js';
+import {$, all, toast, bindTermOptions, fillOptions} from './sample-ui.js';
 import {initReports} from './report-options.js';
 import {initSavedQueries} from './saved-options.js';
 const page = pageContext('database');
@@ -18,6 +19,16 @@ export async function mount() {
     configToggle = $('#config-toggle'),
     scope = $('#scope-form'),
     options = $('#query-options');
+  const priceRow = $('#answer-price');
+  priceRow.insertAdjacentHTML(
+    'beforeend',
+    switchInput({id: 'ignore-price-window'}),
+  );
+  const priceSwitch = $('#ignore-price-window');
+  priceSwitch.setAttribute('aria-labelledby', 'answer-price-label');
+  priceSwitch.setAttribute('aria-describedby', 'answer-price-note');
+  const ignorePriceWindow = () =>
+    preference('database-ignore-price-window', false) === true;
   let appliedOptions = new FormData(options);
   const option = (name) => appliedOptions.get(name) || '';
   const narrow = matchMedia('(max-width:950px)');
@@ -173,6 +184,7 @@ export async function mount() {
     retrievalSelect.disabled = privateScope;
     if (privateScope) retrievalSelect.value = 'lexical';
     $('#matching-details').hidden = mode === 'ask';
+    priceRow.hidden = mode !== 'ask';
     $('#web-query-field').hidden = !(
       mode === 'ask' && draftEvidence !== 'local'
     );
@@ -200,7 +212,9 @@ export async function mount() {
       Number(Boolean(value(scope, 'timeFrom') || value(scope, 'timeTo'))) +
       Number(privateScope);
     $('#filter-count').textContent = news
-      ? '快讯 · 审核后展示'
+      ? value(scope, 'newsSource')
+        ? scope.elements.namedItem('newsSource').selectedOptions[0].text
+        : '全部快讯来源'
       : Object.keys(legacyFilters).length
         ? `${count} 项筛选 · 含旧版分类`
         : count
@@ -261,7 +275,7 @@ export async function mount() {
     legacyFilters = {};
     scope.reset();
     invalidate();
-    scope.elements.namedItem('dimensionId').onchange?.();
+    labels.reset();
     scope.elements.namedItem('timeTo').setCustomValidity('');
     sync();
   });
@@ -292,6 +306,7 @@ export async function mount() {
       query: readQuery(),
       question: input.value.trim(),
       webQuery: mode === 'ask' ? webQuery() : input.value.trim(),
+      ignorePriceWindow: mode === 'ask' && ignorePriceWindow(),
     });
   });
   input.addEventListener('input', () => {
@@ -364,6 +379,8 @@ export async function mount() {
     )
       invalidate();
     appliedOptions = next;
+    if (mode === 'ask' && ignorePriceWindow() !== priceSwitch.checked)
+      savePreference('database-ignore-price-window', priceSwitch.checked);
     sync();
     closeConfig();
     configToggle.focus({preventScroll: true});
@@ -393,6 +410,7 @@ export async function mount() {
   config.addEventListener('toggle', (e) => {
     configToggle.setAttribute('aria-expanded', String(e.newState === 'open'));
     if (e.newState === 'open') {
+      priceSwitch.checked = ignorePriceWindow();
       for (const field of options.querySelectorAll('[name]')) {
         if (field.type === 'checkbox')
           field.checked = appliedOptions
@@ -466,6 +484,7 @@ export async function mount() {
     if (mode === 'news')
       return {
         text: input.value.trim(),
+        timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         includePrivate: value(scope, 'privacy') !== 'public',
         onlyPrivate: value(scope, 'privacy') === 'only',
         ...(value(scope, 'newsSource')
@@ -515,6 +534,7 @@ export async function mount() {
   }
   function restoreSelect(name, selected) {
     const select = scope.elements.namedItem(name);
+    if (selected) select.disabled = false;
     if (selected && ![...select.options].some((o) => o.value === selected))
       select.add(new Option('已保存项（待核对）', selected));
     select.value = selected || '';
@@ -550,8 +570,9 @@ export async function mount() {
       else if (scope.elements.namedItem(key))
         scope.elements.namedItem(key).value = query[key] ?? '';
     restoreSelect('dimensionId', query.annotationFilter?.dimensionId);
-    scope.elements.namedItem('dimensionId').onchange?.();
+    labels.reset();
     restoreSelect('termId', query.annotationFilter?.termIds?.[0]);
+    if (labelGroup.open) labels.refresh();
     scope.elements.namedItem('readingState').value =
       query.annotationFilter?.readingState ?? '';
     if (query.time) {
@@ -607,17 +628,9 @@ export async function mount() {
     snapshotIds,
   });
 
-  function fillOptions(el, items, label) {
-    const selected = el.value;
-    el.replaceChildren(
-      new Option(label, ''),
-      ...items.map(([id, name]) => new Option(name, id)),
-    );
-    if (selected && ![...el.options].some((o) => o.value === selected))
-      el.add(new Option('已保存项（当前不可用）', selected));
-    el.value = selected;
-    el.disabled = false;
-  }
+  const labels = bindTermOptions(scope);
+  const labelGroup = scope.elements.namedItem('termId').closest('details');
+  page.onStop(labels.cancel);
   page.onStart(() => {
     void checkWeb();
     void attempt(async () => {
@@ -635,7 +648,7 @@ export async function mount() {
         '全部快讯来源',
       );
       const docs = await request(
-        'entry-documents?includePrivate=false&limit=1',
+        'entry-documents?includePrivate=false&view=sources',
       );
       fillOptions(
         sourceSelect,
@@ -649,37 +662,6 @@ export async function mount() {
         '全部来源',
       );
     }, toast);
-    void attempt(async () => {
-      const {vocabulary} = await ingestion('annotation_vocabulary', {
-        view: 'filters',
-      });
-      const dimensions = scope.elements.namedItem('dimensionId'),
-        terms = scope.elements.namedItem('termId');
-      fillOptions(
-        dimensions,
-        vocabulary.dimensions
-          .filter(
-            (d) =>
-              d.enabled || vocabulary.terms.some((t) => t.dimensionId === d.id),
-          )
-          .map((d) => [d.id, d.name]),
-        '不限维度',
-      );
-      const fill = () =>
-        fillOptions(
-          terms,
-          vocabulary.terms
-            .filter(
-              (t) => !dimensions.value || t.dimensionId === dimensions.value,
-            )
-            .map((t) => [t.id, t.label]),
-          '不限词条',
-        );
-      dimensions.onchange = () => {
-        terms.value = '';
-        fill();
-      };
-      fill();
-    }, toast);
+    if (labelGroup.open) labels.refresh();
   });
 }

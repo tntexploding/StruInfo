@@ -17,6 +17,7 @@ import {
   MANUAL_ENTRY_RESTRUCTURE_RULE_VERSION,
   type MaterializedEvidenceSnapshot,
   prepareManualSplitInformationEntries,
+  prepareRangeEntries,
 } from './information_entry.js';
 import {
   deriveInformationEntryId,
@@ -145,7 +146,11 @@ export function prepareInformationEntryRestructure(
   ) {
     return undefined;
   }
-  const materialized = prepareManualSplitInformationEntries(snapshot, groups);
+  // Full manual coverage remains valid. Only an exact replay of all source
+  // ranges can leave out verified framing between the published columns.
+  const materialized =
+    prepareManualSplitInformationEntries(snapshot, groups) ??
+    prepareRangeEntries(snapshot, groups, 'source');
   if (materialized === undefined || materialized.length === 0) return undefined;
 
   const structure = snapshot.structures[0];

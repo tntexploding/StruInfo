@@ -20,6 +20,13 @@ STRUIINFO_MIGRATION_DATABASE_URL_SECRET_FILE
 应用使用 runtime 凭据。迁移和队列准备使用独立的 migrator 凭据。
 两种凭据保存于仓库外。运行配置见[runtime-configuration.md](runtime-configuration.md)。
 
+## 标签回答排查
+
+公开资料的标签回答在解析或校验失败时暂存于服务进程的临时目录。Docker 路径为 `/tmp/struinfo-tag-failures-<工作区 ID>/`。
+每份文件保存本次模型回答、时间、文档编号、失败条目和错误原因。有任务编号时一并保存。批量请求按整份回答保存。
+每个工作区最多保留 16 份，运行中 24 小时后清理，启动时检查过期文件。容器重启会清空临时目录。
+排查时按任务编号或文档编号查找。文件只供本机检查，避免将内容写入日志或提交到仓库。
+
 ## 升级
 
 先停写并完成可验证的备份，保留旧镜像和配置。
@@ -79,6 +86,20 @@ docker compose -f compose.production.yaml --profile maintenance run --rm preflig
 恢复会暂停自动策略和活动任务，由所有者重新启用。
 保留原备份和旧实例，直到恢复核验完成。
 数据包格式见[备份内容](workspace-bundle-contract.md)。
+
+### Linux 在线备份
+
+单机 Docker 可用[备份脚本](../deploy/backup/backup.py)定期保存 PostgreSQL 和工作区。
+需要 Python 3.11 以上版本、systemd 和数据库容器内的 PostgreSQL 客户端。备份进程使用部署锁 `/run/lock/struinfo-deployment.lock`。
+
+将脚本安装到 `/usr/local/libexec/struinfo-backup.py`，将同目录的 service、timer 文件安装到 `/etc/systemd/system/`。
+在 `/etc/struinfo/backup.env` 逐行填写 `APP_CONTAINER`、`DB_CONTAINER`、`DATABASE`、`BACKUP_DIR`。备份目录须在工作区外，权限 0700。
+执行 `systemctl daemon-reload` 和 `systemctl start struinfo-backup.service`，核验成功后执行 `systemctl enable --now struinfo-backup.timer`。
+默认每天北京时间 03:40 运行，保留最近 7 份已校验的定期备份。可用 `KEEP` 调整，最少保留 2 份。
+
+备份时先固定数据库快照，核对偏好、账本等文件在取快照和复制期间保持一致，然后归档快照引用的原文。失败后每隔 11 分钟重试，最多 3 次。
+恢复时先停写并执行 `sha256sum -c SHA256SUMS`。在独立空库用 `pg_restore` 恢复 `database.dump`，将 `workspace.tar.gz` 解压到空数据根。核对工作区身份、文件属主、预算和队列后再切换。
+服务配置与密钥另存。此备份与应用内的个人数据包使用不同恢复命令。
 
 ## 非容器启动
 

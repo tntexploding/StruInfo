@@ -93,12 +93,22 @@ const cursor = z
   })
   .strict();
 export const inboxOwnerSchemas = {
-  intake_origins: z
-    .object({
-      snapshotIds: z.array(id).min(1).max(100),
-      includePrivate: z.boolean().default(false),
-    })
-    .strict(),
+  news_to_article: z.object({snapshotId: id}).strict(),
+  intake_origins: z.union([
+    z
+      .object({
+        snapshotIds: z.array(id).min(1).max(100),
+        includePrivate: z.boolean().default(false),
+      })
+      .strict(),
+    z
+      .object({
+        sourceId: z.union([id, z.literal('manual')]),
+        includePrivate: z.boolean().default(false),
+        after: id.optional(),
+      })
+      .strict(),
+  ]),
   intake_previews: z
     .object({
       snapshotIds: z.array(id).min(1).max(20),
@@ -228,6 +238,7 @@ export const agentCommandSchemas = {
     .object({
       snapshotIds: z.array(id).min(1).max(50).optional(),
       prioritizeActive: z.boolean().optional(),
+      view: z.literal('overview').optional(),
     })
     .strict(),
   task_read: z.object({taskId: id}).strict(),
@@ -361,10 +372,11 @@ export class AgentCommands {
     if (REPORT_OPERATIONS.includes(name)) {
       if (!this.deps.reports)
         throw new OperationError('rejected', 'reports_unavailable');
-      return new ReportCommands(this.authority, this.deps.reports).execute(
-        name,
-        input,
-      );
+      return new ReportCommands(
+        this.authority,
+        this.deps.reports,
+        this.deps.reportPipeline,
+      ).execute(name, input);
     }
     switch (name) {
       case 'source_description_generate':
@@ -379,6 +391,10 @@ export class AgentCommands {
         if (!this.deps.aiPrice)
           throw new OperationError('rejected', 'ai_price_unavailable');
         return this.deps.aiPrice.status(true);
+      case 'ai_spending_save':
+        if (!this.deps.aiPrice)
+          throw new OperationError('rejected', 'ai_price_unavailable');
+        return this.deps.aiPrice.save(this.authority, input, 'spending');
       case 'embedding_settings_save':
         if (!this.deps.aiPrice)
           throw new OperationError('rejected', 'ai_price_unavailable');
@@ -467,8 +483,33 @@ export class AgentCommands {
         if (!this.deps.sourceQuality)
           throw new OperationError('rejected', 'source_quality_unavailable');
         if (name === 'source_quality_status') {
-          parse(sourceQualityOwnerSchemas.source_quality_status, input);
-          return this.deps.sourceQuality.status();
+          const {alertsOnly} = parse(
+            sourceQualityOwnerSchemas.source_quality_status,
+            input,
+          );
+          const result = await this.deps.sourceQuality.status();
+          if (!alertsOnly) return result;
+          return {
+            sources: result.sources
+              .filter((s) => s.needsReview)
+              .map(
+                ({
+                  subscriptionId,
+                  label,
+                  reviewed,
+                  manualRejected,
+                  aiHeld,
+                  needsReview,
+                }) => ({
+                  subscriptionId,
+                  label,
+                  reviewed,
+                  manualRejected,
+                  aiHeld,
+                  needsReview,
+                }),
+              ),
+          };
         }
         this.authority.require('ingestion.manage');
         return this.deps.sourceQuality.control(
@@ -482,6 +523,12 @@ export class AgentCommands {
         this.authority.require('documents.read', request.includePrivate);
         if (!this.deps.inbox)
           throw new OperationError('rejected', 'intake_unavailable');
+        if ('sourceId' in request)
+          return this.deps.inbox.receipts(
+            request.sourceId,
+            request.includePrivate,
+            request.after,
+          );
         return this.deps.inbox.origins(
           request.snapshotIds,
           request.includePrivate,
@@ -620,11 +667,20 @@ export class AgentCommands {
         parse(agentCommandSchemas.subscriptions_list, input);
         this.authority.require('documents.read');
         return this.deps.subscriptions?.() ?? [];
-      case 'ingestion_status':
-        return this.ingestion().status(
-          this.authority,
-          parse(agentCommandSchemas.ingestion_status, input),
-        );
+      case 'ingestion_status': {
+        const query = parse(agentCommandSchemas.ingestion_status, input);
+        const result = await this.ingestion().status(this.authority, query);
+        if (query.view !== 'overview') return result;
+        return {
+          ...result,
+          items: result.items.map((i) => ({
+            status: i.status,
+            sourceLabel: i.sourceLabel,
+            errorCode: i.errorCode,
+            ...('task' in i ? {task: i.task} : {}),
+          })),
+        };
+      }
       case 'ingestion_policy_save': {
         const request = parse(agentCommandSchemas.ingestion_policy_save, input);
         return this.ingestion().savePolicy(
@@ -649,6 +705,29 @@ export class AgentCommands {
         const query = parse(newsQuerySchema, input);
         this.authority.require('documents.read', query.includePrivate);
         return this.intake().news(query);
+      }
+      case 'news_to_article': {
+        if (this.authority.identity.kind !== 'owner')
+          throw new OperationError('forbidden', 'operation_not_authorized');
+        this.authority.require('documents.read');
+        this.authority.require('sources.capture');
+        const {snapshotId} = parse(inboxOwnerSchemas.news_to_article, input);
+        const {title, markdown, ...origin} =
+          await this.intake().newsArticle(snapshotId);
+        // Use the original ID for repeat clicks, including identically titled briefs.
+        const article = await this.capture().importText(
+          this.authority,
+          {
+            requestKey: 'news-' + snapshotId,
+            title:
+              title.slice(0, 87).replace(/[\uD800-\uDBFF]$/u, '') +
+              '#' +
+              snapshotId.replaceAll('-', ''),
+            markdown,
+          },
+          origin,
+        );
+        return {status: article.status, snapshotId: article.snapshotId};
       }
       case 'documents_list': {
         const request = parse(agentCommandSchemas.documents_list, input);
@@ -733,10 +812,37 @@ export class AgentCommands {
         );
       case 'tasks_list': {
         const query = parse(agentCommandSchemas.tasks_list, input);
-        return this.deps.tasks.list(
+        const tasks = await this.deps.tasks.list(
           this.authority,
           query.snapshotIds,
           query.prioritizeActive,
+        );
+        if (!query.view) return tasks;
+        return tasks.map(
+          ({taskId, version, runtimeStatus, request, state}) => ({
+            taskId,
+            version,
+            runtimeStatus,
+            request: {
+              kind: request.kind,
+              ...('snapshotId' in request
+                ? {snapshotId: request.snapshotId}
+                : {}),
+            },
+            state: {
+              status: state.status,
+              phase: state.phase,
+              errorCode: state.errorCode,
+              lastModelFailure: state.lastModelFailure,
+              steps: state.steps.map(({kind, complete, sourceSplit}) => ({
+                kind,
+                complete,
+                ...(sourceSplit
+                  ? {sourceSplit: {outcome: sourceSplit.outcome}}
+                  : {}),
+              })),
+            },
+          }),
         );
       }
       case 'task_read':

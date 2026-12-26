@@ -81,7 +81,6 @@ function fixture(
   };
   let count = 0;
   const actions = {
-    isNews: vi.fn(() => Promise.resolve(false)),
     freezeSourceSplit: vi.fn<() => Promise<FrozenSourceSplit | undefined>>(() =>
       Promise.resolve(undefined),
     ),
@@ -113,7 +112,9 @@ function fixture(
     ),
     guard: vi.fn(() => Promise.resolve(undefined as string | undefined)),
     prepareIntake: vi.fn(() => Promise.resolve(true)),
-    reviewIntake: vi.fn(() => Promise.resolve(2)),
+    reviewIntake: vi.fn<AgentTaskActions['reviewIntake']>(() =>
+      Promise.resolve(2),
+    ),
     intakeTarget: vi.fn(() => Promise.resolve(S)),
     finishDocumentIntake: vi.fn(async (): Promise<void> => {
       await actions.intakeTarget();
@@ -363,6 +364,57 @@ describe('bounded Agent tasks', () => {
     expect(bounded.request).toMatchObject({maxEntries: 20});
     await f.done(bounded.taskId);
   });
+  it('rematches a rejected split input only on owner request and keeps the failed run', async () => {
+    const f = fixture();
+    f.actions.freezeSourceSplit.mockResolvedValue({
+      engine: SOURCE_SPLIT_ENGINE,
+      catalogRevision: 1,
+      recipes: [],
+    });
+    f.actions.decideSourceSplit
+      .mockResolvedValueOnce({outcome: 'ai', reason: 'recipe_not_configured'})
+      .mockResolvedValueOnce({outcome: 'rule', reason: 'recipe_ready'});
+    f.actions.generate.mockImplementationOnce((_task, step) => {
+      const run = {
+        runId: requireOperationValue(step.runId),
+        status: 'failed',
+        errorCode: 'ai_split_input_unsupported',
+        proposals: [],
+      } as unknown as ProcessingRun;
+      f.runs.set(run.runId, run);
+      return Promise.resolve(run);
+    });
+    const t = await f.service.start(owner, 'retry-input', {
+      kind: 'document',
+      snapshotId: S,
+      maxModelCalls: 4,
+    });
+    const failed = await f.done(t.taskId);
+    const runId = requireOperationValue(failed.state.steps[0]?.runId);
+    const resume = (action: 'current_recipe' | 'ai_once') =>
+      f.service.control(
+        owner,
+        t.taskId,
+        failed.version,
+        'resume',
+        false,
+        action,
+      );
+    await expect(resume('ai_once')).rejects.toMatchObject({
+      code: 'recipe_review_unavailable',
+    });
+    await resume('current_recipe');
+    const final = await f.done(t.taskId);
+    expect(final.state).toMatchObject({status: 'succeeded', calls: 2});
+    expect(final.state.steps[0]).toMatchObject({
+      previousRunIds: [runId],
+      attempt: 1,
+      sourceSplit: {outcome: 'rule'},
+      splitReview: {previous: {reason: 'recipe_not_configured'}},
+    });
+    expect(f.actions.applySourceSplit).toHaveBeenCalledOnce();
+  });
+
   it('routes a rejected rule to the default model and pauses a bad proposal before writing', async () => {
     const f = fixture();
     f.actions.freezeSourceSplit.mockResolvedValue({
@@ -413,6 +465,25 @@ describe('bounded Agent tasks', () => {
     expect(f.actions.generate).toHaveBeenCalledOnce();
     expect(f.actions.accept).not.toHaveBeenCalled();
     expect(f.actions.publish).not.toHaveBeenCalled();
+    const oldRun = result.state.steps[0]?.runId;
+    await f.service.control(
+      owner,
+      task.taskId,
+      result.version,
+      'resume',
+      false,
+      'ai_once',
+    );
+    await vi.waitFor(() => {
+      expect(f.rows.get(task.taskId)?.state.status).toBe('succeeded');
+    });
+    expect(f.rows.get(task.taskId)?.state).toMatchObject({
+      calls: 3,
+      steps: [
+        {kind: 'split', attempt: 1, previousRunIds: [oldRun]},
+        {kind: 'tags'},
+      ],
+    });
   });
   it.each(['rule', 'review', 'ai'] as const)(
     'freezes source rules and handles %s without losing task gates or budgets',
@@ -1062,26 +1133,6 @@ describe('bounded Agent tasks', () => {
 });
 
 describe('intake and multilingual task stages', () => {
-  it('completes news after review without splitting, tagging or publishing entries', async () => {
-    const f = fixture();
-    f.actions.isNews.mockResolvedValue(true);
-    const task = await f.service.start(owner, 'news-review-only', {
-      kind: 'document',
-      snapshotId: S,
-      intake: {fetchFullText: false},
-    });
-    const result = await f.done(task.taskId);
-    expect(result.state).toMatchObject({
-      status: 'succeeded',
-      phase: 'complete',
-      calls: 1,
-    });
-    expect(f.actions.reviewIntake).toHaveBeenCalledTimes(1);
-    expect(f.actions.finishDocumentIntake).toHaveBeenCalledTimes(1);
-    expect(f.actions.generate).not.toHaveBeenCalled();
-    expect(f.actions.tagSteps).not.toHaveBeenCalled();
-    expect(f.actions.publish).not.toHaveBeenCalled();
-  });
   it('holds before splitting, then uses reselected evidence without resetting spent calls', async () => {
     const f = fixture();
     let held = false;
@@ -1132,7 +1183,7 @@ describe('intake and multilingual task stages', () => {
       f.rows
         .get(task.taskId)
         ?.state.steps.find((step) => step.kind === 'intake')?.attempt,
-    ).toBe(2);
+    ).toBe(1);
     expect(f.writes).toBe(2);
   });
   it('does not grant capture access through an existing process grant', async () => {
@@ -1606,6 +1657,275 @@ describe('owner configured document execution', () => {
     maxEntries: 4,
     maxRelations: 0,
   };
+  it('restarts an exhausted split with the current retry policy and retains the old round', async () => {
+    const policy = gate(1, 2);
+    const f = fixture(undefined, policy);
+    const failure = new OperationError(
+      'rejected',
+      'ai_provider_invalid_response',
+    );
+    f.actions.generate.mockRejectedValue(failure);
+    const first = await f.service.start(owner, 'exhausted-split', document);
+    let held = await f.done(first.taskId);
+    for (const attempt of [2, 3]) {
+      await f.service.control(owner, first.taskId, held.version, 'resume');
+      await vi.waitFor(() => {
+        expect(f.rows.get(first.taskId)?.state.calls).toBe(attempt);
+      });
+      held = await f.done(first.taskId);
+    }
+    expect(held.state.status).toBe('failed');
+    policy.executionSettings = gate(1, 1).executionSettings;
+    const next = await f.service.restart(owner, first.taskId, held.version);
+    const result = await f.done(next.taskId);
+    expect(result.state).toMatchObject({
+      status: 'paused',
+      calls: 1,
+      automaticRetry: {limit: 1, used: 1},
+      recovery: {previousCalls: 3, previousTaskId: first.taskId},
+    });
+    expect(result.state.automaticRetry?.notBefore).toBeDefined();
+    expect(f.rows.get(first.taskId)?.state.automaticRetry).toEqual({
+      limit: 2,
+      used: 2,
+    });
+    policy.executionSettings = gate(1, 2).executionSettings;
+    await f.service.control(owner, next.taskId, result.version, 'resume');
+    await vi.waitFor(() => {
+      expect(f.rows.get(next.taskId)?.state).toMatchObject({
+        status: 'failed',
+        calls: 2,
+        automaticRetry: {limit: 1, used: 1},
+      });
+    });
+  });
+
+  it.each([0, 2])(
+    'restores a missing retry policy on a resumed round with limit %i',
+    async (retries) => {
+      const policy = gate(1, 0);
+      const f = fixture(undefined, policy);
+      const invalid = new OperationError(
+        'rejected',
+        'ai_provider_invalid_response',
+      );
+      f.actions.generate.mockRejectedValueOnce(invalid);
+      const task = await f.service.start(owner, 'resumed-round', document);
+      const failed = await f.done(task.taskId);
+      failed.state.recovery = {
+        previousTaskId: P,
+        firstStartedAt: failed.createdAt,
+        previousCalls: 3,
+      };
+      expect(failed.state.automaticRetry).toBeUndefined();
+      policy.executionSettings = gate(1, retries).executionSettings;
+      const generate = requireOperationValue(
+        f.actions.generate.getMockImplementation(),
+      );
+      f.actions.generate.mockImplementation((t, step) =>
+        step.kind === 'tags' && step.attempt === 1
+          ? Promise.reject(invalid)
+          : generate(t, step),
+      );
+      await f.service.control(owner, task.taskId, failed.version, 'resume');
+      await vi.waitFor(() => {
+        expect(f.rows.get(task.taskId)?.state).toMatchObject({
+          status: retries ? 'paused' : 'failed',
+          calls: 3,
+          recovery: failed.state.recovery,
+          steps: [
+            {kind: 'split', complete: true, attempt: 2},
+            {kind: 'tags', complete: false, attempt: 1},
+          ],
+        });
+      });
+      const retry = f.rows.get(task.taskId)?.state.automaticRetry;
+      if (!retries) {
+        expect(retry).toBeUndefined();
+        return;
+      }
+      expect(retry).toMatchObject({limit: retries, used: 1});
+      const now = vi
+        .spyOn(Date, 'now')
+        .mockReturnValue(Date.parse(requireOperationValue(retry?.notBefore)));
+      try {
+        await f.service.pollPriceDeferred();
+        await vi.waitFor(() => {
+          expect(f.rows.get(task.taskId)?.state).toMatchObject({
+            status: 'succeeded',
+            calls: 4,
+            steps: [
+              {kind: 'split', attempt: 2},
+              {kind: 'tags', attempt: 2},
+            ],
+          });
+        });
+      } finally {
+        now.mockRestore();
+      }
+    },
+  );
+
+  it('renews attempts once for a changed intake and charges retries and corrections to the same task', async () => {
+    const f = fixture(undefined, gate(1, 2));
+    const send = vi.fn(() => Promise.resolve('verified'));
+    const review = async (
+      _task: AgentTask,
+      recheck?: Parameters<AgentTaskActions['reviewIntake']>[1],
+    ) => {
+      await recheck?.(send);
+      return 2;
+    };
+    f.actions.reviewIntake
+      .mockImplementationOnce(review)
+      .mockRejectedValueOnce(
+        new OperationError('rejected', 'ai_provider_incomplete_response'),
+      )
+      .mockImplementationOnce(review);
+    f.actions.finishDocumentIntake.mockRejectedValueOnce(
+      new OperationError('rejected', 'intake_held'),
+    );
+    const t = await f.service.start(owner, 'changed-intake', {
+      ...document,
+      intake: {fetchFullText: false},
+    });
+    const old = await f.done(t.taskId);
+    expect(old.state).toMatchObject({calls: 2, errorCode: 'intake_held'});
+    f.actions.reviewCheckpointCurrent.mockResolvedValueOnce(false);
+    await f.service.control(owner, t.taskId, old.version, 'resume');
+    await vi.waitFor(() => {
+      expect(
+        f.rows.get(t.taskId)?.state.automaticRetry?.notBefore,
+      ).toBeDefined();
+    });
+    const held = await f.done(t.taskId);
+    expect(held.state).toMatchObject({
+      calls: 3,
+      automaticRetry: {used: 1},
+      steps: [{attempt: 1}],
+    });
+    await f.service.control(owner, t.taskId, held.version, 'resume');
+    await vi.waitFor(() => {
+      expect(f.rows.get(t.taskId)?.state.status).toBe('succeeded');
+    });
+    const current = requireOperationValue(f.rows.get(t.taskId));
+    expect(current.state.steps[0]).toMatchObject({
+      attempt: 3,
+      reviewAttempt: 1,
+    });
+    expect(current.state.calls).toBe(7);
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+  it.each([
+    [0, 3, 1],
+    [2, 1, 1],
+    [2, 3, 2],
+  ])(
+    'charges at most one correction with retry limit %i and call limit %i',
+    async (retries, maxModelCalls, total) => {
+      const f = fixture(undefined, gate(1, retries));
+      const send = vi.fn(() => Promise.resolve('verified'));
+      f.actions.reviewIntake.mockImplementationOnce(async (_task, recheck) => {
+        await recheck?.(send);
+        await recheck?.(send);
+        return 2;
+      });
+      const task = await f.service.start(owner, 'controlled-intake', {
+        kind: 'intake',
+        snapshotId: S,
+        expectedVersion: 1,
+        intake: {fetchFullText: false},
+        maxModelCalls,
+      });
+      const {state} = await f.done(task.taskId);
+      expect(state.status).toBe('succeeded');
+      expect(state.calls).toBe(total);
+      expect(state.steps[0]?.attempt).toBe(total);
+      expect(state.automaticRetry?.used ?? 0).toBe(total - 1);
+      expect(send).toHaveBeenCalledTimes(total - 1);
+    },
+  );
+
+  it('keeps the history budget and prevents a second call after a price change', async () => {
+    const attempts: number[] = [];
+    const f = fixture(undefined, {
+      ...gate(1, 2),
+      withBudget: (id, run, attr) => {
+        expect(id).toBe('history-test');
+        attempts.push(attr.automaticRetryAttempt);
+        return run();
+      },
+    });
+    f.actions.reviewIntake.mockImplementationOnce(async (_task, recheck) => {
+      await recheck?.(() => Promise.reject(new AiPriceWindowClosedError()));
+      return 2;
+    });
+    f.actions.finishDocumentIntake.mockRejectedValueOnce(
+      new OperationError('rejected', 'intake_held'),
+    );
+    const task = await f.service.start(owner, 'bounded-history-intake', {
+      ...document,
+      budgetId: 'history-test',
+      intake: {fetchFullText: false},
+    });
+    const {state} = await f.done(task.taskId);
+    expect(state).toMatchObject({
+      status: 'paused',
+      errorCode: 'intake_held',
+      calls: 1,
+      automaticRetry: {used: 0},
+    });
+    expect(attempts).toEqual([0, 1]);
+  });
+
+  it('reopens a truncated daily intake only on explicit retry, preserving all paid calls', async () => {
+    const auto = ExecutionAuthority.automation(W, 'new-materials-policy');
+    const f = fixture(() => Promise.resolve(undefined), gate(1, 2));
+    f.actions.reviewIntake.mockRejectedValue(
+      new OperationError('rejected', 'ai_provider_incomplete_response'),
+    );
+    const task = await f.service.start(auto, 'truncated-review', {
+      ...document,
+      intake: {fetchFullText: false},
+    });
+    for (let i = 1; i <= 2; i++) {
+      await vi.waitFor(() => {
+        expect(
+          f.rows.get(task.taskId)?.state.automaticRetry?.notBefore,
+        ).toBeDefined();
+      });
+      const paused = await f.done(task.taskId);
+      const row = requireOperationValue(f.rows.get(task.taskId));
+      if (row.state.automaticRetry)
+        row.state.automaticRetry.notBefore = new Date(0).toISOString();
+      await f.service.control(auto, task.taskId, paused.version, 'resume');
+      await vi.waitFor(() => {
+        expect(f.rows.get(task.taskId)?.state.calls).toBe(i + 1);
+      });
+    }
+    const failed = await f.done(task.taskId);
+    expect(failed.state).toMatchObject({
+      status: 'failed',
+      calls: 3,
+      automaticRetry: {used: 2},
+    });
+    await f.service.pollPriceDeferred();
+    expect(f.actions.reviewIntake).toHaveBeenCalledTimes(3);
+    f.actions.reviewIntake.mockResolvedValue(2);
+    await f.service.control(auto, task.taskId, failed.version, 'resume');
+    await vi.waitFor(() => {
+      expect(f.rows.get(task.taskId)?.state.status).toBe('succeeded');
+    });
+    expect(f.actions.reviewIntake).toHaveBeenCalledTimes(4);
+    const result = requireOperationValue(f.rows.get(task.taskId)).state;
+    expect(result.calls).toBe(6); // Three old reviews, one new review, split and tags.
+    expect(result.steps[0]).toMatchObject({
+      kind: 'intake',
+      attempt: 1,
+      complete: true,
+    });
+    expect(result.automaticRetry?.limit).toBe(2);
+  });
   it('resumes drained daily work with its own budget and original progress', async () => {
     const auto = ExecutionAuthority.automation(W, 'new-materials-policy');
     const price = {
@@ -1782,6 +2102,21 @@ describe('owner configured document execution', () => {
       }
     },
   );
+  it('passes the split validator field from a failed run to the task record', async () => {
+    const f = fixture(undefined, gate(1, 1));
+    f.actions.generate.mockResolvedValueOnce({
+      status: 'failed',
+      errorCode: 'ai_provider_invalid_response',
+      currentStep: '拆分校验失败：groups.2.startOrdinal:out_of_order',
+      proposals: [],
+    } as unknown as ProcessingRun);
+    const task = await f.service.start(owner, 'split-error-field', document);
+    expect((await f.done(task.taskId)).state.lastModelFailure).toEqual({
+      stage: 'split',
+      code: 'ai_provider_invalid_response',
+      detail: 'groups.2.startOrdinal:out_of_order',
+    });
+  });
   it('retains scheduled retry authority across a price deferral and still honors disabling it', async () => {
     let retries = 1;
     const g = {
@@ -1921,6 +2256,12 @@ describe('owner configured document execution', () => {
             .filter(([, s]) => s.kind === 'tags')
             .map(([, s]) => s.targetId),
         ).toEqual([P]);
+        expect(f.actions.generate).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({kind: 'tags', targetId: P}),
+          expect.any(String),
+          'response_json:syntax@3720',
+        );
         expect(f.actions.publish).toHaveBeenCalledTimes(
           outcome === 'succeeded' ? 1 : 0,
         );

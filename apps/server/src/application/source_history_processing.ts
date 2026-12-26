@@ -11,13 +11,57 @@ import {
 import {OperationError} from './operation_error.js';
 
 type Task = AgentTask & {runtimeStatus?: string};
+
+// A history checkpoint keeps the original task ID. Follow only verified restarts.
+export async function resolveHistoryTask(
+  task: Task,
+  read: (id: string) => Promise<Task | undefined>,
+): Promise<Task> {
+  if (!task.state.supersededBy) return task;
+  const seen = new Set<string>();
+  while (task.state.supersededBy) {
+    seen.add(task.taskId);
+    const id = task.state.supersededBy;
+    if (seen.has(id)) break;
+    const next = await read(id);
+    if (
+      next?.taskId !== id ||
+      next.workspaceId !== task.workspaceId ||
+      next.state.recovery?.previousTaskId !== task.taskId ||
+      task.request.kind !== 'document' ||
+      next.request.kind !== 'document' ||
+      next.request.snapshotId !== task.request.snapshotId ||
+      next.request.budgetId !== task.request.budgetId
+    )
+      break;
+    task = next;
+  }
+  return task;
+}
+
 export function currentHistoryJob(
   job: NonNullable<HistoryItemResult['job']>,
-  task?: {status?: string | undefined; errorCode?: string | undefined},
+  task?: {
+    taskId?: string | undefined;
+    status?: string | undefined;
+    errorCode?: string | undefined;
+    receipt?: string | undefined;
+  },
 ) {
-  if (!job.taskId || !job.finished || !job.reason || !task?.status) return job;
-  if (['succeeded', 'running', 'queued'].includes(task.status)) {
-    const current = {...job, finished: task.status === 'succeeded'};
+  if (!job.taskId || !task) return job;
+  if (task.taskId && task.taskId !== job.taskId) {
+    job = {...job, taskId: task.taskId};
+    delete job.pausedVersion;
+    delete job.reason;
+    if (task.status === 'paused') job.reason = 'task_paused';
+    if (task.status === 'failed') job.reason = 'task_execution_failed';
+  } else if (!job.finished || !job.reason) return job;
+  const active = task.status === 'running' || task.status === 'queued';
+  const rejected =
+    task.receipt === 'rejected' &&
+    (task.errorCode ?? job.reason) === 'intake_held';
+  if (active || task.status === 'succeeded' || rejected) {
+    const current = {...job, finished: !active};
     delete current.reason;
     return current;
   }
@@ -130,7 +174,9 @@ export async function pauseHistoryTasks(
       if (previous) job.taskId = previous.taskId;
     }
     if (!job?.taskId || job.finished) continue;
-    const task = await ports.read(job.taskId);
+    const task = await resolveHistoryTask(await ports.read(job.taskId), (id) =>
+      ports.read(id),
+    );
     if (task.pauseRequested || task.cancelRequested || task.state.supersededBy)
       continue;
     if (
@@ -169,7 +215,9 @@ export async function advanceHistoryTasks(
   for (const row of rows) {
     const job = row.job;
     if (!job?.taskId || job.finished) continue;
-    const task = await ports.read(job.taskId);
+    const task = await resolveHistoryTask(await ports.read(job.taskId), (id) =>
+      ports.read(id),
+    );
     if (
       task.request.kind !== 'document' ||
       task.request.snapshotId !== row.snapshotId

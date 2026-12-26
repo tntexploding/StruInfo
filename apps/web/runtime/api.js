@@ -12,6 +12,7 @@ const readCommands = new Set([
   'intake_status',
   'news_list',
   'intake_origins',
+  'intake_previews',
   'source_quality_status',
   'annotation_vocabulary',
   'tasks_list',
@@ -22,6 +23,7 @@ const readCommands = new Set([
   'report_pipeline_status',
   'reports_list',
   'report_read',
+  'report_export',
   'history_list',
   'history_status',
   'history_items',
@@ -80,8 +82,13 @@ export async function request(
   options = {},
 ) {
   const reading = isRead(path, body, method);
+  // A failed search can cost a request, but has no document write to reconcile.
+  const query =
+    /^(?:\/api\/v1\/)?research\/commands$/.test(path) &&
+    ['research_answer', 'web_search'].includes(body?.operation);
+  const guardedWrite = !reading && !query;
   const writeKey = method + ' ' + path;
-  if (!reading && uncertainWrites.has(writeKey))
+  if (guardedWrite && uncertainWrites.has(writeKey))
     throw new ApiError('上次操作结果待确认。请刷新页面核对当前状态后再操作。', {
       kind: 'unknown',
     });
@@ -105,6 +112,8 @@ export async function request(
       {
         method,
         credentials: 'same-origin',
+        // The workbench transports reads and writes over the same POST endpoint.
+        struinfoRead: reading,
         signal,
         headers: {
           ...(body === undefined ? {} : {'Content-Type': 'application/json'}),
@@ -125,6 +134,12 @@ export async function request(
         kind: reading ? 'rejected' : 'unknown',
       });
     }
+    if (response.status >= 500 && !value?.error?.code && !value?.issue?.code) {
+      throw new ApiError('服务暂不可用（' + response.status + '）', {
+        status: response.status,
+        kind: guardedWrite ? 'unknown' : 'rejected',
+      });
+    }
     check(value, response.status);
     if (!response.ok)
       throw new ApiError('请求失败（' + response.status + '）', {
@@ -134,7 +149,7 @@ export async function request(
     return value;
   } catch (error) {
     if (
-      !reading &&
+      guardedWrite &&
       (!(error instanceof ApiError) || error.kind === 'unknown')
     ) {
       uncertainWrites.add(writeKey);
@@ -145,6 +160,13 @@ export async function request(
     }
     if (error instanceof ApiError || (reading && options.signal?.aborted))
       throw error;
+    if (query)
+      throw new ApiError(
+        timeout.signal.aborted
+          ? '查询超时。可以重新提问。'
+          : '查询连接中断。可以重新提问。',
+        {kind: timeout.signal.aborted ? 'timeout' : 'network'},
+      );
     if (timeout.signal.aborted)
       throw new ApiError('读取超时，请重新读取', {kind: 'timeout'});
     throw new ApiError(
@@ -180,8 +202,10 @@ export function createClient(getOptions = () => ({})) {
       command('ingestion', operation, input, signal),
     tasks: (operation, input) => command('ai-tasks', operation, input),
     price: (operation, input) => command('ai-price', operation, input),
-    research: (operation, input) => command('research', operation, input),
-    reports: (operation, input) => command('reports', operation, input),
+    research: (operation, input, signal) =>
+      command('research', operation, input, signal),
+    reports: (operation, input, signal) =>
+      command('reports', operation, input, signal),
   };
 }
 export const {command, ingestion, tasks, price, research, reports} =
@@ -258,6 +282,27 @@ export function failure(error) {
     stale_task_version: '任务已更新，请重新读取后操作',
     source_subscription_stale: '来源已更新，请重新读取后合并修改',
     stale_document_publication: '文档已更新，请重新读取后确认',
+    answer_budget_required:
+      '问答额度为 0 元。请到「设置 → AI」填写问答费用上限。',
+    answer_budget_insufficient:
+      '问答剩余额度不足。请到「设置 → AI」查看用量或调高上限。',
+    report_budget_required: '报告额度不足。请到「设置 → AI」查看报告费用上限。',
+    notice_missing: '该通知或发布版本已不可用。',
+    news_unavailable: '快讯不可用，请重新查询。',
+    news_article_processing_disabled: '需要整理这条快讯时，请先转为文章。',
+    report_sources_unavailable: '报告引用的资料已不可用。',
+    report_sources_changed: '引用的原文已更新，请先核对报告。',
+    report_call_budget_exhausted: '这份报告已用完允许的模型调用次数。',
+    ai_pricing_unavailable: '当前模型缺少计费单价，已暂停调用。',
+    ai_provider_unavailable: '模型服务暂不可用。',
+    ai_provider_timeout: '模型响应超时。请稍后再试。',
+    ai_provider_rejected: '模型服务拒绝了请求。',
+    ai_provider_invalid_response: '模型返回的内容格式有误。',
+    ai_provider_incomplete_response: '模型回答不完整。',
+    ai_query_invalid_citations: '回答中的引用未通过核对。',
+    ai_query_no_evidence: '当前范围内没有足够的资料。',
+    ai_query_private_scope_forbidden: 'AI 问答仅使用公开文档。',
+    agent_operation_failed: '服务处理请求时出错，请稍后再试。',
     ai_not_configured: '尚未配置 AI',
     ai_operations_paused: 'AI 已暂停',
     ai_price_window_closed: '等待允许的调用时段',

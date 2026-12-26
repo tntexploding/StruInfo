@@ -68,6 +68,11 @@ export class AgentTaskService {
         1,
     );
   }
+  private async initialRetry() {
+    const limit =
+      (await this.priceGate?.executionSettings?.())?.automaticRetryLimit ?? 0;
+    return limit > 0 ? {limit, used: 0} : undefined;
+  }
   public async start(
     authority: ExecutionAuthority,
     requestKey: string,
@@ -189,8 +194,6 @@ export class AgentTaskService {
               complete: false,
             };
     const now = new Date().toISOString();
-    const retryLimit =
-      (await this.priceGate?.executionSettings?.())?.automaticRetryLimit ?? 0;
     const task: AgentTask = {
       workspaceId: this.workspaceId,
       taskId,
@@ -202,8 +205,7 @@ export class AgentTaskService {
       model:
         request.kind === 'document' || request.kind === 'intake'
           ? requireOperationValue(
-              request.kind === 'intake' ||
-                (await this.actions.isNews(request.snapshotId))
+              request.kind === 'intake'
                 ? this.actions.intakeModel
                 : this.actions.model,
             )
@@ -213,8 +215,8 @@ export class AgentTaskService {
         ...(sourceSplit ? {sourceSplit} : {}),
         // Relation verification remains readable for existing checkpoints, but
         // its semantic trial did not qualify it as a default for new tasks.
-        ...(request.kind === 'document' && retryLimit > 0
-          ? {automaticRetry: {limit: retryLimit, used: 0}}
+        ...(request.kind === 'document' || request.kind === 'intake'
+          ? {automaticRetry: await this.initialRetry()}
           : {}),
         status: 'queued',
         calls: 0,
@@ -371,6 +373,7 @@ export class AgentTaskService {
             status: 'queued',
             calls: 0,
             phase: task.state.phase,
+            automaticRetry: await this.initialRetry(),
             recovery: {
               previousTaskId: taskId,
               firstStartedAt:
@@ -437,16 +440,38 @@ export class AgentTaskService {
             prior = task.state.sourceSplit;
           if (
             task.request.kind !== 'document' ||
-            task.state.status !== 'paused' ||
             !prior ||
             task.cancelRequested ||
             task.state.supersededBy ||
             this.#running.has(taskId) ||
             step?.kind !== 'split' ||
+            !step.sourceSplit ||
+            (step.previousRunIds?.length ?? 0) >= 3
+          )
+            throw new OperationError('conflict', 'recipe_review_unavailable');
+          // A rejected split input has no proposal. Recheck the recipe only
+          // when the owner explicitly selects it, keeping the failed run.
+          if (
+            reviewSplit === 'current_recipe' &&
+            task.state.status === 'failed' &&
+            task.state.errorCode === 'ai_split_input_unsupported' &&
+            step.sourceSplit.outcome === 'ai' &&
+            step.runId &&
+            !step.proposalId &&
+            step.attempt < 3
+          ) {
+            const run = await this.actions.loadRun(step);
+            if (
+              run?.status !== 'failed' ||
+              run.errorCode !== 'ai_split_input_unsupported' ||
+              run.proposals.length
+            )
+              throw new OperationError('conflict', 'recipe_review_unavailable');
+          } else if (
+            task.state.status !== 'paused' ||
+            step.sourceSplit.outcome !== 'review' ||
             (step.runId &&
-              step.sourceSplit?.reason !== 'recipe_boundary_mismatch') ||
-            (step.previousRunIds?.length ?? 0) >= 3 ||
-            step.sourceSplit?.outcome !== 'review'
+              step.sourceSplit.reason !== 'recipe_boundary_mismatch')
           )
             throw new OperationError('conflict', 'recipe_review_unavailable');
           await this.actions.validateRecovery(task);
@@ -483,6 +508,7 @@ export class AgentTaskService {
           }
           const reviewed = {
             ...step,
+            ...(reviewSplit === 'ai_once' ? {attempt: 0} : {}),
             sourceSplit: decision,
             splitReview: {
               action: reviewSplit,
@@ -501,6 +527,9 @@ export class AgentTaskService {
           }
           await this.repository.saveState(this.workspaceId, taskId, {
             ...task.state,
+            ...(reviewSplit === 'ai_once'
+              ? {automaticRetry: await this.initialRetry()}
+              : {}),
             sourceSplit: {
               ...frozen,
               ...(prior.sourceEntryLimit === undefined
@@ -725,6 +754,34 @@ export class AgentTaskService {
               : this.actions.model)
         )
           throw new OperationError('conflict', 'task_model_changed');
+        // Failed daily tasks can only be relaunched by an explicit retry.
+        // Keep the daily admission and all charges; reopen this review only.
+        if (
+          task.actorKind === 'automation' &&
+          task.request.kind === 'document' &&
+          task.state.status === 'failed' &&
+          task.state.errorCode === 'ai_provider_incomplete_response' &&
+          !task.pauseRequested &&
+          !task.cancelRequested &&
+          task.state.calls < task.request.maxModelCalls
+        ) {
+          const review = state.steps.find((s) => !s.complete);
+          if (review?.kind === 'intake' && review.attempt >= 3) {
+            const renewed = {...review, attempt: 0};
+            delete renewed.reviewAttempt;
+            state.steps = state.steps.map((s) => (s === review ? renewed : s));
+            state.automaticRetry = await this.initialRetry();
+          }
+        }
+        // Older restarted rounds saved their checkpoints without the retry policy.
+        if (
+          task.request.kind === 'document' &&
+          state.recovery &&
+          !state.automaticRetry &&
+          !task.pauseRequested &&
+          !task.cancelRequested
+        )
+          state.automaticRetry = await this.initialRetry();
         await save();
         for (;;) {
           task = requireOperationValue(
@@ -766,15 +823,6 @@ export class AgentTaskService {
               return;
             }
             if (task.request.kind === 'document' && state.phase === 'intake') {
-              if (await this.actions.isNews(task.request.snapshotId)) {
-                state = {
-                  ...clearRetryWait(state),
-                  status: 'succeeded',
-                  phase: 'complete',
-                };
-                await save();
-                return;
-              }
               state = {
                 ...state,
                 phase: 'split',
@@ -825,14 +873,14 @@ export class AgentTaskService {
           )
             throw new OperationError('rejected', 'legacy_document_task');
           if (step.kind === 'intake') {
-            if (
+            const changedReview =
               task.request.kind === 'document' &&
               step.receiptVersion !== undefined &&
               !(await this.actions.reviewCheckpointCurrent(
                 task,
                 step.receiptVersion,
-              ))
-            ) {
+              ));
+            if (changedReview) {
               step = {...step};
               delete step.receiptVersion;
             }
@@ -854,6 +902,12 @@ export class AgentTaskService {
             }
             if (needsCall) {
               await this.priceGate?.check();
+              // A new review gets its own attempts. Keep all calls charged to this task.
+              if (changedReview) {
+                step.attempt = 0;
+                delete step.reviewAttempt;
+                state.automaticRetry = await this.initialRetry();
+              }
               if (
                 (task.request.kind !== 'document' &&
                   task.request.kind !== 'intake') ||
@@ -877,7 +931,84 @@ export class AgentTaskService {
                 steps: state.steps.map((s, i) => (i === index ? step : s)),
               };
               if (!(await reserveAttempt(task))) return;
-              const reviewedVersion = await this.actions.reviewIntake(task);
+              const reviewedVersion = await this.actions.reviewIntake(
+                task,
+                async <T>(send: () => Promise<T>) => {
+                  const retry = state.automaticRetry;
+                  if (
+                    !retry ||
+                    step.reviewAttempt ||
+                    step.attempt >= 3 ||
+                    retry.used >= retry.limit
+                  )
+                    return;
+                  const live = requireOperationValue(
+                    await this.repository.read(this.workspaceId, taskId),
+                  );
+                  const limit =
+                    (await this.priceGate?.executionSettings?.())
+                      ?.automaticRetryLimit ?? 0;
+                  if (
+                    (live.request.kind !== 'document' &&
+                      live.request.kind !== 'intake') ||
+                    state.calls >= live.request.maxModelCalls ||
+                    retry.used >= limit ||
+                    this.stopping() ||
+                    live.cancelRequested ||
+                    live.pauseRequested ||
+                    (await this.checkAutomation(live))
+                  )
+                    return;
+
+                  const previous = state;
+                  const first = step;
+                  const used = retry.used + 1;
+                  try {
+                    await this.priceGate?.check();
+                    step = {
+                      ...step,
+                      attempt: step.attempt + 1,
+                      reviewAttempt: 1,
+                    };
+                    state = {
+                      ...state,
+                      calls: state.calls + 1,
+                      automaticRetry: {...retry, used},
+                      steps: state.steps.map((s, i) =>
+                        i === index ? step : s,
+                      ),
+                    };
+                    await save();
+                    if (
+                      live.request.kind !== 'document' ||
+                      !live.request.budgetId
+                    )
+                      return await send();
+                    let value: T | undefined;
+                    await requireOperationValue(this.priceGate?.withBudget)(
+                      live.request.budgetId,
+                      async () => {
+                        value = await send();
+                      },
+                      {
+                        taskId,
+                        automaticRetryAttempt: used,
+                        ...(live.actorKind === 'automation'
+                          ? {ingestion: true}
+                          : {}),
+                      },
+                    );
+                    return value;
+                  } catch (error) {
+                    // A closed price window or an insufficient reservation sent no correction.
+                    if (!isAiDispatchWait(error)) throw error;
+                    state = previous;
+                    step = first;
+                    await save();
+                    return;
+                  }
+                },
+              );
               if (reviewedVersion !== undefined)
                 step = {...step, receiptVersion: reviewedVersion};
               unsentAttempt = undefined;
@@ -1086,7 +1217,7 @@ export class AgentTaskService {
                     safeCode(
                       failedRun.errorCode ?? 'proposal_generation_incomplete',
                     ),
-                    tagValidationDetail(failedRun.currentStep),
+                    modelValidationDetail(failedRun.currentStep),
                   ),
                 };
               }
@@ -1106,7 +1237,13 @@ export class AgentTaskService {
               steps: state.steps.map((s, i) => (i === index ? step : s)),
             };
             if (!(await reserveAttempt(task))) return;
-            run = await this.actions.generate(task, step, key);
+            // A failed batch can contain different errors for different entries.
+            const tagRetryDetail =
+              step.kind === 'tags' &&
+              run?.errorCode === 'ai_provider_invalid_response'
+                ? modelValidationDetail(run.currentStep)
+                : undefined;
+            run = await this.actions.generate(task, step, key, tagRetryDetail);
             proposal = run.proposals[0];
             noRelation =
               task.request.kind === 'document' &&
@@ -1116,7 +1253,7 @@ export class AgentTaskService {
               throw new OperationError(
                 'rejected',
                 safeCode(run.errorCode ?? 'proposal_generation_incomplete'),
-                tagValidationDetail(run.currentStep),
+                modelValidationDetail(run.currentStep),
               );
             unsentAttempt = undefined;
           }
@@ -1491,9 +1628,9 @@ export function taskNeedsRestart(task: AgentTask): boolean {
   );
 }
 
-function tagValidationDetail(step?: string) {
+function modelValidationDetail(step?: string) {
   return step
-    ?.match(/^标签校验失败：([a-zA-Z0-9_.@:,;-]{1,160})$/u)?.[1]
+    ?.match(/^(?:标签|拆分)校验失败：([a-zA-Z0-9_.@:,;-]{1,160})$/u)?.[1]
     ?.slice(0, 120);
 }
 

@@ -14,5 +14,6 @@ export interface InformationDocumentTagRepositoryPort {
   loadCurrentDocumentTags(
     workspaceId: string,
     includePrivate: boolean,
+    snapshotIds?: readonly string[],
   ): Promise<readonly Readonly<CurrentInformationDocumentTags>[]>;
 }

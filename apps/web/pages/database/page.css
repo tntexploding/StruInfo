@@ -128,7 +128,9 @@ summary::-webkit-details-marker{display:none}
 .inline-checks{margin:0;padding:0;border:0;display:flex;flex-wrap:wrap;gap:13px}
 .inline-checks legend{font-size:14px;color:var(--muted);margin-bottom:10px}
 :scope.database-options .inline-checks label,:scope.database-options .check-label{display:inline-flex;align-items:center;gap:7px;font-size:14px;font-weight:400;color:var(--ink);line-height:1.5}
-:scope.database-options input[type=checkbox]{appearance:auto;accent-color:#e8c57a;width:15px;height:15px;min-height:0;margin:0;padding:0;flex:none}
+:scope.database-options input[type=checkbox]:not(.switch){appearance:auto;accent-color:#e8c57a;width:15px;height:15px;min-height:0;margin:0;padding:0;flex:none}
+.answer-price{display:flex;align-items:center;justify-content:space-between;gap:16px;cursor:pointer;font-size:14px;color:var(--ink)}
+.answer-price small{display:block}
 .config-footer{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:9px;padding-top:16px;border-top:1px solid #ffffff12}
 :scope.database-options .result-space{top:220px;display:flex;flex-direction:column;min-height:0}
 .result-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px;flex:none}
@@ -172,6 +174,16 @@ summary::-webkit-details-marker{display:none}
 :scope.database-options .sample-field{font-size:14px}
 :scope.database-options :is(.sample-field input,.sample-field select,.sample-field textarea){font-size:14px}
 :scope.database-options .form-grid{gap:16px}
+:scope.database-options .report-filters{grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(168px,auto);align-items:end;margin-bottom:10px}
+:scope.database-options .report-filters>.wide{grid-column:span 2}
+:scope.database-options .report-filters .action-list,.report-pager{display:flex;justify-content:flex-end;align-items:center;gap:10px}
+.report-filters .compact-action{height:44px}
+.report-pager:not(:empty){padding-top:16px;font-size:14px;color:var(--muted)}
+@media(max-width:650px){
+  :scope.database-options .report-filters{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+  :scope.database-options .report-filters .action-list{flex-wrap:nowrap;gap:6px}
+  .report-filters .compact-action{padding-inline:10px}
+}
 
 }
 }

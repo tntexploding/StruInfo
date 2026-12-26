@@ -132,7 +132,7 @@ export function scheduleForm() {
     annotationFields() +
     '</div></div></details>' +
     '<div class="inline-checks"><label><input type="checkbox" name="enabled">启用计划</label><label><input type="checkbox" name="publish">生成后发布到站内</label></div>' +
-    '<p class="field-note">AI 生成沿用已有预算和价格时段。默认不启用计划。</p>' +
+    '<p class="field-note">AI 报告使用「设置 → AI」中的报告额度。</p>' +
     '<footer class="form-footer"><button class="primary-action compact-action" type="submit">保存计划</button></footer></form>'
   );
 }

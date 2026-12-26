@@ -19,10 +19,11 @@ export class PostgresTopicRepository implements TopicRepository {
     );
     return r.rows[0] ? decode(r.rows[0]) : undefined;
   }
-  async list(kind: 'topic' | 'job') {
+  async list(kind: 'topic' | 'job', limit?: number, entryId?: string) {
+    // UUID prefilter only. The service still checks input membership and visibility.
     const r = await this.pool.query(
-      'SELECT * FROM struinfo.content_organization_record WHERE workspace_id=$1 AND kind=$2 ORDER BY updated_at DESC,record_id',
-      [this.workspaceId, kind],
+      'SELECT * FROM struinfo.content_organization_record WHERE workspace_id=$1 AND kind=$2 AND ($4::text IS NULL OR strpos(value_text,$4)>0) ORDER BY updated_at DESC,record_id LIMIT $3',
+      [this.workspaceId, kind, limit ?? null, entryId ?? null],
     );
     return r.rows.map(decode);
   }

@@ -23,6 +23,71 @@ const FIRST_TEXT = 'Alpha source.';
 const SECOND_TEXT = 'Beta source.';
 
 describe('InformationEntry restructuring', () => {
+  it('replays an exact sponsored issue without permitting partial or missing columns', () => {
+    const lead = '# Weekly notes 😀\n\n## Offer (Sponsored)\n\nBuy now.\n\n';
+    const a = '## 1 - Storage\n\nTwo replicas keep the data available.\n\n';
+    const ad = '## Event (Sponsored)\n\nBook a seat.\n\n';
+    const b = '## 2 - Radio\n\nThe receiver samples both channels.';
+    const text = lead + a + ad + b;
+    const size = (s: string) => Array.from(s).length;
+    const whole = {
+      ...fragment(FIRST_FRAGMENT_ID, 0, text),
+      nodeKind: 'document',
+      codePointRange: {start: 0, end: size(text)},
+    };
+    const snapshot = {
+      ...snapshotFixture(),
+      structures: [
+        {structureId: STRUCTURE_ID, normalizedText: text, fragments: [whole]},
+      ],
+    };
+    const group = (
+      titlePath: string,
+      startCodePoint: number,
+      endCodePoint: number,
+    ) => ({
+      titlePath,
+      fragments: [
+        {fragmentId: FIRST_FRAGMENT_ID, startCodePoint, endCodePoint},
+      ],
+    });
+    const old = prepareManualSplitInformationEntries(snapshot, [
+      group('Issue', 0, size(text)),
+    ])?.[0];
+    if (!old) throw new Error('missing original issue');
+    const entries = [currentEntry(old, 0, false)];
+    const first = group('Storage', size(lead), size(lead + a));
+    const second = group('Radio', size(lead + a + ad), size(text));
+    const plan = prepareInformationEntryRestructure(
+      snapshot,
+      entries,
+      [first, second],
+      [],
+    );
+    expect(plan?.resultingEntries.map((e) => e.value.body)).toEqual([a, b]);
+    expect(plan?.lineage.map((link) => link.predecessorEntryId)).toEqual([
+      old.entryId,
+      old.entryId,
+    ]);
+    expect(
+      prepareManualSplitInformationEntries(snapshot, [first, second]),
+    ).toBeUndefined();
+    expect(
+      prepareInformationEntryRestructure(snapshot, entries, [first], []),
+    ).toBeUndefined();
+    for (const delta of [-1, 1]) {
+      const shifted = group('Radio', size(lead + a + ad) + delta, size(text));
+      expect(
+        prepareInformationEntryRestructure(
+          snapshot,
+          entries,
+          [first, shifted],
+          [],
+        ),
+      ).toBeUndefined();
+    }
+  });
+
   it('restructures a whole CommonMark entry without losing source bytes or lineage', () => {
     const original = snapshotFixture();
     const text = FIRST_TEXT + '\n\n' + SECOND_TEXT;

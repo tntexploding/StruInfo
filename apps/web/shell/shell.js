@@ -8,7 +8,7 @@ const links = [
   ['reading', '文档阅读', 'file'],
   ['database', '数据库', 'database'],
 ];
-export function mountShell() {
+export function mountShell(initialWorkspace) {
   const rail = document.querySelector('#primary-nav');
   rail.innerHTML =
     '<a class="identity" href="#/overview"><span class="si-mark">SI</span><span>StruInfo<small>个人知识库</small></span></a><nav aria-label="工作区">' +
@@ -58,13 +58,13 @@ export function mountShell() {
     checking = false,
     timer;
   const button = document.querySelector('#connection-status');
-  const refresh = async () => {
+  const refresh = async (workspace) => {
     clearTimeout(timer);
     if (document.hidden || checking) return;
     checking = true;
     const results = await Promise.allSettled([
       request('/health/ready'),
-      request('workspace'),
+      workspace ?? request('workspace'),
       ingestion('system_status'),
     ]);
     status = results;
@@ -94,7 +94,7 @@ export function mountShell() {
   document.addEventListener('visibilitychange', () =>
     document.hidden ? clearTimeout(timer) : void refresh(),
   );
-  void refresh();
+  void refresh(initialWorkspace);
   paintIcons(rail);
 }
 export function selectPage(id, title) {

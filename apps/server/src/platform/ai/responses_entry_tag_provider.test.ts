@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import type {TagFailureRecorder} from './tag_failure_store.js';
 import {describe, it, expect, vi} from 'vitest';
 import {
   ResponsesEntryTagProvider,
@@ -307,6 +308,133 @@ describe('single tag output', () => {
       'NRB 负责设定费率。',
     ]);
   });
+  it('recovers a missing signed lead once without replacing explicit evidence', () => {
+    const base = entry();
+    const intro = '[Jane Parker](https://example.invalid/bio) wrote:';
+    const body =
+      intro +
+      '\n\n> Costs fell.\n\nAnother observation.\n\n---\n\n> A separate quote.';
+    const row = {...base, value: {...base.value, body}};
+    const {passages} = annotationModelSubject(row);
+    expect(passages.map((p) => [p.id, p.quoteLeadId])).toEqual([
+      ['E0:P0', undefined],
+      ['E0:P1', 'E0:P0'],
+      ['E0:P2', undefined],
+      ['E0:P4', undefined],
+    ]);
+    const decode = (supportingEvidenceIds: string[]) =>
+      decodeAnnotationResponse(
+        {
+          status: 'complete',
+          note: '',
+          labels: [],
+          claims: [
+            {
+              statement: 'Jane Parker认为费用下降。',
+              speaker: 'Jane Parker',
+              stance: 'reports',
+              conditions: '',
+              time: '',
+              evidenceId: 'E0:P1',
+              supportingEvidenceIds,
+            },
+          ],
+        },
+        row,
+        vocabulary,
+      );
+    expect(decode([])).toEqual(decode(['E0:P0']));
+    expect(decode(['E0:P1']).claims).toEqual([]);
+    expect(decode(['E0:P2']).claims).toEqual([]);
+    expect(decode(['E0:P0']).claims).toMatchObject([
+      {
+        evidence: {quote: '> Costs fell.'},
+        supportingEvidence: [{quote: intro}],
+      },
+    ]);
+  });
+  it('cites the original linked introduction for later sentences of the same quotation', () => {
+    const base = entry();
+    const intro =
+      'Jane Parker [looks at another approach in 2025](https://example.invalid/view)';
+    const body =
+      '😀\n\n' +
+      intro +
+      '\n\n> ' +
+      'The cost fell. '.repeat(38) +
+      'We saved money.';
+    const row = {...base, value: {...base.value, body}};
+    const {passages} = annotationModelSubject(row);
+    const last = required(passages.at(-1));
+    expect(last.text).not.toContain('>');
+    expect(last.quoteLeadId).toBe('E0:P1');
+    const claim = {
+      statement: '对 Jane Parker 来说，费用下降了。',
+      speaker: 'Jane Parker',
+      stance: 'reports',
+      conditions: '',
+      time: '2025',
+      evidenceId: last.id,
+    };
+    const result = decodeAnnotationResponse(
+      {
+        status: 'complete',
+        note: '',
+        labels: [],
+        claims: [
+          claim,
+          {...claim, statement: '费用下降了。', speaker: 'John Baker'},
+        ],
+      },
+      row,
+      vocabulary,
+    );
+    expect(result.claims).toMatchObject([
+      {
+        time: '',
+        evidence: {quote: last.text},
+        supportingEvidence: [{quote: intro, start: 3}],
+      },
+    ]);
+    expect(result.status).toBe('partial');
+  });
+  it('does not infer authors from questions, unrelated paragraphs, hidden names or code', () => {
+    const base = entry();
+    for (const lead of [
+      'Did Jane Parker agree?',
+      'Jane Parker asked John Baker:',
+      'Jane Parker says [John Baker wrote this](https://example.invalid/view)',
+      'Jane Parker finished a report.',
+      '[Author](https://example.invalid/Jane-Parker) wrote:',
+      'Jane Parker wrote:\n\n---',
+      'Jane Parker wrote:\n\n> Another quotation.',
+      '~~~md\n\nJane Parker wrote:',
+    ]) {
+      const body = lead + '\n\n> Costs fell.';
+      const row = {...base, value: {...base.value, body}};
+      const last = required(annotationModelSubject(row).passages.at(-1));
+      const result = decodeAnnotationResponse(
+        {
+          status: 'complete',
+          note: '',
+          labels: [],
+          claims: [
+            {
+              statement: 'Jane Parker认为费用下降。',
+              speaker: 'Jane Parker',
+              stance: 'reports',
+              conditions: '',
+              time: '',
+              evidenceId: last.id,
+            },
+          ],
+        },
+        row,
+        vocabulary,
+      );
+      expect(result.claims, lead).toEqual([]);
+    }
+  });
   it('checks attribution against the primary passage and keeps independent supported claims', () => {
     const fixture = entry();
     const row = {
@@ -533,7 +661,83 @@ describe('single tag output', () => {
     });
   });
 
-  it('reports the invalid field without retaining model text', async () => {
+  it('binds a single reply locally and accepts an omitted definition without inventing one', async () => {
+    const value = payload();
+    const label = required(value.annotations.labels[0]);
+    Reflect.deleteProperty(label, 'meaning');
+    const fetcher = vi.fn<OpenAiFetch>(() =>
+      Promise.resolve(responseEnvelope({items: [value]})),
+    );
+    const r = await new ResponsesEntryTagProvider(config, fetcher).proposeTags(
+      entry(),
+    );
+    expect(r.annotations.labels[0]?.term.meaning).toBe('');
+    expect(requestBody(fetcher.mock.calls[0]).input).not.toContain(
+      entry().entryId,
+    );
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+  it('corrects the failed format on a single retry without copying diagnostics or weakening validation', async () => {
+    const fetcher = vi.fn<OpenAiFetch>(() =>
+      Promise.resolve(responseEnvelope({...payload(), unexpected: 'extra'})),
+    );
+    const provider = new ResponsesEntryTagProvider(config, fetcher);
+    for (const detail of [
+      undefined,
+      'response_json:syntax@1320',
+      'tags_fields:extra',
+      'annotations:unrecognized_keys',
+      'private.diagnostic',
+      'tags_fields:misplaced',
+      'claims:invalid_type',
+      'response_json:duplicate_key',
+      'batch_identity',
+    ]) {
+      await expect(
+        provider.proposeTags(entry(), detail),
+      ).resolves.toMatchObject({
+        summary: 'Synthetic',
+      });
+    }
+    const bodies = fetcher.mock.calls.map(requestBody);
+    expect(new Set(bodies.map((b) => b.input)).size).toBe(1);
+    const instructions = bodies.map((b) => b.instructions);
+    expect(instructions[0]).not.toContain('The previous');
+    expect(instructions[1]).toContain('previous reply was invalid JSON');
+    expect(instructions[1]).not.toContain('1320');
+    expect(instructions[2]).toContain('previous item had extra fields');
+    expect(instructions[3]).toContain(
+      'previous annotations object had extra fields',
+    );
+    expect(instructions[4]).toBe(instructions[0]);
+    expect(instructions[5]).toContain('Close the labels array');
+    expect(instructions[6]).toBe(instructions[5]);
+    expect(instructions[7]).toContain('each field exactly once');
+    expect(instructions[8]).toContain('only one row');
+  });
+  it('rejects misplaced claims or labels even with a valid copy inside annotations', async () => {
+    const valid = payload();
+    for (const row of [
+      {...valid, claims: []},
+      {...valid, labels: valid.annotations.labels},
+      {
+        ...valid,
+        annotations: {...valid.annotations, claims: undefined},
+        claims: [],
+      },
+      {items: [valid], claims: []},
+    ]) {
+      const p = new ResponsesEntryTagProvider(config, () =>
+        Promise.resolve(responseEnvelope(row)),
+      );
+      await expect(p.proposeTags(entry())).rejects.toMatchObject({
+        code: 'ai_provider_invalid_response',
+        detail: 'tags_fields:misplaced',
+      });
+    }
+  });
+
+  it('reports the invalid field without including model text in task errors', async () => {
     const invalid = payload();
     const [label] = invalid.annotations.labels;
     if (!label) throw new Error('Missing fixture label');
@@ -880,7 +1084,62 @@ describe('single tag output', () => {
       expect(fetcher).toHaveBeenCalledTimes(1);
     },
   );
-  it('rejects foreign evidence, duplicate output fields and private entries without retries', async () => {
+  it('ignores extra metadata at each level without changing the result or the requested schema', async () => {
+    const clean = payload();
+    const claim = {
+      statement: 'Synthetic public body',
+      speaker: '',
+      stance: 'reports',
+      conditions: '',
+      time: '',
+      evidenceId: 'E0:P0',
+    };
+    const valid = {
+      ...clean,
+      annotations: {...clean.annotations, claims: [claim]},
+    };
+    const extra = {
+      ...valid,
+      contentKeywords: ['duplicate'],
+      annotations: {
+        ...valid.annotations,
+        debug: 'ignore',
+        labels: clean.annotations.labels.map((label) => ({
+          ...label,
+          confidence: 1,
+        })),
+        claims: [{...claim, quote: 'invented'}],
+      },
+    };
+    const fetcher = vi
+      .fn<OpenAiFetch>()
+      .mockResolvedValueOnce(responseEnvelope(valid))
+      .mockResolvedValueOnce(responseEnvelope({items: [extra], trace: true}));
+    const record = vi.fn();
+    const provider = new ResponsesEntryTagProvider(
+      config,
+      fetcher,
+      undefined,
+      record,
+    );
+    const expected = await provider.proposeTags(entry());
+    expect(await provider.proposeTags(entry())).toEqual(expected);
+    expect(record).not.toHaveBeenCalled();
+    expect(requestBody(fetcher.mock.calls[0]).text.format.schema).toMatchObject(
+      {
+        additionalProperties: false,
+        properties: {
+          items: {
+            items: {
+              additionalProperties: false,
+              properties: {annotations: {additionalProperties: false}},
+            },
+          },
+        },
+      },
+    );
+  });
+  it('rejects foreign evidence, missing fields and private entries without retries', async () => {
     let output: Record<string, unknown> = payload('E9:P0');
     const fetcher = vi.fn<OpenAiFetch>(() =>
       Promise.resolve(responseEnvelope(output)),
@@ -890,8 +1149,10 @@ describe('single tag output', () => {
       code: 'ai_provider_invalid_response',
     });
     output = {...payload(), contentKeywords: ['duplicate']};
+    delete output.subjectEvidenceIds;
     await expect(p.proposeTags(entry())).rejects.toMatchObject({
       code: 'ai_provider_invalid_response',
+      detail: 'tags_fields:missing_subjectEvidenceIds',
     });
     await expect(p.proposeTags(entry(true))).rejects.toMatchObject({
       code: 'ai_provider_rejected',
@@ -1053,14 +1314,19 @@ describe('single tag output', () => {
       });
     }
   });
-  it('accepts only unambiguous row wrappers and dangling separators, preserving quoted punctuation', async () => {
+  it('repairs unambiguous separators and literal whitespace once, preserving quoted punctuation and evidence', async () => {
     const row = {
       entryId: entry().entryId,
       expectedRevision: entry().revision,
       ...payload(),
-      summary: 'Synthetic,} object',
+      summary: 'Synthetic,} object，：「A」 "quoted" \\ \n\tdata',
     };
-    const raw = JSON.stringify(row).slice(0, -1) + ',}';
+    const raw =
+      JSON.stringify(row)
+        .slice(0, -1)
+        .replace(',"subjectEvidenceIds"', ' "subjectEvidenceIds"')
+        .replace(',"annotations":', '，"annotations"：')
+        .replace('\\n\\t', '\n\t') + ',}';
     const fetcher = vi.fn<OpenAiFetch>(() =>
       Promise.resolve(
         new Response(
@@ -1077,8 +1343,165 @@ describe('single tag output', () => {
       config,
       fetcher,
     ).proposeTags(entry());
-    expect(result.summary).toBe(row.summary);
+    expect(result.summary).toBe(row.summary.replace('\n\t', ' '));
+    expect(result.annotations.labels[0]).toMatchObject({
+      evidence: {quote: entry().value.body},
+    });
     expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+  it('repairs one premature close only in broken single-item JSON and preserves evidence checks', async () => {
+    const broken = (id = 'E0:P0') =>
+      JSON.stringify({items: [payload(id)]}).replace(
+        '],"claims":',
+        ']},"claims":',
+      );
+    const provider = (text: string) =>
+      new ResponsesEntryTagProvider(config, () =>
+        Promise.resolve(textEnvelope(text)),
+      );
+    const rejected = {code: 'ai_provider_invalid_response'};
+    await expect(
+      provider(broken()).proposeTags(entry()),
+    ).resolves.toMatchObject({
+      annotations: {
+        labels: [{evidence: {quote: entry().value.body}}],
+        claims: [],
+      },
+    });
+    await expect(
+      provider(broken('E9:P0')).proposeTags(entry()),
+    ).rejects.toMatchObject(rejected);
+    const duplicate = broken().replace(
+      '"claims":[]',
+      '"claims":[],"claims":[]',
+    );
+    await expect(
+      provider(duplicate).proposeTags(entry()),
+    ).rejects.toMatchObject({
+      ...rejected,
+      detail: 'response_json:duplicate_key',
+    });
+    const second = {
+      ...entry(),
+      entryId: '77777777-7777-4777-8777-777777777777',
+    };
+    await expect(
+      provider(broken()).proposeTagsBatch([entry(), second]),
+    ).rejects.toHaveProperty(
+      'detail',
+      expect.stringContaining('response_json:syntax'),
+    );
+  });
+  it('preserves literal escaped Markdown brackets without accepting arbitrary JSON escapes', async () => {
+    const read = (summary: string) => {
+      const raw = JSON.stringify({items: [payload()]}).replace(
+        '"summary":"Synthetic"',
+        '"summary":"' + summary + '"',
+      );
+      return new ResponsesEntryTagProvider(config, () =>
+        Promise.resolve(textEnvelope(raw)),
+      ).proposeTags(entry());
+    };
+    await expect(read('\\[Demo\\]')).resolves.toMatchObject({
+      summary: '\\[Demo\\]',
+    });
+    await expect(read('\\q')).rejects.toMatchObject({
+      code: 'ai_provider_invalid_response',
+    });
+  });
+  it('keeps the original invalid output once without logging prompts or accepting duplicate keys', async () => {
+    const duplicate = JSON.stringify({items: [payload()]}).replace(
+      '"summary":',
+      '"summ\\u0061ry":"hidden","summary":',
+    );
+    const invalid = JSON.stringify({items: [payload('E8:P9')]}).replace(
+      ',"annotations"',
+      ' "annotations"',
+    );
+    const fetcher = vi
+      .fn<OpenAiFetch>()
+      .mockResolvedValueOnce(textEnvelope(duplicate))
+      .mockResolvedValueOnce(textEnvelope(invalid))
+      .mockResolvedValueOnce(textEnvelope('{"items":['));
+    const record = vi.fn<TagFailureRecorder>().mockResolvedValue(undefined);
+    const provider = new ResponsesEntryTagProvider(
+      config,
+      fetcher,
+      undefined,
+      record,
+    );
+    await expect(provider.proposeTags(entry())).rejects.toMatchObject({
+      detail: 'response_json:duplicate_key',
+    });
+    await expect(provider.proposeTags(entry())).rejects.toMatchObject({
+      detail: 'unknown_evidence',
+    });
+    record.mockRejectedValueOnce(new Error('disk error'));
+    await expect(provider.proposeTags(entry())).rejects.toMatchObject({
+      detail: 'response_json:incomplete@10',
+    });
+    await expect(provider.proposeTags(entry(true))).rejects.toMatchObject({
+      code: 'ai_provider_rejected',
+    });
+    expect(record.mock.calls.map((call) => call[0].text)).toEqual([
+      duplicate,
+      invalid,
+      '{"items":[',
+    ]);
+    expect(record.mock.calls[1]?.[0]).toEqual({
+      text: invalid,
+      model: config.model,
+      promptVersion: provider.promptVersion,
+      snapshotId: entry().snapshotId,
+      failures: [
+        {
+          entryId: entry().entryId,
+          revision: entry().revision,
+          detail: 'unknown_evidence',
+        },
+      ],
+    });
+    expect(fetcher).toHaveBeenCalledTimes(3);
+  });
+  it('recovers a missing separator between batch rows and records only the mismatched identity', async () => {
+    const first = entry();
+    const second = {...first, entryId: '66666666-6666-4666-8666-666666666666'};
+    const text = JSON.stringify({
+      items: [
+        {
+          ...payload(),
+          entryId: second.entryId,
+          expectedRevision: second.revision + 1,
+        },
+        {
+          ...payload(),
+          entryId: first.entryId,
+          expectedRevision: first.revision,
+        },
+      ],
+    }).replace('},{', '} {');
+    const record = vi.fn();
+    const provider = new ResponsesEntryTagProvider(
+      config,
+      () => Promise.resolve(textEnvelope(text)),
+      undefined,
+      record,
+    );
+    const results = await provider.proposeTagsBatch([first, second]);
+    expect(results[0]).toHaveProperty('result');
+    expect(results[1]).toMatchObject({errorDetail: 'batch_identity'});
+    expect(record).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        text,
+        failures: [
+          {
+            entryId: second.entryId,
+            revision: second.revision,
+            detail: 'batch_identity',
+          },
+        ],
+      }),
+    );
   });
   it('rejects malformed JSON and a foreign row without issuing another request', async () => {
     const fetcher = vi
@@ -1124,13 +1547,16 @@ function responseEnvelope(payload: Record<string, unknown>): Response {
             },
           ],
         };
+  return textEnvelope(JSON.stringify(output));
+}
+function textEnvelope(text: string): Response {
   return new Response(
     JSON.stringify({
       status: 'completed',
       output: [
         {
           type: 'message',
-          content: [{type: 'output_text', text: JSON.stringify(output)}],
+          content: [{type: 'output_text', text}],
         },
       ],
     }),

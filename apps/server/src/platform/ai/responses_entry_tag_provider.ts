@@ -13,7 +13,9 @@ import {
   type AnnotationVocabulary,
 } from '../../modules/entries/structured_annotations.js';
 import {documentProcessingInstructions} from '../../modules/processing/document_processing_standard.js';
-import {parseResponseJson} from './response_json.js';
+import {parseResponseJson, responseJsonFailure} from './response_json.js';
+import {normalizeTagJson} from './tag_response_json.js';
+import type {TagFailureRecorder} from './tag_failure_store.js';
 import {
   MAXIMUM_AI_BATCH_ENTRIES,
   MAXIMUM_TAG_BATCH_CHARACTERS,
@@ -39,9 +41,31 @@ import {
   RESPONSE_METADATA_INSTRUCTIONS,
 } from './responses_metadata.js';
 
-export const OPENAI_TAG_PROMPT_VERSION = 'struinfo.openai-entry-tags.v29';
+export const OPENAI_TAG_PROMPT_VERSION = 'struinfo.openai-entry-tags.v34';
 
 const MAXIMUM_RESPONSE_BYTES = 1024 * 1024;
+
+// Only send fixed instructions. Never copy diagnostic text or prior output.
+function tagRetryInstruction(detail: string | undefined) {
+  if (!detail) return;
+  if (detail === 'response_json:duplicate_key')
+    return 'Write each field exactly once. In particular, do not repeat wording, note or partialEvidenceId. Do not append corrections.';
+  if (detail === 'batch_identity')
+    return 'Return only one row for this item. Do not add an empty row or include any other item.';
+  if (
+    detail === 'tags_fields:misplaced' ||
+    detail.split(';').includes('claims:invalid_type')
+  )
+    return 'Regenerate the item. Put labels and claims inside annotations. Close the labels array, then write the claims array before closing annotations. Never put either field beside annotations. Use claims: [] if no claim has evidence.';
+  if (
+    /^response_json:(?:syntax|string|incomplete)@(?:\d+|unknown)$/u.test(detail)
+  )
+    return 'The previous reply was invalid JSON. Regenerate the full object. Escape quotations and newlines inside strings, check commas between fields and close every array and object. Keep labels and claims inside annotations.';
+  if (detail === 'tags_fields:extra')
+    return 'The previous item had extra fields. Return exactly three keys in items[0]: summary, subjectEvidenceIds and annotations. Put labels and claims inside annotations.';
+  if (detail.split(';').includes('annotations:unrecognized_keys'))
+    return 'The previous annotations object had extra fields. Use exactly status, note, partialEvidenceId, labels and claims inside annotations.';
+}
 
 export type OpenAiFetch = (
   input: string | URL | Request,
@@ -59,6 +83,7 @@ export class ResponsesEntryTagProvider implements AiTagProposalProviderPort {
     config: Readonly<AiProposalProviderConfig>,
     fetchImplementation: OpenAiFetch = globalThis.fetch,
     private readonly vocabulary?: () => Promise<AnnotationVocabulary>,
+    private readonly recordFailure?: TagFailureRecorder,
   ) {
     this.#config = config;
     this.#fetch = fetchImplementation;
@@ -72,10 +97,15 @@ export class ResponsesEntryTagProvider implements AiTagProposalProviderPort {
 
   public async proposeTags(
     entry: Readonly<CurrentInformationEntry>,
+    retryDetail?: string,
   ): Promise<Readonly<AiTagProposalProviderResult>> {
     if (entry.value.isPrivate)
       throw new AiTagProposalProviderError('ai_provider_rejected');
-    const [item] = await this.propose([entry], 'struinfo_entry_tag_proposal');
+    const [item] = await this.propose(
+      [entry],
+      'struinfo_entry_tag_proposal',
+      retryDetail,
+    );
     if (!item) fail('batch_identity');
     if ('errorDetail' in item) fail(item.errorDetail);
     return item.result;
@@ -100,6 +130,7 @@ export class ResponsesEntryTagProvider implements AiTagProposalProviderPort {
   private async propose(
     entries: readonly Readonly<CurrentInformationEntry>[],
     name: 'struinfo_entry_tag_proposal' | 'struinfo_entry_tag_batch',
+    retryDetail?: string,
   ) {
     const vocabulary = withDefaultAnnotationDimensions(
       (await this.vocabulary?.()) ?? EMPTY_ANNOTATION_VOCABULARY,
@@ -121,10 +152,12 @@ export class ResponsesEntryTagProvider implements AiTagProposalProviderPort {
       meaning: t.meaning,
     }));
     const purpose = dimensions.find((d) => d.role === 'purpose');
+    const single = name === 'struinfo_entry_tag_proposal';
     const items = entries.map((e) => {
-      const {functionEvidenceId, ...subject} = annotationModelSubject(e);
+      const {functionEvidenceId, entryId, ...subject} =
+        annotationModelSubject(e);
       return {
-        expectedRevision: e.revision,
+        ...(!single ? {entryId, expectedRevision: e.revision} : {}),
         ...subject,
         ...(purpose && functionEvidenceId
           ? {
@@ -153,7 +186,8 @@ export class ResponsesEntryTagProvider implements AiTagProposalProviderPort {
       Array.from(input).length > MAXIMUM_TAG_BATCH_CHARACTERS
     )
       throw new AiTagProposalProviderError('ai_provider_rejected');
-    const payload = await this.request({
+    const correction = tagRetryInstruction(retryDetail);
+    const text = await this.request({
       model: this.#config.model,
       ...responsesOptions(this.#config),
       store: false,
@@ -169,10 +203,15 @@ export class ResponsesEntryTagProvider implements AiTagProposalProviderPort {
         ANNOTATION_INSTRUCTIONS,
         'annotationUnit says whether this item is one section or a whole document. Position is its one-based position in the source, independent of this request batch. Judge only the supplied unit. For partial, set partialEvidenceId to the ID of a body passage that itself shows the local gap and explain that passage in note. For every other status set partialEvidenceId to null. An annual summary can be fully annotated without the underlying paper, proof or other sections. Never infer a missing ending from a section boundary or an image.',
         'For an existing term return ref, wording, primary and evidenceId. For a new term also return label and meaning. Set meaning to "" unless the cited passage defines the label. In that case copy the definition after the term verbatim, in its original language. Both kinds of label can be primary or secondary.',
-        'Return one JSON object with an items array. Each row has exactly entryId, expectedRevision, summary, subjectEvidenceIds, annotations. Write the main subject in summary first. In subjectEvidenceIds list the distinct body passages that directly establish the main subject. Use [] if none do. A heading, tool inventory or implementation detail alone cannot establish the subject. Use source names or confirmed aliases for central named entities in summary. Copy each entryId and revision exactly once. Write annotations directly on the row and use only its own evidence.',
-        'Use strict JSON with double-quoted keys and strings. Escape quotes and line breaks. No trailing commas. Check the items wrapper, each required field and evidence IDs before returning. Keep summary within 240 characters. Limit each entry to 48 labels and 16 distinct claims. Prefer fewer supported claims. Never emit blank labels.',
-        'For a named person or organization copy the name as written in the evidence. For actions, identify who did what to whom. Use as evidenceId the passage that directly states the actor and the action. A related organization in a different passage is not the actor. Distinguish the author, the source of a theory and the people described. Omit uncertain attributions. Check the spelling of new labels. Keep names in the original alphabet.',
+        single
+          ? 'Return one JSON object with items containing exactly one row with only summary, subjectEvidenceIds and annotations. The application already knows its identity.'
+          : 'Return one JSON object with an items array. Each row has exactly entryId, expectedRevision, summary, subjectEvidenceIds and annotations. Copy each entryId and expectedRevision exactly once.',
+        'Write the main subject in summary first. In subjectEvidenceIds list distinct body passages directly establishing the subject. Use [] when absent. A heading, tool inventory or implementation detail alone cannot establish the subject. Use source names or confirmed aliases. Cite only this row’s passages.',
+        'Use strict JSON. Escape quotes and line breaks, never Markdown brackets. No trailing commas or duplicate keys. Keep labels and claims inside annotations. After the last label close only the array, then write claims. Use "claims":[] when empty. Never add placeholder rows. Prefer 3–12 distinct labels and up to 6 central claims. Never pad the list. Combine repeated points before writing. Stop at 48 labels and 16 claims. Keep summary within 240 characters. Never emit blank labels.',
+        'For quoted speech use the quotation as evidenceId and cite the introduction in supportingEvidenceIds when it identifies the speaker. Inspect quoteLeadId even when the introduction ends in a link. Copy the exact visible name. A question, URL or proximity alone cannot identify the speaker. When uncertain, omit the name from both statement and speaker. Never expand a first name using another entry.',
+        'Copy names as written in the evidence, in the original alphabet. For actions, cite who did what to whom. A related organization is not proof of the actor. Distinguish the author, the source of a theory and the people described. Check the spelling of new labels.',
         RESPONSE_METADATA_INSTRUCTIONS,
+        ...(correction ? [correction] : []),
       ].join(' '),
       input,
       text: {
@@ -193,21 +232,24 @@ export class ResponsesEntryTagProvider implements AiTagProposalProviderPort {
                   type: 'object',
                   additionalProperties: false,
                   required: [
-                    'entryId',
-                    'expectedRevision',
+                    ...(single ? [] : ['entryId', 'expectedRevision']),
                     'summary',
                     'subjectEvidenceIds',
                     'annotations',
                   ],
                   properties: {
-                    entryId: {
-                      type: 'string',
-                      enum: entries.map((e) => e.entryId),
-                    },
-                    expectedRevision: {
-                      type: 'integer',
-                      enum: [...new Set(entries.map((e) => e.revision))],
-                    },
+                    ...(single
+                      ? {}
+                      : {
+                          entryId: {
+                            type: 'string',
+                            enum: entries.map((e) => e.entryId),
+                          },
+                          expectedRevision: {
+                            type: 'integer',
+                            enum: [...new Set(entries.map((e) => e.revision))],
+                          },
+                        }),
                     summary: {type: 'string', minLength: 1, maxLength: 240},
                     subjectEvidenceIds: {
                       type: 'array',
@@ -225,18 +267,93 @@ export class ResponsesEntryTagProvider implements AiTagProposalProviderPort {
         },
       },
     });
-    // A single complete row is unambiguous only when both identity fields
-    // are present. The same closed schema, revision and evidence checks follow.
-    const rows = isClosedRecord(payload, ['items']) ? payload.items : payload;
+    const record = async (
+      failures: {entryId: string; revision: number; detail: string}[],
+    ) => {
+      const first = entries[0];
+      if (!this.recordFailure || !first) return;
+      try {
+        await this.recordFailure({
+          snapshotId: first.snapshotId,
+          model: this.model,
+          promptVersion: this.promptVersion,
+          failures,
+          text,
+        });
+      } catch {
+        // Diagnostics must not change task results or cause another model call.
+      }
+    };
+    let results;
+    try {
+      results = this.decode(text, entries, single, vocabulary, context.terms);
+    } catch (error) {
+      if (error instanceof AiTagProposalProviderError)
+        await record(
+          entries.map(({entryId, revision}) => ({
+            entryId,
+            revision,
+            detail: error.detail ?? 'response_format',
+          })),
+        );
+      throw error;
+    }
+    const failures = results.flatMap((row) =>
+      'errorDetail' in row
+        ? [
+            {
+              entryId: row.entryId,
+              revision: row.expectedRevision,
+              detail: row.errorDetail,
+            },
+          ]
+        : [],
+    );
+    if (failures.length) await record(failures);
+    return results;
+  }
+
+  private decode(
+    text: string,
+    entries: readonly Readonly<CurrentInformationEntry>[],
+    single: boolean,
+    vocabulary: AnnotationVocabulary,
+    terms: AnnotationVocabulary['terms'],
+  ) {
+    const payload = parseTagOutput(text, single);
+    // Never infer a row identity from a wrapper or a different batch member.
+    const wrapped = isRecord(payload) && Object.hasOwn(payload, 'items');
+    if (wrapped && ('claims' in payload || 'labels' in payload))
+      fail('tags_fields:misplaced');
+    if (wrapped && ('entryId' in payload || 'expectedRevision' in payload))
+      fail('batch_identity');
+    const rows = wrapped ? payload.items : payload;
     const returnedItems: unknown[] | undefined = Array.isArray(rows)
       ? rows
-      : entries.length === 1 &&
+      : !wrapped &&
+          entries.length === 1 &&
           isRecord(rows) &&
           'entryId' in rows &&
           'expectedRevision' in rows
         ? [rows]
         : undefined;
     if (!returnedItems) fail('batch_items:shape');
+    if (single) {
+      if (returnedItems.length !== 1) fail('batch_identity');
+      const only = returnedItems[0];
+      const target = entries[0];
+      if (
+        target &&
+        isRecord(only) &&
+        !('entryId' in only) &&
+        !('expectedRevision' in only)
+      )
+        returnedItems[0] = {
+          ...only,
+          entryId: target.entryId,
+          expectedRevision: target.revision,
+        };
+    }
     return entries.map((entry) => {
       const identity = {
         entryId: entry.entryId,
@@ -253,6 +370,7 @@ export class ResponsesEntryTagProvider implements AiTagProposalProviderPort {
           item.expectedRevision !== entry.revision
         )
           fail('batch_identity');
+        if ('claims' in item || 'labels' in item) fail('tags_fields:misplaced');
         const fields = [
           'entryId',
           'expectedRevision',
@@ -260,12 +378,8 @@ export class ResponsesEntryTagProvider implements AiTagProposalProviderPort {
           'subjectEvidenceIds',
           'annotations',
         ];
-        if (!isClosedRecord(item, fields)) {
-          const missing = fields.find((key) => !Object.hasOwn(item, key));
-          fail(
-            missing ? 'tags_fields:missing_' + missing : 'tags_fields:extra',
-          );
-        }
+        const missing = fields.find((key) => !Object.hasOwn(item, key));
+        if (missing) fail('tags_fields:missing_' + missing);
         const summary = boundedText(item.summary, 240);
         const {subjectEvidenceIds: evidenceIds} = subjectReferences.parse(item);
         return {
@@ -276,7 +390,7 @@ export class ResponsesEntryTagProvider implements AiTagProposalProviderPort {
               item.annotations,
               entry,
               vocabulary,
-              context.terms,
+              terms,
               {summary, evidenceIds},
             ),
           },
@@ -293,7 +407,7 @@ export class ResponsesEntryTagProvider implements AiTagProposalProviderPort {
 
   private async request(
     request: Readonly<Record<string, unknown>>,
-  ): Promise<unknown> {
+  ): Promise<string> {
     let response: Response;
     try {
       response = await this.#fetch(responsesEndpoint(this.#config), {
@@ -336,41 +450,35 @@ export class ResponsesEntryTagProvider implements AiTagProposalProviderPort {
     } catch {
       throw new AiTagProposalProviderError('ai_provider_invalid_response');
     }
-    return parseTagOutput(extractOutputText(envelope));
+    return extractOutputText(envelope);
   }
 }
 
-/** Only tolerate dangling separators outside quoted strings. Never complete a
- * truncated response or retain provider text in a processing failure. */
-function parseTagOutput(text: string): unknown {
+function parseTagOutput(text: string, single: boolean): unknown {
+  const repaired = normalizeTagJson(text);
+  if (repaired === undefined) fail('response_json:duplicate_key');
+  if (repaired !== text) {
+    try {
+      return parseResponseJson(repaired);
+    } catch {
+      // Keep the original offset for diagnostics.
+    }
+  }
   try {
     return parseResponseJson(text);
   } catch (error) {
-    const repaired = text.replace(
-      /"(?:[^"\\]|\\.)*"|(?<=[\d"}\]el])\s*,(?=\s*[\]}])/gu,
-      (token) => (token.startsWith('"') ? token : token.slice(0, -1)),
-    );
-    if (repaired !== text) {
-      try {
-        return parseResponseJson(repaired);
-      } catch {
-        /* Report the original position. */
+    if (single && repaired === text) {
+      const corrected = normalizeTagJson(text, true);
+      if (corrected === undefined) fail('response_json:duplicate_key');
+      if (corrected !== text) {
+        try {
+          return parseResponseJson(corrected);
+        } catch {
+          // Report the original syntax error below.
+        }
       }
     }
-    const message = error instanceof SyntaxError ? error.message : '';
-    const position = /\bposition (\d{1,10})\b/u.exec(message)?.[1];
-    const kind = /unexpected end|unterminated/iu.test(message)
-      ? 'incomplete'
-      : /escape|control character/iu.test(message)
-        ? 'string'
-        : 'syntax';
-    fail(
-      'response_json:' +
-        kind +
-        '@' +
-        (position ??
-          (kind === 'incomplete' ? String(text.trim().length) : 'unknown')),
-    );
+    fail(responseJsonFailure(error, text));
   }
 }
 
@@ -413,19 +521,6 @@ function boundedText(value: unknown, maximum: number): string {
   const normalized = responseMetadata(value, maximum);
   if (normalized === undefined) fail();
   return normalized;
-}
-
-function isClosedRecord(
-  value: unknown,
-  keys: readonly string[],
-): value is Record<string, unknown> {
-  if (!isRecord(value)) return false;
-  const actual = Object.keys(value).sort();
-  const expected = [...keys].sort();
-  return (
-    actual.length === expected.length &&
-    actual.every((key, index) => key === expected[index])
-  );
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

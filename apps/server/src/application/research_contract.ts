@@ -1,5 +1,11 @@
 import {z} from 'zod';
-import {reportRequestSchema} from './report_contract.js';
+import {
+  historyQuerySchema,
+  reportRequestSchema,
+  reportStorySchema,
+  type ReportListQuery,
+  type ReportRecord,
+} from './report_contract.js';
 
 const id = z.uuid();
 const time = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/u);
@@ -85,11 +91,13 @@ const noticeValue = z
   .object({
     kind: z.literal('notice'),
     category: z.enum(['report', 'content']),
+    newsSnapshotId: id.optional(),
     title: z.string().max(4096),
     entryIds: z.array(id).max(512),
     reportId: id.optional(),
     reportVersion: z.number().int().positive().optional(),
     markdown: z.string().max(700000).optional(),
+    stories: z.array(reportStorySchema).max(512).optional(),
     eventKey: z.string().max(500),
     fingerprint: z.string().max(64),
     correction: z.boolean(),
@@ -122,9 +130,26 @@ export interface ResearchRecord {
   updatedAt: string;
   value: ResearchValue;
 }
+export const noticeQuerySchema = historyQuerySchema.extend({
+  category: z.enum(['report', 'content']).optional(),
+  summaryOnly: z.boolean().optional(),
+});
+export type NoticeQuery = z.infer<typeof noticeQuerySchema>;
+export interface NoticeRow {
+  notice: ResearchRecord & {value: z.infer<typeof noticeValue>};
+  report?: ReportRecord;
+}
 export interface ResearchRepository {
   read(id: string): Promise<ResearchRecord | undefined>;
-  list(kind: ResearchValue['kind']): Promise<ResearchRecord[]>;
+  list(
+    kind: ResearchValue['kind'],
+    category?: 'content',
+  ): Promise<ResearchRecord[]>;
+  noticePage(
+    query: NoticeQuery & ReportListQuery,
+    now: string,
+  ): Promise<NoticeRow[]>;
+  hasPublication(reportId: string): Promise<boolean>;
   save(
     writes: readonly {
       id: string;
@@ -149,7 +174,7 @@ export interface WebSearchProvider {
 }
 export const researchReadSchemas = {
   research_status: z.object({}).strict(),
-  report_pipeline_status: z.object({}).strict(),
+  report_pipeline_status: noticeQuerySchema,
 };
 export const researchCommandSchemas = {
   ...researchReadSchemas,
@@ -200,6 +225,10 @@ export const researchOwnerSchemas = {
     .object({reportId: id, expectedVersion: z.number().int().positive()})
     .strict(),
   notice_read: z
-    .object({id: id, expectedVersion: z.number().int().positive()})
+    .object({
+      id: id,
+      expectedVersion: z.number().int().positive(),
+      receiptOnly: z.boolean().optional(),
+    })
     .strict(),
 };

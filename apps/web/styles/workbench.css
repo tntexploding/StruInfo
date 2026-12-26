@@ -1,0 +1,42 @@
+/* The standalone app bundles two large fonts. Use installed CJK faces inside the sandbox. */
+:root{--font:"Noto Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif}
+.page--overview .flow-zone{overflow:clip;overflow-clip-margin:12px}
+.page--overview .hero-stat strong{overflow-wrap:anywhere}
+/* The host already has two navigation columns. Keep the native page links
+   on one line, and let the original compact drawer take over on phones. */
+@media(min-width:740px){
+  .app-shell{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}
+  .app-rail,.app-rail.expanded{
+    display:flex;position:static;width:auto;flex-direction:row;align-items:center;gap:12px;
+    padding:6px 14px;border:0;border-bottom:1px solid var(--line);border-radius:0;box-shadow:none
+  }
+  .app-rail .identity,.compact-navigation{display:none}
+  .app-rail nav,.rail-bottom{display:flex;align-items:center;gap:4px}
+  .rail-bottom{margin:0 0 0 auto}
+  .app-rail nav a,.app-rail .rail-setting,.rail-system{gap:7px;padding:7px 10px;font-size:14px;min-height:38px;border-radius:6px}
+  .app-rail [aria-current=page]{color:var(--accent);background:color-mix(in srgb,var(--accent) 10%,transparent)}
+  .page--overview .overview-hero{flex-wrap:nowrap;gap:22px;padding-block:12px 18px}
+  .page--overview .overview-brand{gap:12px}
+  .page--overview .hero-mark{width:48px;height:50px;font-size:24px;border-radius:12px}
+  .page--overview .overview-brand h1{font-size:32px;letter-spacing:0}
+  .page--overview .hero-intro{display:none}
+  .page--overview .hero-statistics{min-width:0;flex:1;max-width:820px;padding:0}
+  .page--overview .hero-stats{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px}
+  .page--overview .hero-stat strong{font-size:26px}
+  .page--overview .statistics-heading{margin-bottom:6px}
+}
+@media(max-width:739px){
+  .app-rail{overflow:auto;padding:16px 10px}
+  .app-rail .identity{margin-bottom:14px}
+  .app-rail nav,.rail-bottom{gap:4px}
+  .compact-navigation{padding:4px 12px;gap:10px;background:var(--rail);font-size:14px}
+  .compact-navigation button{color:var(--accent);padding:0 8px}
+  .compact-navigation button::after{content:"⌄";margin-left:6px}
+  .page--overview .overview-hero{gap:18px}
+  .page--overview .overview-brand h1{font-size:29px;letter-spacing:0}
+  .page--overview .hero-intro{display:none}
+  .page--overview .hero-stats{gap:14px}
+}
+@media(max-width:365px){
+  .page--overview .ov-pipeline{grid-template-columns:repeat(2,minmax(0,1fr))}
+}

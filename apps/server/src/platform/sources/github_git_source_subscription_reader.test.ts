@@ -143,6 +143,51 @@ describe('GithubGitSourceSubscriptionReader', () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
+  it('reads the pinned Git blob after a transport failure, never after an access denial', async () => {
+    const sha = 'b'.repeat(40);
+    const source = {...subscription(), repositoryPath: 'docs/'};
+    const fetcher = vi.fn<typeof fetch>((input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.includes('/commits?'))
+        return Promise.resolve(jsonResponse([{sha: COMMIT_SHA}]));
+      if (url.includes('/git/trees/'))
+        return Promise.resolve(
+          jsonResponse({
+            truncated: false,
+            tree: [
+              {type: 'blob', path: 'docs/a.md', mode: '100644', size: 4, sha},
+            ],
+          }),
+        );
+      if (url.startsWith('https://raw.githubusercontent.com/'))
+        return Promise.reject(
+          new TypeError('connection reset', {cause: {code: 'ECONNRESET'}}),
+        );
+      expect(url.endsWith('/git/blobs/' + sha)).toBe(true);
+      expect(new Headers(init?.headers).get('accept')).toBe(
+        'application/vnd.github.raw+json',
+      );
+      return Promise.resolve(new Response('# A\n'));
+    });
+    const reader = new GithubGitSourceSubscriptionReader({fetch: fetcher});
+    expect(await reader.readDirectory(source)).toMatchObject({
+      documents: [{version: sha, externalId: 'docs/a.md'}],
+    });
+    const refusal = vi.fn<typeof fetch>((input, init) =>
+      (input instanceof Request ? input.url : String(input)).startsWith(
+        'https://raw.githubusercontent.com/',
+      )
+        ? Promise.resolve(new Response(null, {status: 403}))
+        : fetcher(input, init),
+    );
+    await expect(
+      new GithubGitSourceSubscriptionReader({fetch: refusal}).readDirectory(
+        source,
+      ),
+    ).rejects.toMatchObject({code: 'source_unavailable'});
+    expect(refusal).toHaveBeenCalledTimes(3);
+  });
+
   it('downloads only changed Markdown blobs and rejects a truncated tree', async () => {
     const prior = 'b'.repeat(40);
     const source = {

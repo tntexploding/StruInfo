@@ -102,7 +102,7 @@ export class AgentCaptureService {
   public async importText(
     authority: ExecutionAuthority,
     input: z.infer<typeof captureTextSchema>,
-    webOrigin?: {url: string; publishedAt?: string},
+    webOrigin?: {url?: string; publishedAt?: string},
   ): Promise<
     Extract<ImportMarkdownEvidenceResult, {status: 'created' | 'existing'}>
   > {
@@ -139,7 +139,7 @@ export class AgentCaptureService {
           resourceId,
           resourceKind: 'manual_text',
           sourceKey: request.title,
-          ...(webOrigin ? {canonicalUri: webOrigin.url} : {}),
+          ...(webOrigin?.url ? {canonicalUri: webOrigin.url} : {}),
         },
         snapshot: {
           workspaceId: this.workspaceId,

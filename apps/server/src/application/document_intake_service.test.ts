@@ -15,6 +15,7 @@ import type {
 import type {BlobStore} from '../storage/blob_store.js';
 import {importMarkdownEvidence} from '../modules/evidence/index.js';
 import type {SourceConnectorReadResult} from '../modules/subscriptions/source_connector.js';
+import {DEFAULT_SOURCE_RECEIVING} from '../modules/subscriptions/source_receiving.js';
 import {OperationError, requireOperationValue} from './operation_error.js';
 
 const texts = vi.hoisted(() => new Map<string, string>());
@@ -38,6 +39,33 @@ const W = '10000000-0000-4000-8000-000000000001',
   S = '10000000-0000-4000-8000-000000000002',
   P = '10000000-0000-4000-8000-000000000003';
 const policy = intakePolicySchema.parse({fetchFullText: false});
+it('only admits a blocked primary purpose when an eligible section can be isolated', async () => {
+  const a = fixture();
+  texts.set(
+    S,
+    '# Contest\n\n## Technical explanation\n\nThis sensor reads two values.\n\n## Registration\n\nRegister today.',
+  );
+  const mixed: IntakeAssessment = {
+    decision: 'admit',
+    completeness: 'complete',
+    contentKind: 'event_notice',
+    structure: 'mixed',
+    sectionKinds: ['framing', 'article', 'event_notice'],
+    reason: '分段审核',
+  };
+  const restricted = intakePolicySchema.parse({
+    fetchFullText: false,
+    blockedKinds: ['event_notice'],
+  });
+  a.provider.reviewIntake.mockResolvedValueOnce(mixed);
+  expect((await a.service.review(S, restricted))?.value.decision).toBe(
+    'admitted',
+  );
+  const b = fixture();
+  texts.set(S, '# Event\n\nOnly a registration link.');
+  b.provider.reviewIntake.mockResolvedValueOnce(mixed);
+  expect((await b.service.review(S, restricted))?.value.decision).toBe('held');
+});
 function fixture(isPrivate = false, mediaType = 'text/markdown') {
   texts.clear();
   const rows = new Map<string, IntakeRecord>();
@@ -141,6 +169,54 @@ const fetched = (body: string): SourceConnectorReadResult => ({
   ],
 });
 describe('document intake decisions', () => {
+  it('keeps public news out of review and only exports its visible body for article import', async () => {
+    const f = fixture();
+    const value = {
+      receipt: 'accepted',
+      decision: 'admitted',
+      origin: 'system',
+      reason: '',
+      preparation: 'received',
+      reception: {
+        channel: 'live',
+        title: 'New product',
+        strategy: {...DEFAULT_SOURCE_RECEIVING, contentMode: 'news'},
+      },
+    } as const;
+    texts.set(S, '# New product\n\nFirst public release.');
+    await f.repository.save(S, 0, value);
+    const disabled = {code: 'news_article_processing_disabled'};
+    expect(await f.service.guard(S, true, true)).toBe(disabled.code);
+    expect(
+      await f.service.needsReview(S, {...policy, fetchFullText: true}),
+    ).toBe(false);
+    await expect(f.service.review(S, policy)).rejects.toMatchObject(disabled);
+    await expect(f.service.receiptReviewReady(S, 1)).rejects.toMatchObject(
+      disabled,
+    );
+    expect(f.provider.reviewIntake).not.toHaveBeenCalled();
+    expect(f.readWeb).not.toHaveBeenCalled();
+    expect(await f.service.newsArticle(S)).toMatchObject({
+      title: value.reception.title,
+      markdown: texts.get(S),
+      url: f.snapshot.canonicalUri,
+    });
+    expect(f.rows.get(S)?.version).toBe(1);
+    await f.repository.save(S, 1, {
+      ...value,
+      receipt: 'rejected',
+      receiptOrigin: 'manual',
+    });
+    await expect(f.service.newsArticle(S)).rejects.toMatchObject({
+      code: 'news_unavailable',
+    });
+    await expect(f.service.newsArticle(P)).rejects.toMatchObject({
+      code: 'news_unavailable',
+    });
+    await expect(fixture(true).service.newsArticle(S)).rejects.toMatchObject({
+      code: 'private_model_transfer_forbidden',
+    });
+  });
   it('fetches a long syndicated preview with a continuation link instead of accepting its length', async () => {
     const f = fixture(false, 'application/rss+xml');
     texts.set(
@@ -603,6 +679,34 @@ describe('document intake decisions', () => {
     expect(f.provider.reviewIntake).not.toHaveBeenCalled();
     expect(await f.service.list()).toEqual([]);
   });
+  it('reviews a subscribed Markdown file at the captured revision without fetching the viewer', async () => {
+    const f = fixture();
+    f.snapshot.canonicalUri =
+      'https://example.invalid/repo/blob/revision/book/guide.md';
+    const body =
+      '[Contents](../index.md)\n\n# Chapter\n\n### Summary\n- An observation.\n- A conclusion.\n';
+    texts.set(S, body);
+    await f.repository.save(S, 0, {
+      captureOrigin: {kind: 'subscription', subscriptionId: P},
+      decision: 'pending',
+      origin: 'system',
+      preparation: 'received',
+      reason: '',
+      receipt: 'pending',
+    });
+    const auto = {...policy, fetchFullText: true};
+    expect(await f.service.needsReview(S, auto)).toBe(true);
+    expect(f.readWeb).not.toHaveBeenCalled();
+    expect(f.rows.get(S)?.value).toMatchObject({
+      receipt: 'pending',
+      decision: 'pending',
+      bodySource: 'received',
+    });
+    await f.service.review(S, auto, true);
+    expect(f.provider.reviewIntake).toHaveBeenCalledWith(
+      expect.objectContaining({text: body, preparation: 'received'}),
+    );
+  });
   it('reviews substantial syndicated prose before any web request while keeping exact evidence', async () => {
     const f = fixture(false, 'application/rss+xml');
     const body =
@@ -633,7 +737,7 @@ describe('document intake decisions', () => {
   it('reviews readable feed text after a failed fetch but still holds a genuine teaser', async () => {
     const f = fixture(false, 'application/xml');
     const body =
-      '# Synthetic teaser\n\n' +
+      '# Synthetic teaser\n' +
       '星藤实验室发布了简短预告，详细结果尚未提供。'.repeat(8);
     texts.set(
       S,

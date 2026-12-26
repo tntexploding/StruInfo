@@ -7,10 +7,12 @@ import {
   toast,
   field,
   escapeHtml as e,
+  bindTermOptions,
+  fillOptions,
 } from './sample-ui.js';
 import {reportForm, scheduleForm} from './report-forms.js';
 import {reports, research, ingestion, attempt, lines} from './api.js';
-import {showReportReader} from '../../shared/report-reader.js';
+import {showReportReader, showPublication} from '../../shared/report-reader.js';
 import {selection} from './results.js';
 const localDate = () => new Intl.DateTimeFormat('en-CA').format(new Date());
 const zone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -25,7 +27,6 @@ let reportDraft = {
   sources: '',
   timeZone: zone(),
 };
-let summaries = [];
 function restore(form, draft) {
   for (const [name, value] of Object.entries(draft)) {
     const el = form.elements.namedItem(name);
@@ -76,56 +77,197 @@ function reportRequest(v) {
       : {}),
   };
 }
-async function fillVocabulary(form) {
-  const [words, topics] = await Promise.all([
-    ingestion('annotation_vocabulary', {view: 'filters'}),
-    ingestion('topics_list'),
-  ]);
-  const dimensions = form.elements.namedItem('dimensionId'),
-    terms = form.elements.namedItem('termId'),
-    topic = form.elements.namedItem('topicIds');
-  dimensions.disabled = false;
-  dimensions.innerHTML =
-    '<option value="">不限维度</option>' +
-    words.vocabulary.dimensions
-      .filter((d) => d.enabled)
-      .map((d) => `<option value="${d.id}">${e(d.name)}</option>`)
-      .join('');
-  const update = () => {
-    terms.disabled = false;
-    terms.innerHTML =
-      '<option value="">不限词条</option>' +
-      words.vocabulary.terms
-        .filter((t) => !dimensions.value || t.dimensionId === dimensions.value)
-        .map((t) => `<option value="${t.id}">${e(t.label)}</option>`)
-        .join('');
-  };
-  dimensions.onchange = update;
-  update();
-  topic.disabled = false;
-  topic.innerHTML =
-    '<option value="">不限主题</option>' +
-    topics.topics
-      .map((t) => `<option value="${t.id}">${e(t.value.name)}</option>`)
-      .join('');
+function bindVocabulary(form, draft) {
+  const topic = form.elements.namedItem('topicIds');
+  const group = topic.closest('details');
+  for (const [name, id] of Object.entries({
+    dimensionId: draft.dimensionId || draft.annotationFilter?.dimensionId,
+    termId: draft.termId || draft.annotationFilter?.termIds?.[0],
+    topicIds: Array.isArray(draft.topicIds)
+      ? draft.topicIds[0]
+      : draft.topicIds,
+  })) {
+    if (!id) continue;
+    const el = form.elements.namedItem(name);
+    el.add(new Option('已保存项', id));
+    el.value = id;
+    el.disabled = false;
+  }
+  bindTermOptions(form);
+  let pending;
+  group.addEventListener('toggle', () => {
+    if (!group.open) {
+      pending?.abort();
+      return;
+    }
+    if (topic.dataset.ready) return;
+    pending = new AbortController();
+    const {signal} = pending;
+    void attempt(async () => {
+      const result = await ingestion('topics_list', {view: 'options'}, signal);
+      if (!form.isConnected || signal.aborted) return;
+      fillOptions(
+        topic,
+        result.topics.map((t) => [t.id, t.value.name]),
+        '不限主题',
+      );
+      topic.dataset.ready = '1';
+    }, toast);
+  });
+  form
+    .closest('dialog')
+    ?.addEventListener('close', () => pending?.abort(), {once: true});
+}
+const kinds = {daily: '日报', weekly: '周报', monthly: '月报', topic: '专题'};
+function reportRow(r) {
+  const meta = [
+    kinds[r.kind],
+    r.date || (r.kind === 'topic' ? '' : r.period?.from),
+  ];
+  if (r.publishedVersion) {
+    meta.push(
+      '版本 ' + r.publishedVersion,
+      r.correction ? '修订' : '',
+      r.read ? '' : '未读',
+    );
+  } else
+    meta.push(
+      {
+        draft: '草稿',
+        queued: '排队',
+        running: '生成中',
+        ready: '已完成',
+        reviewed: '已核对',
+        failed: '失败',
+        cancelled: '已取消',
+      }[r.status] || r.status,
+    );
+  return `<button type="button" class="report-row" data-report="${e(r.reportId)}" ${r.publishedVersion ? `data-publication="${e(r.publishedVersion)}"` : ''}><strong>${e(r.title)}</strong><small>${e(meta.filter(Boolean).join(' · '))}</small></button>`;
 }
 async function refresh() {
-  summaries = (await reports('reports_list', {prioritizeActive: true})).reports;
+  const {reports: rows} = await reports('reports_list', {
+    prioritizeActive: true,
+    limit: 20,
+  });
   $('.report-history').innerHTML =
-    '<h3>已有报告</h3>' +
-    (summaries
-      .map(
-        (r) =>
-          `<button class="report-row" data-report="${r.reportId}"><strong>${e(r.title)}</strong><small>${e(r.period?.from || '')} · ${e({queued: '排队', generating: '生成中', ready: '已完成', reviewed: '已核对', failed: '失败', paused: '已暂停'}[r.status] || r.status)}</small></button>`,
-      )
-      .join('') || '<p class="field-note">暂无报告</p>');
+    '<h3>近期报告</h3>' +
+    (rows.map(reportRow).join('') || '<p class="field-note">暂无报告</p>');
+}
+function openDirectory() {
+  openDialog(
+    '报告目录',
+    `<form class="dialog-form">
+  <div class="form-grid report-filters">
+  ${field('关键词', '<input name="text" type="search" maxlength="200" placeholder="标题、正文或来源">', true)}
+  ${field('范围', '<select name="view"><option value="published">已发布</option><option value="unread">已发布 · 未读</option><option value="all">全部报告（含草稿）</option></select>')}
+  ${field(
+    '类型',
+    '<select name="kind"><option value="">全部类型</option>' +
+      Object.entries(kinds)
+        .map(([key, label]) => `<option value="${key}">${label}</option>`)
+        .join('') +
+      '</select>',
+  )}
+  ${field('报告月份', '<input type="month" name="month">')}
+  <div class="action-list"><button class="secondary-action compact-action" type="reset">重置</button><button class="primary-action compact-action" type="submit">搜索</button></div>
+  </div></form>
+  <div class="report-results" aria-live="polite"></div><div class="form-footer report-pager"></div>`,
+    (root) => {
+      const form = $('form', root),
+        results = $('.report-results', root),
+        footer = $('.form-footer', root);
+      let pending,
+        cursors = [undefined],
+        query;
+      function load(index = 0, reset = false) {
+        if (reset) {
+          const {view, text, kind, month} = Object.fromEntries(
+            new FormData(form),
+          );
+          query = {
+            view: view === 'all' ? 'all' : 'published',
+            text,
+            kind: kind || undefined,
+            month: month || undefined,
+            unreadOnly: view === 'unread',
+            limit: 10,
+          };
+          cursors = [undefined];
+        }
+        pending?.abort();
+        pending = new AbortController();
+        const {signal} = pending;
+        results.textContent = '正在读取…';
+        footer.replaceChildren();
+        return attempt(
+          async () => {
+            const page = await reports(
+              'reports_list',
+              {...query, after: cursors[index]},
+              signal,
+            );
+            if (signal.aborted || !form.isConnected) return;
+            results.innerHTML =
+              page.reports.map(reportRow).join('') ||
+              '<p class="field-note">没有符合条件的报告</p>';
+            if (page.nextCursor) cursors[index + 1] = page.nextCursor;
+            if (index || page.nextCursor)
+              footer.innerHTML = `<button class="secondary-action compact-action" data-prev ${!index ? 'disabled' : ''}>上一页</button><span>第 ${index + 1} 页</span><button class="secondary-action compact-action" data-next ${page.nextCursor ? '' : 'disabled'}>下一页</button>`;
+            footer.onclick = (ev) => {
+              if (ev.target.closest('[data-prev]')) void load(index - 1);
+              if (ev.target.closest('[data-next]')) void load(index + 1);
+            };
+            results.onclick = (ev) => {
+              const b = ev.target.closest('[data-report]');
+              if (!b) return;
+              const reportId = b.dataset.report;
+              if (!b.dataset.publication) {
+                closeDialog();
+                void attempt(() => showReport(reportId), toast);
+                return;
+              }
+              void attempt(
+                () =>
+                  showPublication(
+                    {reportId, publishedVersion: Number(b.dataset.publication)},
+                    {
+                      api: {reports, research},
+                      signal,
+                      onDocument: closeDialog,
+                      onRead: () => load(query.unreadOnly ? 0 : index),
+                    },
+                  ),
+                toast,
+              );
+            };
+            root.scrollTop = 0;
+          },
+          (message) => {
+            if (!signal.aborted) results.textContent = message;
+          },
+        );
+      }
+      form.onsubmit = (ev) => {
+        ev.preventDefault();
+        void load(0, true);
+      };
+      form.onreset = () => queueMicrotask(() => load(0, true));
+      form.onchange = (ev) => {
+        if (ev.target.name !== 'text') void load(0, true);
+      };
+      root
+        .closest('dialog')
+        .addEventListener('close', () => pending?.abort(), {once: true});
+      void load(0, true);
+    },
+  );
 }
 async function showReport(id) {
   const result = await reports('report_read', {reportId: id});
   const {report} = result;
   const s = report.state;
   showReportReader(result, {
-    actions: `<button class="secondary-action" data-report-action="edit">编辑</button><button class="secondary-action" data-report-action="generate" ${['ready', 'reviewed', 'generating'].includes(s.status) ? 'disabled' : ''}>继续生成</button><button class="secondary-action" data-report-action="cancel" ${['ready', 'reviewed', 'cancelled'].includes(s.status) ? 'disabled' : ''}>取消任务</button><button class="secondary-action" data-report-action="publish" ${!['ready', 'reviewed'].includes(s.status) ? 'disabled' : ''}>发布到站内</button>`,
+    actions: `<button class="secondary-action" data-report-action="edit">编辑</button><button class="secondary-action" data-report-action="generate" ${['ready', 'reviewed', 'running'].includes(s.status) ? 'disabled' : ''}>继续生成</button><button class="secondary-action" data-report-action="cancel" ${['ready', 'reviewed', 'cancelled'].includes(s.status) ? 'disabled' : ''}>取消任务</button><button class="secondary-action" data-report-action="publish" ${!['ready', 'reviewed'].includes(s.status) ? 'disabled' : ''}>发布到站内</button>`,
     async onAction(action, close) {
       if (action === 'edit') {
         close();
@@ -213,7 +355,7 @@ function openNew(fromSelection = false) {
     if (fromSelection && !selected.disabled)
       form.elements.namedItem('selection').value = 'selected';
     selected.textContent = `勾选的资料 · ${selection.size} 条`;
-    void attempt(() => fillVocabulary(form), toast);
+    bindVocabulary(form, fromSelection ? {} : reportDraft);
     let generation = 0;
     let preview;
     const update = () => {
@@ -300,7 +442,10 @@ function openNew(fromSelection = false) {
   });
 }
 async function openSchedules() {
-  const pipeline = await research('report_pipeline_status');
+  const pipeline = await research('report_pipeline_status', {
+    limit: 1,
+    summaryOnly: true,
+  });
   const schedules = pipeline.schedules;
   openDialog(
     '定时生成',
@@ -341,7 +486,7 @@ function editSchedule(record) {
   openDialog('定时生成', scheduleForm(), (root) => {
     const form = $('#schedule-form', root);
     restore(form, draft);
-    void attempt(() => fillVocabulary(form), toast);
+    bindVocabulary(form, draft);
     form.onsubmit = (ev) => {
       ev.preventDefault();
       if (!valid(form)) return;
@@ -379,21 +524,7 @@ export function initReports() {
     const b = ev.target.closest('[data-report]');
     if (b) void attempt(() => showReport(b.dataset.report), toast);
   };
-  $('#report-actions').onclick = () =>
-    openDialog(
-      '管理报告',
-      summaries
-        .map(
-          (r) =>
-            `<button class="report-row" data-report="${r.reportId}"><strong>${e(r.title)}</strong><small>${e(r.status)}</small></button>`,
-        )
-        .join('') || '<p>暂无报告</p>',
-      (root) =>
-        (root.onclick = (ev) => {
-          const b = ev.target.closest('[data-report]');
-          if (b) void attempt(() => showReport(b.dataset.report), toast);
-        }),
-    );
+  $('#report-actions').onclick = openDirectory;
   pageContext('database').onStart(() => {
     void attempt(refresh, (message) => {
       $('.report-history').innerHTML =

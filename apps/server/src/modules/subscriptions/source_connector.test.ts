@@ -1,8 +1,10 @@
+import {createHash} from 'node:crypto';
 import {describe, expect, it, vi} from 'vitest';
 
 import type {ImportMarkdownEvidenceInput} from '../evidence/index.js';
 import {
   importSourceConnectorDocuments,
+  sameArticleBody,
   MAX_SOURCE_CONNECTOR_DOCUMENT_BYTES,
   MAX_SOURCE_CONNECTOR_RAW_BYTES,
   SourceConnectorRegistry,
@@ -202,7 +204,29 @@ describe('SourceConnectorRegistry', () => {
 });
 
 describe('importSourceConnectorDocuments', () => {
-  it('maps connector documents into stable remote Evidence identities', async () => {
+  it('matches feed bodies to live and archived copies without masking revisions', () => {
+    const body =
+      'A [guide](https://example.invalid/a).\n\n## Results\n\n12 samples.';
+    const feed =
+      '# Field Notes\n\n' +
+      body +
+      '\n\n[查看原始条目](https://example.invalid/article)\n';
+    const cover = '![cover](https://example.invalid/cover.jpg?w=800)\n\n';
+    const page = '# Field notes | Journal\n\nDecember 24, 2026\n\n' + body;
+    expect(sameArticleBody(page, feed)).toBe(true);
+    expect(sameArticleBody(feed, feed.replace(body, cover + body))).toBe(true);
+    expect(sameArticleBody(feed.replace(body, cover + body), feed)).toBe(true);
+    for (const changed of [
+      feed.replace('12', '13'),
+      feed.replace('/a)', '/b)'),
+      feed.replace('## Results', '### Results'),
+      feed.replace('12 samples.', cover + '12 samples.'),
+      feed.replace('Field Notes', 'New topic'),
+      feed.replace(body, ''),
+    ])
+      expect(sameArticleBody(page, changed)).toBe(false);
+  });
+  function syntheticImports() {
     const inputs: ImportMarkdownEvidenceInput[] = [];
     const importEvidence = vi.fn(
       (
@@ -261,7 +285,11 @@ describe('importSourceConnectorDocuments', () => {
       capturedAt: '2026-08-27T08:00:00.000Z',
       result: changed,
     });
+    return {dependencies, request, inputs};
+  }
 
+  it('maps connector documents into stable remote Evidence identities', async () => {
+    const {dependencies, request, inputs} = syntheticImports();
     const first = await importSourceConnectorDocuments(dependencies, request);
     const second = await importSourceConnectorDocuments(dependencies, request);
 
@@ -288,6 +316,84 @@ describe('importSourceConnectorDocuments', () => {
     );
     expect(new TextDecoder().decode(inputs[0]?.rawSourceBytes)).toBe(
       '{"title":"Synthetic API item","body":"Body."}',
+    );
+  });
+
+  it('keeps Git pins immutable and reviews changes as revisions of the same file', async () => {
+    const {dependencies, request, inputs} = syntheticImports();
+    const file = (commit: string, text: string) => ({
+      ...request,
+      connectorId: 'builtin.github-directory.v1',
+      result: {
+        ...request.result,
+        documents: [
+          {
+            externalId: 'book/06.md',
+            version: commit.repeat(40),
+            canonicalUri: `https://github.com/team/book/blob/${commit.repeat(40)}/book/06.md`,
+            profile: 'commonmark-v1' as const,
+            mediaType: 'text/markdown',
+            sourceUtf8: new TextEncoder().encode(text),
+          },
+        ],
+      },
+    });
+    const original = file('a', '# One');
+    await importSourceConnectorDocuments(dependencies, original);
+    const first = inputs[0];
+    if (!first) throw new Error('Missing first Git revision');
+    const revisionOf = {
+      documentId: first.snapshot.snapshotId,
+      publicationId: WORKSPACE_ID,
+    };
+    const latestSourceSnapshot = vi.fn(() =>
+      Promise.resolve({snapshotId: first.snapshot.snapshotId, revisionOf}),
+    );
+    const evidenceForDocument = vi.fn(() => dependencies.evidenceRepository);
+    const store = {
+      ...dependencies,
+      latestSourceSnapshot,
+      evidenceForDocument,
+      evidenceRead: {
+        listSnapshots: () => Promise.resolve([]),
+        loadSnapshot: (_workspace: string, id: string) =>
+          Promise.resolve(
+            id === first.snapshot.snapshotId
+              ? {
+                  ...first.resource,
+                  ...first.snapshot,
+                  rawSha256: createHash('sha256').update('# One').digest('hex'),
+                  canonicalContentSha256: '',
+                  canonicalizationVersion: '',
+                  fragmentCount: 0,
+                  structures: [],
+                }
+              : undefined,
+          ),
+      },
+    };
+    const same = await importSourceConnectorDocuments(
+      store,
+      file('b', '# One'),
+    );
+    expect(same).toMatchObject({documents: [{outcome: 'existing'}]});
+    const updated = file('c', '# Two');
+    const changed = await importSourceConnectorDocuments(store, updated);
+    expect(changed).toMatchObject({documents: [{outcome: 'created'}]});
+    expect(latestSourceSnapshot).toHaveBeenCalledWith(
+      SUBSCRIPTION_ID,
+      updated.result.documents[0]?.canonicalUri,
+      true,
+    );
+    expect(evidenceForDocument).toHaveBeenCalledWith(
+      updated.result.documents[0],
+      revisionOf,
+    );
+    expect(inputs).toHaveLength(2);
+    expect(inputs[1]?.resource.resourceId).not.toBe(first.resource.resourceId);
+    expect(inputs[1]?.resource.sourceKey).not.toBe(first.resource.sourceKey);
+    expect(inputs[1]?.resource.canonicalUri).toBe(
+      updated.result.documents[0]?.canonicalUri,
     );
   });
 

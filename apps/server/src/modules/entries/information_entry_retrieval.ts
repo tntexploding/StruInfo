@@ -1,3 +1,4 @@
+import {setImmediate as yieldToIO} from 'node:timers/promises';
 import {
   EMPTY_ANNOTATION_VOCABULARY,
   equivalentTermIds,
@@ -24,7 +25,10 @@ import type {
 } from './information_entry_contract.js';
 import type {InformationEntryRepositoryPort} from './information_entry_repository.js';
 import {informationEntrySearchKey} from './information_entry.js';
-import {searchCurrentInformationEntries} from './information_entry_search.js';
+import {
+  searchCurrentInformationEntries,
+  searchEntriesCooperatively,
+} from './information_entry_search.js';
 import {
   cosineSimilarityBasisPoints,
   isUsableInformationEntryEmbedding,
@@ -155,7 +159,8 @@ export class InformationEntryRetrievalService implements InformationEntryRetriev
               request.includePrivate,
             ),
       ]);
-      return searchCurrentInformationEntries(
+      return searchEntriesCooperatively(
+        signal,
         entries,
         request,
         associations,
@@ -186,10 +191,11 @@ export class InformationEntryRetrievalService implements InformationEntryRetriev
             request.includePrivate,
           ),
     ]);
-    const fallback = (
+    const fallback = async (
       reason: 'index_incomplete' | 'embedding_unavailable',
     ) => ({
-      ...searchCurrentInformationEntries(
+      ...(await searchEntriesCooperatively(
+        signal,
         entries,
         request,
         associations,
@@ -198,7 +204,7 @@ export class InformationEntryRetrievalService implements InformationEntryRetriev
         aliases,
         vocabulary,
         true,
-      ),
+      )),
       retrievalFallback: reason,
     });
     const provider = this.#dependencies.embeddingProvider;
@@ -210,18 +216,21 @@ export class InformationEntryRetrievalService implements InformationEntryRetriev
       return fallback('embedding_unavailable');
     const {after: ignoredAfter, ...scope} = request;
     void ignoredAfter;
-    const eligible = searchCurrentInformationEntries(
-      entries,
-      {...scope, text: '', retrievalMode: 'lexical', limit: entries.length},
-      associations,
-      undefined,
-      translations,
-      aliases,
-      vocabulary,
+    const eligible = (
+      await searchEntriesCooperatively(
+        signal,
+        entries,
+        {...scope, text: '', retrievalMode: 'lexical', limit: entries.length},
+        associations,
+        undefined,
+        translations,
+        aliases,
+        vocabulary,
+      )
     ).items.map((item) => item.entry);
     if (!eligible.length) return searchCurrentInformationEntries([], request);
     signal?.throwIfAborted();
-    const current = await this.#vectors(eligible, provider);
+    const current = await this.#vectors(eligible, provider, signal);
     signal?.throwIfAborted();
     if (!current.size) return fallback('index_incomplete');
     let queryEmbedding: readonly number[];
@@ -241,7 +250,13 @@ export class InformationEntryRetrievalService implements InformationEntryRetriev
         passage: Readonly<{start: number; end: number}>;
       }>
     >();
+    let until = performance.now() + 12;
     for (const [entryId, chunks] of current) {
+      if (performance.now() >= until) {
+        await yieldToIO();
+        signal?.throwIfAborted();
+        until = performance.now() + 12;
+      }
       const ranked = chunks
         .map((chunk) => ({
           chunk,
@@ -258,7 +273,8 @@ export class InformationEntryRetrievalService implements InformationEntryRetriev
         passage: {start: best.chunk.start, end: best.chunk.end},
       });
     }
-    const result = searchCurrentInformationEntries(
+    const result = await searchEntriesCooperatively(
+      signal,
       eligible,
       request,
       associations,
@@ -301,6 +317,7 @@ export class InformationEntryRetrievalService implements InformationEntryRetriev
   async #vectors(
     entries: readonly CurrentInformationEntry[],
     provider: InformationEntryEmbeddingProviderPort,
+    signal?: AbortSignal,
   ) {
     const {index, workspaceId} = this.#dependencies;
     if (!index.loadSearchVectors)
@@ -314,9 +331,17 @@ export class InformationEntryRetrievalService implements InformationEntryRetriev
       entries,
       provider.providerKey,
       provider.model,
+      signal,
     );
+    signal?.throwIfAborted();
+    let until = performance.now() + 12;
     const valid = new Map<string, readonly SearchVector[]>();
     for (const entry of entries) {
+      if (performance.now() >= until) {
+        await yieldToIO();
+        signal?.throwIfAborted();
+        until = performance.now() + 12;
+      }
       const item = blocks.get(entry.entryId);
       if (
         item &&

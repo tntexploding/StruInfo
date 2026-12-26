@@ -15,7 +15,7 @@
 | 设置     | 调整外观、模型、规则、词表和通知         |
 
 文档经过审核、拆分和标注后确认发布。
-主题与联系按需生成。快讯审核后直接进入快讯列表。
+主题与联系按需生成。快讯收到后直接展示，需要长期保存时可转为文章。
 手动操作与 AI 共用接口，原文、草稿和确认版本分别保存。
 
 数据库的综合搜索先显示文字结果，再补充语义匹配。选择“库内＋网页”时，默认用搜索栏里的问题联网，可以另填搜索词。
@@ -39,6 +39,6 @@ PDF 导入需要文本层。当前运行范围为单所有者、单实例。
 - 使用：[系统助手](docs/system-assistant.md)、[联网与报告](docs/network-research-and-reports.md)、[AI 与外部 Agent](docs/agent-interface.md)。
 - 运维：[配置](docs/runtime-configuration.md)、[备份与升级](docs/production-operations.md)、[Windows 启停](docs/windows-instance-control.md)。
 - 开发：[贡献指南](CONTRIBUTING.md)、[依赖记录](docs/dependencies/README.md)。
-- 许可：[MIT](LICENSE)、[第三方声明](THIRD_PARTY_NOTICES.md)。
+- 许可：[MITNC-1.0（MIT + NO CLAUDE）](LICENSE)、[第三方声明](THIRD_PARTY_NOTICES.md)。
 
 [历史技术文档](docs/archive/README.md)已归档。

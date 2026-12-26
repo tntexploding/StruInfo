@@ -13,6 +13,53 @@ const navigation =
   /^(?:latest (?:posts?|fragments)|previous post|next post|archive|上一篇|下一篇|往期目录)\s*[:：]?$/iu;
 const sourceLink = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/gu;
 
+/** Only the printed credit identifies the speaker. A link target never does. */
+export function quoteCredit(lead: string) {
+  const line = lead.trim().normalize('NFKC');
+  const credit =
+    /^(\p{Lu}[\p{Ll}’'-]+(?: \p{Lu}[\p{Ll}’'-]+){1,3})(?: \([\w.-]+\))?:$/u.exec(
+      line.replace(sourceLink, '$1'),
+    );
+  return credit?.[1];
+}
+
+/** A signed quotation between matching rules is an item of its own. Other
+ * paragraphs in the same column can still form a single story across rules. */
+export function standaloneQuoteNotes(packets: readonly string[]) {
+  const notes: {start: number; end: number; title: string}[] = [];
+  if (!packets.some((s) => s.trimStart().startsWith('>'))) return notes;
+  const lines = outsideCodeFences(packets).map((s) => s.trim());
+  for (const [start, line] of lines.entries()) {
+    if (start < 2 || !/^\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)[:：]?$/u.test(line))
+      continue;
+    const title = quoteCredit(line);
+    const left = lines[start - 1] ?? '';
+    if (!title || !divider.test(left)) continue;
+    let end = start + 1;
+    while (lines[end]?.split('\n').every((s) => /^ {0,3}>/u.test(s))) end++;
+    const right = lines[end] ?? '';
+    if (
+      end === start + 1 ||
+      !divider.test(right) ||
+      !right.startsWith(left.charAt(0))
+    )
+      continue;
+    const before = lines[start - 2],
+      after = lines[end + 1];
+    if (
+      !before ||
+      !after ||
+      /^[#>]/u.test(after) ||
+      navigation.test(after) ||
+      !/\p{L}/u.test(before) ||
+      !/\p{L}/u.test(after)
+    )
+      continue;
+    notes.push({start, end, title});
+  }
+  return notes;
+}
+
 export function describedListLink(line: string) {
   const m =
     /^[-*+]\s+\[([^\]\n]{1,200})\]\((https?:\/\/[^\s)]+)\)[ \t]*[:：][ \t]*(.+)$/u.exec(

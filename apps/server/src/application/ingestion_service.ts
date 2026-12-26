@@ -41,6 +41,12 @@ export class IngestionService {
     query: IngestionStatusQuery = {limit: 50},
   ) {
     this.authorize(authority, false);
+    if (query.view === 'policy')
+      return {
+        policy: await this.repository.policy(),
+        modelConfigured: Boolean(this.model()),
+        items: [],
+      };
     const [policy, items, summary, budget] = await Promise.all([
       this.repository.policy(),
       this.repository.list(false, query.limit + 1, query.after, query.status),
@@ -51,7 +57,12 @@ export class IngestionService {
     const last = page.at(-1);
     const details = await Promise.all(
       page.map(async (item) => {
-        if (!item.taskId) return item;
+        if (
+          !item.taskId ||
+          (query.view === 'overview' &&
+            (item.status === 'completed' || item.status === 'taken_over'))
+        )
+          return item;
         try {
           const task = await this.tasks.read(item.taskId);
           return {

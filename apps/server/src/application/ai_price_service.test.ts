@@ -36,6 +36,55 @@ function fixture() {
   };
 }
 describe('DeepSeek price timing', () => {
+  it('limits immediate dispatch to the current question and keeps the AI stop effective', async () => {
+    const {service, clock} = fixture();
+    const owner = ExecutionAuthority.owner(W);
+    await service.save(owner, {revision: 0, enabled: true});
+    clock('2026-09-14T01:00:00Z');
+    const network = vi.fn<typeof fetch>(() => Promise.resolve(new Response()));
+    const dispatch = priceAwareFetch(
+      {assertAllowed: () => service.assertQueryAllowed()},
+      network,
+    );
+    const ask = () => dispatch('https://example.invalid/answer');
+    const immediate = service.withImmediateAnswer(async () => {
+      await expect(service.assertBackgroundAllowed()).rejects.toMatchObject({
+        code: AI_PRICE_WAIT,
+      });
+      return ask();
+    });
+    await expect(ask()).rejects.toMatchObject({code: AI_PRICE_WAIT});
+    expect((await immediate).status).toBe(200);
+    await service.save(owner, {revision: 1, operationsAllowed: false}, true);
+    await expect(service.withImmediateAnswer(ask)).rejects.toMatchObject({
+      code: 'ai_operations_paused',
+    });
+    expect(network).toHaveBeenCalledTimes(1);
+  });
+  it('saves owner-only answer and report caps without changing the other gates', async () => {
+    const {service} = fixture(),
+      owner = ExecutionAuthority.owner(W);
+    await service.save(owner, {revision: 0, enabled: true});
+    const limits = {answerLimitCny: 0.3, reportLimitCny: 0, revision: 1};
+    await expect(
+      service.save(
+        ExecutionAuthority.agent(W, 'synthetic', ['models.use']),
+        limits,
+        'spending',
+      ),
+    ).rejects.toMatchObject({code: 'ai_price_owner_required'});
+    await expect(
+      service.save(owner, {...limits, reportLimitCny: -1}, 'spending'),
+    ).rejects.toThrow();
+    await expect(
+      service.save(owner, {...limits, enabled: false}, 'spending'),
+    ).rejects.toThrow();
+    const saved = await service.save(owner, limits, 'spending');
+    expect(saved.policy).toMatchObject({...limits, enabled: true, revision: 2});
+    await expect(service.save(owner, limits, 'spending')).rejects.toMatchObject(
+      {code: 'stale_ai_price_policy'},
+    );
+  });
   it('saves embedding settings without enabling calls or exposing a key', async () => {
     const f = fixture();
     const embedding = {

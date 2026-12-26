@@ -15,6 +15,7 @@ export async function mount() {
   const clone = (x) => structuredClone(x);
   let saved = clone(defaults),
     drafts = clone(defaults);
+  const saving = new Set();
   const groupState = Object.fromEntries(
     sections.map(([id]) => [id, {status: 'loading'}]),
   );
@@ -55,17 +56,21 @@ export async function mount() {
   }
   function state() {
     const changed = dirty(active);
-    $('#change-state').textContent = changed
-      ? '有未保存的修改'
-      : groupState[active].status === 'ready'
-        ? '已保存'
-        : groupState[active].status === 'loading'
-          ? '读取中'
-          : '读取失败';
+    const busy = saving.has(active);
+    $('#settings-content').inert = busy;
+    $('#change-state').textContent = busy
+      ? '保存中'
+      : changed
+        ? '有未保存的修改'
+        : groupState[active].status === 'ready'
+          ? '已保存'
+          : groupState[active].status === 'loading'
+            ? '读取中'
+            : '读取失败';
     $('#change-state').dataset.dirty = String(changed);
     $('#save-settings').disabled =
-      !changed || groupState[active].status !== 'ready';
-    $('#revert-settings').disabled = !changed;
+      busy || !changed || groupState[active].status !== 'ready';
+    $('#revert-settings').disabled = busy || !changed;
     $('#settings-footer').hidden = active === 'data';
     for (const a of $('#settings-nav').querySelectorAll('a')) {
       let dot = a.querySelector('i');
@@ -102,7 +107,7 @@ export async function mount() {
     if (id === active) return;
     active = id;
     navigate('settings', {section: id}, true);
-    render();
+    showSection();
   }
   $('#settings-nav').addEventListener('click', (ev) => {
     const a = ev.target.closest('[data-section]');
@@ -114,7 +119,7 @@ export async function mount() {
     const id = params.get('section');
     if (sections.some(([key]) => key === id) && id !== active) {
       active = id;
-      render();
+      showSection();
     }
   };
   page.isDirty = () => modalDirty() || sections.some(([id]) => dirty(id));
@@ -128,10 +133,27 @@ export async function mount() {
     if (id === active) render();
     else nav();
   }
-  function reloadGroup(id) {
-    groupState[id] = {status: 'loading'};
+  async function reloadGroup(id) {
+    const loading = {status: 'loading', signal: page.signal};
+    groupState[id] = loading;
     render();
-    void loadSettings(receiveGroup, id);
+    try {
+      const value = await loadSettings(id);
+      if (groupState[id] === loading)
+        receiveGroup(id, {status: 'ready', value});
+    } catch (error) {
+      if (groupState[id] === loading && error.name !== 'AbortError')
+        receiveGroup(id, {status: 'error', error});
+    }
+  }
+  function showSection() {
+    if (
+      saving.has(active) ||
+      dirty(active) ||
+      groupState[active].signal === page.signal
+    )
+      render();
+    else void reloadGroup(active);
   }
   $('#settings-content').addEventListener('click', (e) => {
     if (e.target.closest('[data-reload-group]')) reloadGroup(active);
@@ -173,7 +195,13 @@ export async function mount() {
   });
   $('#settings-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
-    if (!ev.currentTarget.reportValidity()) return;
+    if (
+      saving.has(active) ||
+      groupState[active].status !== 'ready' ||
+      !dirty(active) ||
+      !ev.currentTarget.reportValidity()
+    )
+      return;
     if (
       active === 'automation' &&
       drafts.automation.enabled &&
@@ -187,25 +215,27 @@ export async function mount() {
     const section = active,
       previous = clone(saved[section]),
       value = clone(drafts[section]);
-    $('#save-settings').disabled = true;
+    saving.add(section);
+    state();
     try {
-      await saveSettings(section, value, previous);
-      saved[section] = value;
+      const confirmed = await saveSettings(section, value, previous);
+      saved[section] = confirmed;
+      drafts[section] = clone(confirmed);
       groupState[section] = {status: 'ready'};
-      state();
       announce('已保存。');
     } catch (error) {
       saved[section] = previous;
       if (error.kind === 'unknown' || error.kind === 'conflict') {
         groupState[section] = {status: 'error', error};
-        if (active === section) render();
       }
       announce(
         (error.completedGroups ? '部分设置已保存。' : '') + failure(error),
         {kind: 'error'},
       );
-      if (groupState[section].status === 'error') render();
-      else state();
+    } finally {
+      saving.delete(section);
+      if (active === section) render();
+      else nav();
     }
   });
   $('#revert-settings').onclick = () => {
@@ -272,12 +302,10 @@ export async function mount() {
     );
   }
   $('#settings-content').addEventListener('click', (ev) => {
-    const openButton = ev.target.closest('[data-open]');
-    if (openButton) {
-      open(openButton.dataset.open);
-      return;
-    }
-    if (ev.target.closest('[data-preview]')) open('preview');
+    const button = ev.target.closest('button[data-open],button[data-preview]');
+    if (!button || !ev.currentTarget.contains(button)) return;
+    const id = button.dataset.open ?? 'preview';
+    if (Object.hasOwn(dialogTitles, id)) open(id);
   });
   function weightCheck() {
     if (dialogId !== 'weights') return;
@@ -550,16 +578,10 @@ export async function mount() {
     }
   });
   page.on(matchMedia('(prefers-color-scheme:light)'), 'change', theme);
-  render();
   paintIcons(page.root);
-  let firstStart = true;
-  void loadSettings(receiveGroup);
   page.onStart(() => {
-    if (firstStart) {
-      firstStart = false;
-      return;
-    }
-    for (const [id, state] of Object.entries(groupState))
-      if (state.status === 'loading') void loadSettings(receiveGroup, id);
+    const id = routeParams().get('section');
+    if (sections.some(([key]) => key === id)) active = id;
+    showSection();
   });
 }

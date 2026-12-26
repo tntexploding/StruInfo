@@ -19,6 +19,7 @@ import {REPORT_OPERATIONS} from '../application/report_commands.js';
 import {timingSafeEqual} from 'node:crypto';
 import type {Request, Response, NextFunction} from 'express';
 import type {AgentCommands} from '../application/agent_commands.js';
+import {isAiDispatchWait} from '../modules/processing/ai_price_policy.js';
 import {OperationError} from '../application/operation_error.js';
 export interface AgentHttpOptions {
   readonly owner: AgentCommands;
@@ -100,6 +101,7 @@ export function agentHttpMiddleware(options: AgentHttpOptions) {
                 'ai_price_save',
                 'ai_operations_save',
                 'ai_execution_save',
+                'ai_spending_save',
                 'embedding_settings_save',
                 'ai_queue_save',
                 'assistant_settings_save',
@@ -123,6 +125,7 @@ export function agentHttpMiddleware(options: AgentHttpOptions) {
                     'source_description_generate',
                     'intake_previews',
                     'news_list',
+                    'news_to_article',
                     'intake_origins',
                     'intake_summarize',
                     'intake_translate',
@@ -155,7 +158,12 @@ export function agentHttpMiddleware(options: AgentHttpOptions) {
         .status(200)
         .json({result: await commands.execute(body.operation, body.input)});
     } catch (error) {
-      const failure = error instanceof OperationError ? error : undefined;
+      const failure =
+        error instanceof OperationError
+          ? error
+          : isAiDispatchWait(error)
+            ? new OperationError('rejected', error.code)
+            : undefined;
       response
         .status(
           failure?.kind === 'forbidden'

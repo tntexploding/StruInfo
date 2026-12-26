@@ -623,25 +623,28 @@ describe('owner history backfill', () => {
     expect(f.importer).toHaveBeenCalledTimes(2);
     expect(JSON.stringify(configured)).toBe(before);
   });
-  it('blocks history discovery and an existing session when the owner disables it', async () => {
-    const f = fixture();
-    const sessionId = await f.open();
-    await f.service.execute('history_scan', {sessionId, subscriptionId: A});
-    const item = required((await f.list(sessionId)).articles[0]);
-    f.setSources(
-      [A, B].map((id) => ({
-        ...source(id),
-        receiving: {...DEFAULT_SOURCE_RECEIVING, history: 'none'},
-      })),
-    );
-    await expect(f.open()).rejects.toMatchObject({
-      code: 'history_source_unsupported',
-    });
-    await expect(
-      f.service.execute('history_preview', {sessionId, id: item.id}),
-    ).rejects.toMatchObject({code: 'history_source_changed'});
-    expect(f.article).not.toHaveBeenCalled();
-  });
+  it.each([{history: 'none'}, {contentMode: 'news'}] as const)(
+    'blocks article backfill and an existing session after a source change: %j',
+    async (change) => {
+      const f = fixture();
+      const sessionId = await f.open();
+      await f.service.execute('history_scan', {sessionId, subscriptionId: A});
+      const item = required((await f.list(sessionId)).articles[0]);
+      f.setSources(
+        [A, B].map((id) => ({
+          ...source(id),
+          receiving: {...DEFAULT_SOURCE_RECEIVING, ...change},
+        })),
+      );
+      await expect(f.open()).rejects.toMatchObject({
+        code: 'history_source_unsupported',
+      });
+      await expect(
+        f.service.execute('history_preview', {sessionId, id: item.id}),
+      ).rejects.toMatchObject({code: 'history_source_changed'});
+      expect(f.article).not.toHaveBeenCalled();
+    },
+  );
   it('restores an expired selection without fetching or importing, and retains duplicate checks', async () => {
     const f = fixture(),
       sessionId = await f.open();

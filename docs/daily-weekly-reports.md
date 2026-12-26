@@ -31,3 +31,16 @@ report_edit、reports_list、report_read 和 report_export。
 创建使用 requestKey，修改使用 expectedVersion。
 外部 Agent 开放已授权的预览、读取和导出。
 完整字段以接口 schema 为准。
+
+## 报告目录
+
+在数据库右侧打开「管理报告」。目录默认显示每份报告最新的发布版。
+可按标题、正文、来源、类型、报告月份和未读状态筛选。编辑草稿时选择「全部报告」。
+
+`reports_list` 传入 `view: "published"` 查询发布版，支持 `text`、`kind`、`month` 和 `unreadOnly`。
+`report_pipeline_status` 按通知逐条返回，每次修订各有一条通知。`summaryOnly` 省略正文。
+两个接口每页最多 100 条，下一页将 `nextCursor` 原样传入 `after`，筛选条件保持一致。
+
+打开、导出或打印时，`report_read` 和 `report_export` 使用相同的 `reportId` 和 `publishedVersion`。
+从通知打开时取 `value.reportVersion` 作为发布版本。省略版本号可读取当前编辑稿。
+旧发布记录只有 Markdown 且报告已改动时，阅读窗显示当时保存的 Markdown。

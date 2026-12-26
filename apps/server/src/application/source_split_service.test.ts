@@ -388,13 +388,59 @@ describe('source splitting lifecycle', () => {
     });
     expect(frozen.recipes[0]?.recipeId).toBe(f.definition.recipeId);
   });
+  it('clears an old format warning only after the same article matches, keeping reported issues', async () => {
+    const f = fixture();
+    const sourceId = await configureSource(f, {samplesPerFormat: 2});
+    await f.save();
+    await f.trial();
+    await f.trial(f.second, 'variant');
+    await f.enable();
+    const catalog = await f.catalog();
+    const old = {
+      sourceId,
+      format: 'whole:0',
+      score: 0,
+      low: false,
+      reason: 'recipe_not_configured',
+      checkedAt: '2026-01-01T00:00:00.000Z',
+    };
+    await f.preferences.update(f.w, (current) => ({
+      next: patchReviewPreferences(current, {
+        sourceSplitRecipes: {
+          ...catalog,
+          observations: [
+            {...old, snapshotId: f.first},
+            {...old, snapshotId: f.second, quality: 'title'},
+            {...old, snapshotId: f.add()},
+          ],
+        },
+      }),
+      result: undefined,
+    }));
+    for (const id of [f.first, f.second])
+      await f.service.decide(id, await f.service.freeze(id));
+    const result = await f.service.execute(f.owner, 'split_source_read', {
+      sourceId,
+    });
+    expect(result).toHaveProperty(
+      'feedback',
+      expect.arrayContaining([
+        expect.objectContaining({
+          format: 'whole:0',
+          missing: 2,
+          qualityIssues: 1,
+        }),
+      ]),
+    );
+  });
+
   it('learns from distinct publications of one format and freezes the verified rule only in new tasks', async () => {
     const f = fixture();
     await configureSource(f, {autoCalibrate: true, samplesPerFormat: 2});
     const text =
       '# Weekly\n\n## 1. Alpha\n\nFirst article.\n\n## 2. Beta\n\nSecond article.';
     const a = f.add(text),
-      b = f.add(text),
+      b = f.add(text + '\n'),
       different = f.add('# Other\n\nOne paragraph.');
     const old = await f.service.freeze(a);
     const before = vi.fn(() => Promise.resolve());
@@ -404,6 +450,13 @@ describe('source splitting lifecycle', () => {
       await f.service.maintain(id, d, before);
       expect((await f.catalog()).recipes).toHaveLength(0);
       await f.service.apply(id, f.definition);
+      if (id === b) {
+        const last = requireOperationValue(f.entries.at(-1));
+        f.entries[f.entries.length - 1] = {
+          ...last,
+          value: {...last.value, body: last.value.body.trimEnd()},
+        };
+      }
       const rec = requireOperationValue(f.records.get(id));
       f.records.set(id, {
         ...rec,
@@ -441,6 +494,157 @@ describe('source splitting lifecycle', () => {
       (await f.service.decide(different, await f.service.freeze(different)))
         .reason,
     ).toBe('recipe_not_configured');
+  });
+  it.each(['paused', 'enabled'] as const)(
+    'learns a separate rule after a pause or repairs a legacy rule without a recorded format (%s)',
+    async (status) => {
+      const f = fixture();
+      const sourceId = await configureSource(f, {
+        autoCalibrate: true,
+        samplesPerFormat: 2,
+        reviewWindow: 5,
+      });
+      await f.save();
+      await f.trial();
+      await f.trial(f.second, 'variant');
+      await f.enable();
+      const catalog = await f.catalog();
+      const prior = requireOperationValue(catalog.recipes[0]);
+      await f.preferences.update(f.w, (p) => ({
+        next: patchReviewPreferences(p, {
+          sourceSplitRecipes: {
+            ...catalog,
+            recipes: [
+              {
+                ...prior,
+                status,
+                match: {
+                  ...(status === 'paused' ? {format: 'numbered:2'} : {}),
+                  conditions: [
+                    {feature: 'sectionCount', min: 10, max: 15, weight: 100},
+                  ],
+                },
+                trials: prior.trials.map((t) => ({...t, format: undefined})),
+              },
+            ],
+          },
+        }),
+        result: undefined,
+      }));
+      const ids = [f.first, f.second, f.add(), f.add(), f.add()];
+      const beforeCall = vi.fn(() => Promise.resolve());
+      for (const id of ids) {
+        await f.service.apply(id, f.definition);
+        const row = requireOperationValue(f.records.get(id));
+        f.records.set(id, {
+          ...row,
+          value: {
+            ...row.value,
+            publication: {
+              origin: 'manual',
+              confirmedAt: new Date().toISOString(),
+              entries: f.entries
+                .filter((e) => e.snapshotId === id)
+                .map((e) => ({entryId: e.entryId, revision: e.revision})),
+            },
+          },
+        });
+        const decision = await f.service.decide(id, await f.service.freeze(id));
+        if (status === 'enabled')
+          expect(decision.reason).toBe('recipe_low_match');
+        if (status === 'enabled' && id === ids.at(-1)) {
+          const draft = await f.service.execute(
+            f.owner,
+            'split_source_calibrate',
+            {
+              sourceId,
+              format: 'numbered:2',
+              ruleOnly: true,
+              recipeId: prior.recipeId,
+              expectedRevision: (await f.catalog()).revision,
+            },
+          );
+          expect(draft).toMatchObject({definition: {origin: 'verified_rule'}});
+        }
+        await f.service.maintain(id, decision, beforeCall);
+      }
+      const after = await f.catalog();
+      expect(after.recipes[0]?.status).toBe(
+        status === 'paused' ? 'paused' : 'replaced',
+      );
+      expect(after.recipes.filter((r) => r.status === 'enabled')).toMatchObject(
+        [{origin: 'verified_rule', match: {format: 'numbered:2'}}],
+      );
+      expect(after.maintenance).toMatchObject([
+        {action: status === 'paused' ? 'create' : 'repair', state: 'enabled'},
+      ]);
+      expect(beforeCall).not.toHaveBeenCalled();
+      expect(f.provider.suggestSplitRecipe).not.toHaveBeenCalled();
+    },
+  );
+  it('retires stale low scores only after a full clean window for the same format, preserving feedback', async () => {
+    const f = fixture();
+    const sourceId = await configureSource(f, {
+      reviewWindow: 5,
+      samplesPerFormat: 2,
+    });
+    await f.save();
+    await f.trial();
+    await f.trial(f.second, 'variant');
+    await f.enable();
+    const catalog = await f.catalog();
+    const old = {
+      ...requireOperationValue(catalog.recipes[0]),
+      recipeId: randomUUID(),
+      match: {
+        conditions: [
+          {feature: 'sectionCount' as const, min: 10, max: 15, weight: 100},
+        ],
+      },
+    };
+    const issues = Array.from({length: 5}, (_, i) => ({
+      sourceId,
+      recipeId: old.recipeId,
+      recipeRevision: old.revision,
+      snapshotId: f.add(),
+      reason: 'recipe_low_match',
+      low: true,
+      score: 28,
+      format: 'numbered:2',
+      checkedAt: '2026-01-01T00:00:00.000Z',
+      ...(i === 0 ? {quality: 'title' as const} : {}),
+    }));
+    await f.preferences.update(f.w, (p) => ({
+      next: patchReviewPreferences(p, {
+        sourceSplitRecipes: {
+          ...catalog,
+          recipes: [...catalog.recipes, old],
+          observations: issues,
+        },
+      }),
+      result: undefined,
+    }));
+    const frozen = await f.service.freeze(f.first);
+    for (const id of [f.first, f.second, f.add(), f.add()])
+      await f.service.decide(id, frozen);
+    expect(
+      await f.service.execute(f.owner, 'split_source_status', {}),
+    ).toMatchObject({
+      sources: [{flagged: 5}],
+    });
+    await f.service.decide(f.add(), frozen);
+    expect(await f.service.execute(f.owner, 'split_source_status', {})).toEqual(
+      {sources: []},
+    );
+    expect(
+      await f.service.execute(f.owner, 'split_source_read', {sourceId}),
+    ).toHaveProperty(
+      'feedback',
+      expect.arrayContaining([
+        expect.objectContaining({recipeId: old.recipeId, qualityIssues: 1}),
+      ]),
+    );
+    expect((await f.catalog()).observations).toHaveLength(10);
   });
   it('keeps an AI recipe when a whole rule fits the latest group but merges a previously confirmed pair', async () => {
     const f = fixture();
@@ -739,6 +943,138 @@ describe('source splitting lifecycle', () => {
       replacement.recipeId,
     );
   });
+  it('uses the same columns in recipes and section reviews, preserving an explicit document override', async () => {
+    const f = fixture();
+    const first = '## 1 - Storage\n\nA device stores a second copy.\n\n';
+    const second = '## 2 - Radio\n\nA receiver measures the signal.';
+    const text =
+      '# Weekly notes 😀\n\n' +
+      first +
+      '## Offer (Sponsored)\n\nBuy a ticket.\n\n' +
+      second;
+    const id = f.add(text);
+    const recipe = {
+      ...f.definition,
+      settings: {...settings, template: 'headings' as const},
+    };
+    const scoped = await f.service.prepare(id, {
+      ...recipe,
+      scope: {kind: 'document', snapshotId: id},
+    });
+    expect(scoped.rows.map((row) => row.value.body).join('')).toBe(text);
+    const automatic = await f.service.prepare(id, recipe);
+    expect(automatic.rows.map((row) => row.value.body)).toEqual([
+      first,
+      second,
+    ]);
+    const saved = requireOperationValue(f.records.get(id));
+    const classify = (last: 'article' | 'framing') =>
+      f.records.set(id, {
+        ...saved,
+        value: {
+          ...saved.value,
+          origin: 'model',
+          assessment: {
+            structure: 'collection',
+            contentKind: 'article',
+            completeness: 'complete',
+            decision: 'admit',
+            sectionKinds: ['framing', 'article', 'promotion', last],
+            reason: '栏目审核',
+          },
+          policy: {
+            fetchFullText: false,
+            preferredTopics: [],
+            excludedTopics: [],
+            blockedKinds: ['promotion'],
+          },
+        },
+      });
+    classify('article');
+    const reviewed = await f.service.prepare(id, 'intake_sections');
+    expect(reviewed.rows).toEqual(automatic.rows);
+    classify('framing');
+    await expect(
+      f.service.prepare(id, 'intake_sections'),
+    ).rejects.toMatchObject({code: 'recipe_boundary_mismatch'});
+    expect(f.entries).toHaveLength(0);
+  });
+
+  it.each(['collection', 'mixed'] as const)(
+    'applies a partial %s review once, verifies the retained evidence, and honors manual overrides',
+    async (structure) => {
+      const f = fixture();
+      const sourceId = await configureSource(f);
+      const intro = '# Release 😀\n\nJoin the competition.\n\n';
+      const keep =
+        '## Setup\n\nThe listener caches the previous stable result.\n\n### Example\n\nUse a separate directory.\n\n';
+      const rest = '## Contest\n\nSubmit your entry for the competition.';
+      const id = f.add(intro + keep + rest);
+      const original = requireOperationValue(f.records.get(id));
+      f.records.set(id, {
+        ...original,
+        value: {
+          ...original.value,
+          origin: 'model',
+          assessment: {
+            contentKind:
+              structure === 'collection' ? 'article' : 'event_notice',
+            structure,
+            sectionKinds: ['framing', 'article', 'event_notice'],
+            reason: '合成说明和活动',
+            completeness: 'complete',
+            decision: 'admit',
+          },
+          policy: {
+            fetchFullText: false,
+            preferredTopics: [],
+            excludedTopics: [],
+            blockedKinds: ['event_notice'],
+          },
+        },
+      });
+      const frozen = await f.service.freeze(id);
+      const decision = await f.service.decide(id, frozen);
+      expect(decision).toMatchObject({
+        outcome: 'rule',
+        reason: 'intake_sections',
+      });
+      await f.service.apply(id, 'intake_sections');
+      await f.service.apply(id, 'intake_sections');
+      expect(f.entries).toHaveLength(1);
+      expect(f.entries[0]?.value).toMatchObject({
+        body: keep,
+        titlePath: 'Setup',
+        documentOrder: 0,
+        fragmentRanges: [
+          {
+            startCodePoint: Array.from(intro).length,
+            endCodePoint: Array.from(intro + keep).length,
+          },
+        ],
+      });
+      await f.service.checkResult(id, frozen, decision, [keep], ['Setup']);
+      expect(
+        await f.service.execute(f.owner, 'split_source_sample', {sourceId}),
+      ).toMatchObject({available: 2});
+      await expect(
+        f.service.execute(f.owner, 'split_source_suggest', {
+          sourceId,
+          snapshotIds: [f.first, f.second, id],
+        }),
+      ).rejects.toMatchObject({code: 'recipe_sample_unavailable'});
+      await expect(
+        f.service.checkResult(id, frozen, decision, [keep + rest], ['Setup']),
+      ).rejects.toMatchObject({code: 'recipe_boundary_mismatch'});
+      f.records.set(id, original);
+      await expect(
+        f.service.apply(id, 'intake_sections'),
+      ).rejects.toMatchObject({
+        code: 'recipe_receipt_not_accepted',
+      });
+      expect((await f.service.decide(id, frozen)).outcome).toBe('ai');
+    },
+  );
   it('keeps preview read-only, applies exact ranges once, and protects manual changes and receipt decisions', async () => {
     const f = fixture();
     const preview = await f.service.execute(f.owner, 'split_recipe_preview', {

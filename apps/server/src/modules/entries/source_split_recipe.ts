@@ -2,6 +2,7 @@ import {z} from 'zod';
 import {generatedEntryTitle} from './information_entry.js';
 import {
   bareReference,
+  collectionBodyRanges,
   datedArchiveRanges,
   editorialCollection,
   headingLabel,
@@ -9,12 +10,16 @@ import {
   markdownHeadings,
   maskMediaChapters,
   publicationOnlyGroups,
+  trimCollectionDividers,
   withoutPublicationContext,
   linkedCommentary,
+  readingStructures,
+  type ReadingStructure,
 } from '../processing/publication_context.js';
 import {MAXIMUM_AI_SPLIT_ENTRIES} from '../processing/ai_split_proposal.js';
 import {
   editorialLinkNotes,
+  standaloneQuoteNotes,
   linkedRecommendation,
   describedListLink,
   hasDescribedLinkList,
@@ -23,6 +28,8 @@ import {sourceProcessingProfileSchema} from '../subscriptions/source_processing_
 import {DEFAULT_SOURCE_SPLIT_ROUTING} from '../subscriptions/source_processing_profile.js';
 import {
   inspectSourceStructure,
+  numberedSection,
+  sameSourceFormat,
   scoreSourceStructure,
   sourceRecommendationBody,
   sourceStructureMatchSchema,
@@ -167,6 +174,7 @@ export const sourceSplitDecisionSchema = z
     outcome: z.enum(['rule', 'ai', 'review']),
     recipeId: z.uuid().optional(),
     reason: z.string().max(120),
+    reviewStructure: z.enum(readingStructures).optional(),
     score: z.number().min(0).max(100).optional(),
     margin: z.number().min(0).max(100).optional(),
     format: z.string().max(40).optional(),
@@ -203,7 +211,7 @@ const normalized = (text: string) =>
 const titleText = (text: string) =>
   text
     .replace(/^#{1,6}\s+/u, '')
-    .replace(/^\d+[.)、]\s*/u, '')
+    .replace(/^(?:\d+[.)、]\s*|\d{1,3}\s+[-–—]\s+)/u, '')
     .replace(/\[([^\]]+)\]\([^)]*\)/gu, '$1')
     .replace(/[*_`]/gu, '')
     .trim();
@@ -213,6 +221,7 @@ export function planSourceSplit(
   text: string,
   settings: SourceSplitSettings,
   collection = editorialCollection(text) ?? null,
+  scope: SourceSplitDefinition['scope']['kind'] = 'source',
 ): SourceSplitPlan {
   const characters = Array.from(text).length;
   const review = (reason: string): SourceSplitPlan => ({
@@ -321,8 +330,7 @@ export function planSourceSplit(
       offset = end;
       continue;
     }
-    const numbered =
-      /^ {0,3}(?:#{1,6}\s+)?(\d{1,4})(?:[.)]\s+|、\s*)(.+)$/u.exec(line);
+    const numbered = numberedSection(line);
     const directory =
       /^ {0,3}(?:#{1,6}\s+|\d{1,4}(?:[.)]\s+|、\s*))\[([^\]]+)\]\(https?:\/\/[^\s)]+\)/u.exec(
         line,
@@ -399,10 +407,25 @@ export function planSourceSplit(
   )
     return review('recipe_entry_count_changed');
   const scalars = Array.from(text);
+  const ranges =
+    scope === 'document' || settings.template === 'whole'
+      ? undefined
+      : collectionBodyRanges(text, collection);
+  if (
+    ranges &&
+    (ranges.length !== cuts.length ||
+      ranges.some(
+        (range, i) =>
+          range.start !== cuts[i]?.start && (i !== 0 || range.start !== 0),
+      ))
+  )
+    return review('recipe_boundary_mismatch');
   const groups = cuts.map((cut, index) => ({
-    title: generatedEntryTitle(cut.title || title) || '未命名文档',
-    start: index === 0 ? 0 : cut.start,
-    end: cuts[index + 1]?.start ?? characters,
+    title:
+      generatedEntryTitle(ranges?.[index]?.title ?? (cut.title || title)) ||
+      '未命名文档',
+    start: ranges?.[index]?.start ?? (index === 0 ? 0 : cut.start),
+    end: ranges?.[index]?.end ?? cuts[index + 1]?.start ?? characters,
   }));
   if (
     groups.some((group, index) => {
@@ -451,12 +474,14 @@ export function planSourceSplit(
     })
   )
     return review('recipe_body_too_short');
-  const completeCoverage =
-    groups[0]?.start === 0 &&
-    groups.at(-1)?.end === characters &&
-    groups.every(
-      (g, i) => g.end > g.start && (i === 0 || groups[i - 1]?.end === g.start),
-    );
+  const completeCoverage = ranges
+    ? groups.every((g) => g.end > g.start)
+    : groups[0]?.start === 0 &&
+      groups.at(-1)?.end === characters &&
+      groups.every(
+        (g, i) =>
+          g.end > g.start && (i === 0 || groups[i - 1]?.end === g.start),
+      );
   return completeCoverage
     ? {
         outcome: 'ready',
@@ -490,17 +515,49 @@ export function splitBoundaryIssue(
   layout = editorialCollection(text) ?? null,
 ) {
   if (!bodies.length || bodies.some((b) => !b.trim())) return true;
-  const joined = bodies.join('');
   const compact = (s: string) => s.replace(/\s+/gu, ' ').trim();
-  if (joined !== text && compact(bodies.join(' ')) !== compact(text))
-    return true;
   if (
     titles &&
     (titles.length !== bodies.length || titles.some((t) => !t.trim()))
   )
     return true;
+  const ranges = collectionBodyRanges(text, layout);
+  if (ranges) {
+    const points = Array.from(text);
+    return (
+      ranges.length !== bodies.length ||
+      ranges.some(({start, end, title}, i) => {
+        if (points.slice(start, end).join('') !== bodies[i]) return true;
+        if (!titles) return false;
+        return (
+          normalized(titles[i] ?? '') !== normalized(generatedEntryTitle(title))
+        );
+      })
+    );
+  }
+  if (bodies.join('') !== text && compact(bodies.join(' ')) !== compact(text))
+    return true;
   if (layout?.kind === 'repeated-index') return true;
   if (layout?.kind === 'reference-index') return bodies.length !== 1;
+  if (!layout && text.includes('](http') && /^ {0,3}>/mu.test(text)) {
+    const blocks = bodies.flatMap((body, group) =>
+      body
+        .trim()
+        .split(/\n[ \t]*\n/u)
+        .map((part) => ({part, group})),
+    );
+    for (const {start, end} of standaloneQuoteNotes(
+      blocks.map((b) => b.part),
+    )) {
+      const group = blocks[start]?.group;
+      if (
+        blocks[start - 2]?.group === group ||
+        blocks[end - 1]?.group !== group ||
+        blocks[end + 1]?.group === group
+      )
+        return true;
+    }
+  }
   if (layout?.kind === 'link-roundup') {
     if (bodies.length < 2 || publicationOnlyGroups(bodies).some(Boolean))
       return true;
@@ -524,17 +581,7 @@ export function splitBoundaryIssue(
     }
     return linkedTopics < 2;
   }
-  if (layout?.kind === 'illustrated-series') {
-    if (bodies.length < layout.entries.length) return true;
-    const sections = bodies.map(compact);
-    let next = 0;
-    for (const part of layout.entries) {
-      const span = compact(text.slice(part.start, part.end));
-      while (next < sections.length && !sections[next]?.includes(span)) next++;
-      if (next >= sections.length) return true;
-      next++;
-    }
-  } else if (layout && layout.kind !== 'uncertain-index') {
+  if (layout && layout.kind !== 'uncertain-index') {
     return (
       layout.entries.length !== bodies.length ||
       layout.entries.some((part, index) => {
@@ -544,7 +591,8 @@ export function splitBoundaryIssue(
         const expected = text.slice(start, end);
         if (
           body.trim() !== expected.trim() &&
-          compact(body) !== compact(expected)
+          compact(trimCollectionDividers(body)) !==
+            compact(trimCollectionDividers(expected))
         )
           return true;
         if (!titles) return false;
@@ -552,8 +600,7 @@ export function splitBoundaryIssue(
         const actual = normalized(titles[index] ?? '');
         return (
           actual !== normalized(generatedEntryTitle(title)) &&
-          actual !==
-            normalized(generatedEntryTitle(title.replace(/^\d+[.)、]\s*/u, '')))
+          actual !== normalized(generatedEntryTitle(titleText(title)))
         );
       })
     );
@@ -582,11 +629,8 @@ function supportsLayout(
 ) {
   if (recipe.scope.kind === 'document') return true;
   const learned = recipe.match?.format;
-  // Optional lists can vary within an article. A different publishing format
-  // needs separate examples, irrespective of a similar number of headings.
-  const family = (format: string) =>
-    format.replace(/\/(?:list-links|links)$/u, '');
-  if (learned && family(learned) !== family(structure.format)) return false;
+  if (learned && !sameSourceFormat(learned, structure.format)) return false;
+  if (structure.format.endsWith('/mixed')) return recipe.execution === 'ai';
   if (!collection) return true;
   if (collection.kind === 'repeated-index') return false;
   if (recipe.execution === 'ai' && learned === structure.format) return true;
@@ -599,6 +643,7 @@ function supportsLayout(
     case 'reference-index':
     case 'indexed-article':
       return template === 'whole';
+    case 'issue':
     case 'column-digest':
     case 'indexed-works':
       return template === 'headings' && headingLevel === structure.headingLevel;
@@ -640,6 +685,7 @@ export function evaluateSourceSplit(
         }
       : recipe.settings,
     collection,
+    recipe.scope.kind,
   );
   if (recipe.execution === 'ai' && plan.outcome === 'ready') {
     plan.groups = [];
@@ -656,9 +702,10 @@ export function evaluateSourceSplit(
         : structure.format.startsWith(recipe.settings.template + ':')
           ? 100
           : 50;
-  const measured = recipe.match
-    ? scoreSourceStructure(structure, recipe.match)
-    : {score: implicit, checks: []};
+  const measured =
+    recipe.match && recipe.scope.kind === 'source'
+      ? scoreSourceStructure(structure, recipe.match)
+      : {score: implicit, checks: []};
   if (
     recipe.scope.kind === 'source' &&
     recipe.match?.format &&
@@ -725,8 +772,11 @@ export function evaluateSourceSplit(
 export function chooseSourceSplit(
   text: string,
   frozen: FrozenSourceSplit,
+  reviewed?: ReadingStructure,
 ): SourceSplitDecision {
   const overrides = frozen.recipes.filter((r) => r.scope.kind === 'document');
+  const guidance =
+    !overrides.length && reviewed ? {reviewStructure: reviewed} : {};
   const collection = editorialCollection(text) ?? null;
   const structure = inspectSourceStructure(text, collection);
   if (!overrides.length && collection?.kind === 'repeated-index')
@@ -735,20 +785,48 @@ export function chooseSourceSplit(
       reason: 'recipe_boundary_mismatch',
       format: structure.format,
     };
+  // A disagreement requires an independent split, never a high-scoring
+  // whole-document shortcut. Keep it out of the source's calibration pool.
+  if (!overrides.length && reviewed) {
+    const detected =
+      collection?.kind === 'reference-index'
+        ? 'directory'
+        : collection &&
+            collection.kind !== 'indexed-article' &&
+            collection.kind !== 'uncertain-index'
+          ? 'collection'
+          : 'article';
+    if (reviewed !== detected)
+      return {
+        outcome: 'ai',
+        reason: 'recipe_structure_conflict',
+        reviewStructure: reviewed,
+      };
+  }
   if (!frozen.recipes.length)
     return {
       outcome: 'ai',
       reason: 'recipe_not_configured',
       format: structure.format,
+      ...guidance,
     };
   const policy =
     frozen.processingProfile?.splitRouting ?? DEFAULT_SOURCE_SPLIT_ROUTING;
   const format = structure.format;
   const ranked = (overrides.length ? overrides : frozen.recipes)
-    .map((recipe) => ({
-      recipe,
-      ...evaluateSourceSplit(text, recipe, collection, structure),
-    }))
+    .map((recipe) => {
+      const result = evaluateSourceSplit(text, recipe, collection, structure);
+      if (
+        !overrides.length &&
+        reviewed === 'article' &&
+        result.plan.groups.length > 1
+      ) {
+        result.plan.outcome = 'review';
+        result.plan.reason = 'recipe_structure_conflict';
+        result.score = 0;
+      }
+      return {recipe, ...result};
+    })
     .sort(
       (a, b) =>
         b.score - a.score || a.recipe.recipeId.localeCompare(b.recipe.recipeId),
@@ -769,6 +847,16 @@ export function chooseSourceSplit(
     eligible: eligible.includes(r),
     reason: r.plan.reason,
   }));
+  if (
+    !eligible.length &&
+    ranked.some((r) => r.plan.reason === 'recipe_structure_conflict')
+  )
+    return {
+      outcome: 'ai',
+      reason: 'recipe_structure_conflict',
+      reviewStructure: reviewed,
+      candidates,
+    };
   // An unrecognised collection belongs to its own learning samples.
   if (
     !best ||
@@ -780,7 +868,13 @@ export function chooseSourceSplit(
           r.recipe.match?.format !== format,
       ))
   )
-    return {outcome: 'ai', reason: 'recipe_not_configured', format, candidates};
+    return {
+      outcome: 'ai',
+      reason: 'recipe_not_configured',
+      format,
+      candidates,
+      ...guidance,
+    };
   const rival = eligible.find(
     (r) =>
       r !== best &&
@@ -811,6 +905,7 @@ export function chooseSourceSplit(
         ? (best.recipe.execution ?? 'rule')
         : best.recipe.settings.onMismatch,
     recipeId: best.recipe.recipeId,
+    ...guidance,
     score: best.score,
     ...(margin === undefined ? {} : {margin}),
     format: best.format,

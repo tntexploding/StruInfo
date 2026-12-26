@@ -91,8 +91,6 @@ export async function createNestRuntimeHttpApplication(options: {
   );
   application.useBodyParser('json', {limit: M1C_JSON_BODY_LIMIT});
   application.disable('x-powered-by');
-  if (options.agentHttp)
-    application.use(agentHttpMiddleware(options.agentHttp));
   application.use(
     (_request: Request, response: Response, next: NextFunction): void => {
       for (const [name, value] of Object.entries(

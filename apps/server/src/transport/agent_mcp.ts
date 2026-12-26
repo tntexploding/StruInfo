@@ -7,7 +7,7 @@ const descriptions: Record<AgentCommandName, string> = {
   research_status:
     'Read DeepSeek web-search enablement, daily request allowance and conservative cost estimates. No paid call.',
   report_pipeline_status:
-    'Read personal schedules, generation runs and currently visible in-app report notices. No dispatch.',
+    'Read schedules, runs and visible notices. Filter by category, text or unreadOnly. Pass nextCursor as after for the next page. summaryOnly omits bodies.',
   web_search:
     'Search public web evidence through DeepSeek. Requires models.use, explicit enabled settings and existing price/permission/concurrency gates. Supply an explicit public query of at most 128 Unicode characters. No library content is sent. Stable requestKey caches this result for 30 minutes; no automatic retry or capture.',
   web_capture:
@@ -39,11 +39,12 @@ const descriptions: Record<AgentCommandName, string> = {
     'Apply an owner-enabled recipe to an accepted, unsplit document using the current catalog revision. Requires structure grant. Existing manual structure is preserved. Creates a draft; confirmation remains separate.',
   report_preview:
     'Preview bounded public admitted material for a daily/weekly report. Local date, time zone and original received/published date basis are explicit. Read-only.',
-  reports_list: 'List visible public report drafts and reviewed reports.',
+  reports_list:
+    'Search reports by text, kind and month. Use view published for the latest publication per report and unreadOnly for unread editions. Pass nextCursor as after.',
   report_read:
-    'Read a report, its citations, source revisions and generation/review state.',
+    'Read a report with citations. Pass publishedVersion from the published catalogue or notification to read that edition.',
   report_export:
-    'Read local Markdown for a completed report; labels draft/reviewed status and preserves citations. Does not send or publish it.',
+    'Read Markdown with citations. Use publishedVersion for the exact published edition, omit it for the current completed report.',
   system_status:
     'Inspect model availability, process role and configured Agent grants. No secrets are returned.',
   processing_standard:
@@ -79,7 +80,7 @@ const descriptions: Record<AgentCommandName, string> = {
     'List configured public subscription identities and status for choosing a processing scope.',
   documents_list: 'List public source documents and entry counts.',
   news_list:
-    'List accepted news by title, source and date. News is separate from article entries, tags and topics.',
+    'List accepted news by title, source and date. Set timeZone for local dates, e.g. Asia/Shanghai. Default UTC.',
   document_publish:
     'Confirm the complete document for knowledge search, RAG, graph and reports after external processing. Supply every current Entry identity and revision; structure grant required. Rejected, running or stale documents cannot be published.',
   document_publication_status:

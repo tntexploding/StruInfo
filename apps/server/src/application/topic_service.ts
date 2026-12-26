@@ -36,7 +36,12 @@ const id = z.uuid(),
   version = z.number().int().nonnegative();
 export const topicCommandSchemas = {
   topics_list: z
-    .object({entryId: id.optional(), snapshotId: id.optional()})
+    .object({
+      entryId: id.optional(),
+      snapshotId: id.optional(),
+      topicId: id.optional(),
+      view: z.enum(['overview', 'options', 'links']).optional(),
+    })
     .strict(),
   topics_preview: topicScopeSchema,
   topic_save: z
@@ -130,23 +135,21 @@ export class TopicService {
     }
     return [...pairs];
   }
+  private references(row: TopicRecord) {
+    return row.value.kind === 'topic'
+      ? [
+          ...row.value.members.map((m) => m.entryId),
+          ...row.value.relations.flatMap((r) => [r.from.entryId, r.to.entryId]),
+        ]
+      : [
+          ...row.value.input.entries.map((e) => e.entryId),
+          ...row.value.input.topics.flatMap((t) =>
+            t.value.members.map((m) => m.entryId),
+          ),
+        ];
+  }
   private visible(row: TopicRecord, ids: ReadonlySet<string>) {
-    const refs =
-      row.value.kind === 'topic'
-        ? [
-            ...row.value.members.map((m) => m.entryId),
-            ...row.value.relations.flatMap((r) => [
-              r.from.entryId,
-              r.to.entryId,
-            ]),
-          ]
-        : [
-            ...row.value.input.entries.map((e) => e.entryId),
-            ...row.value.input.topics.flatMap((t) =>
-              t.value.members.map((m) => m.entryId),
-            ),
-          ];
-    return refs.every((id) => ids.has(id));
+    return this.references(row).every((id) => ids.has(id));
   }
   async execute(
     authority: ExecutionAuthority,
@@ -164,12 +167,39 @@ export class TopicService {
     authority.require('relations.read');
     if (name === 'topics_list') {
       const req = topicCommandSchemas.topics_list.parse(input);
-      const entries = await this.current(),
-        ids = new Set(entries.map((e) => e.entryId));
-      const [topics, jobs] = await Promise.all([
-        this.deps.repository.list('topic'),
-        this.deps.repository.list('job'),
+      const [allTopics, jobs] = await Promise.all([
+        req.topicId
+          ? this.deps.repository
+              .read(req.topicId)
+              .then((t) => (t?.value.kind === 'topic' ? [t] : []))
+          : this.deps.repository.list('topic'),
+        req.view === 'options' || req.view === 'links' || req.topicId
+          ? []
+          : this.deps.repository.list(
+              'job',
+              req.view === 'overview' ? 100 : undefined,
+              req.entryId,
+            ),
       ]);
+      const topics = req.entryId
+        ? allTopics.filter(
+            (t) =>
+              t.value.kind === 'topic' &&
+              t.value.members.some((m) => m.entryId === req.entryId),
+          )
+        : allTopics;
+      const refs = [
+        ...new Set([...topics, ...jobs].flatMap((row) => this.references(row))),
+      ];
+      const entries = this.deps.entries.loadCurrentEntriesByIds
+        ? await this.deps.entries.loadCurrentEntriesByIds(
+            this.deps.workspaceId,
+            false,
+            refs,
+          )
+        : await this.current();
+      const byId = new Map(entries.map((e) => [e.entryId, e]));
+      const ids = new Set(byId.keys());
       const selectedIds = new Set(
         entries
           .filter((e) => !req.snapshotId || e.snapshotId === req.snapshotId)
@@ -184,11 +214,16 @@ export class TopicService {
               2) &&
           (!req.snapshotId ||
             (t.value.kind === 'topic' &&
-              t.value.members.some((m) => selectedIds.has(m.entryId)))) &&
-          (!req.entryId ||
-            (t.value.kind === 'topic' &&
-              t.value.members.some((m) => m.entryId === req.entryId))),
+              t.value.members.some((m) => selectedIds.has(m.entryId)))),
       );
+      if (req.view === 'options')
+        return {
+          topics: selectedTopics.flatMap((t) =>
+            t.value.kind === 'topic'
+              ? [{id: t.id, value: {name: t.value.name}}]
+              : [],
+          ),
+        };
       const protectedPairs = new Set(
         await this.protectedPairs(
           selectedTopics.flatMap((t) =>
@@ -200,9 +235,53 @@ export class TopicService {
           ),
         ),
       );
+      const visibleJobs = jobs
+        .filter(
+          (j) =>
+            this.visible(j, ids) &&
+            (!req.entryId ||
+              (j.value.kind === 'job' &&
+                j.value.input.entries.some((e) => e.entryId === req.entryId))),
+        )
+        .slice(0, 100);
+      const relations = (t: TopicRecord) =>
+        t.value.kind === 'topic'
+          ? t.value.relations.filter(
+              (r) =>
+                r.origin !== 'ai' ||
+                !protectedPairs.has(topicPair(r.from.entryId, r.to.entryId)),
+            )
+          : [];
+      if (req.view === 'overview')
+        return {
+          relationCount: new Set(
+            selectedTopics.flatMap((t) =>
+              relations(t)
+                .filter((r) => !r.blocked)
+                .map((r) =>
+                  JSON.stringify([r.from.entryId, r.to.entryId, r.kind]),
+                ),
+            ),
+          ).size,
+          jobs: visibleJobs.flatMap((j) =>
+            j.value.kind === 'job'
+              ? [
+                  {
+                    id: j.id,
+                    version: j.version,
+                    status: j.value.status,
+                    errorCode: j.value.errorCode,
+                    entries: j.value.input.entries.map((e) => ({
+                      title: e.title,
+                    })),
+                  },
+                ]
+              : [],
+          ),
+        };
       return {
         budget:
-          authority.identity.kind === 'owner'
+          !req.view && !req.topicId && authority.identity.kind === 'owner'
             ? ((await this.deps.budgetStatus?.().catch(() => null)) ?? null)
             : null,
         topics: selectedTopics.map((t) => ({
@@ -211,13 +290,7 @@ export class TopicService {
             t.value.kind === 'topic'
               ? {
                   ...t.value,
-                  relations: t.value.relations.filter(
-                    (r) =>
-                      r.origin !== 'ai' ||
-                      !protectedPairs.has(
-                        topicPair(r.from.entryId, r.to.entryId),
-                      ),
-                  ),
+                  relations: relations(t),
                 }
               : t.value,
           stale:
@@ -228,59 +301,42 @@ export class TopicService {
                   entryId: m.entryId,
                   ...(req.snapshotId
                     ? {
-                        snapshotId: entries.find((e) => e.entryId === m.entryId)
-                          ?.snapshotId,
+                        snapshotId: byId.get(m.entryId)?.snapshotId,
                       }
                     : {}),
-                  title: entries.find((e) => e.entryId === m.entryId)?.value
-                    .titlePath,
-                  stale:
-                    entries.find((e) => e.entryId === m.entryId)?.revision !==
-                    m.revision,
+                  title: byId.get(m.entryId)?.value.titlePath,
+                  stale: byId.get(m.entryId)?.revision !== m.revision,
                 }))
               : [],
         })),
-        jobs: jobs
-          .filter(
-            (j) =>
-              this.visible(j, ids) &&
-              (!req.entryId ||
-                (j.value.kind === 'job' &&
-                  j.value.input.entries.some(
-                    (e) => e.entryId === req.entryId,
-                  ))),
-          )
-          .slice(0, 100)
-          .flatMap((j) =>
-            j.value.kind === 'job'
-              ? [
-                  {
-                    id: j.id,
-                    version: j.version,
-                    updatedAt: j.updatedAt,
-                    status: j.value.status,
-                    errorCode: j.value.errorCode,
-                    attempts: j.value.attempts,
-                    maxAttempts: j.value.maxAttempts,
-                    budgetId: j.value.budgetId,
-                    entries: j.value.input.entries.map((e) => ({
-                      entryId: e.entryId,
-                      title: e.title,
-                    })),
-                    usage: j.value.usage,
-                    note: j.value.result?.note,
-                    chargedNanoCny: j.value.usage.reduce(
-                      (n, u) => n + (u.chargedNanoCny ?? u.reservedNanoCny),
-                      0,
-                    ),
-                    usageKnown: j.value.usage.every(
-                      (u) => u.usageKnown === true,
-                    ),
-                    canResume: this.canResume(j),
-                  },
-                ]
-              : [],
-          ),
+        jobs: visibleJobs.flatMap((j) =>
+          j.value.kind === 'job'
+            ? [
+                {
+                  id: j.id,
+                  version: j.version,
+                  updatedAt: j.updatedAt,
+                  status: j.value.status,
+                  errorCode: j.value.errorCode,
+                  attempts: j.value.attempts,
+                  maxAttempts: j.value.maxAttempts,
+                  budgetId: j.value.budgetId,
+                  entries: j.value.input.entries.map((e) => ({
+                    entryId: e.entryId,
+                    title: e.title,
+                  })),
+                  usage: j.value.usage,
+                  note: j.value.result?.note,
+                  chargedNanoCny: j.value.usage.reduce(
+                    (n, u) => n + (u.chargedNanoCny ?? u.reservedNanoCny),
+                    0,
+                  ),
+                  usageKnown: j.value.usage.every((u) => u.usageKnown === true),
+                  canResume: this.canResume(j),
+                },
+              ]
+            : [],
+        ),
       };
     }
     if (name === 'topics_preview')

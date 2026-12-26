@@ -43,7 +43,6 @@ export function settingsMarkup(s) {
       <label class="setting-field prompt-field"><span>标签要求</span><textarea data-field="tags" rows="3" placeholder="补充标签要求">${e(s.tags)}</textarea></label>
       <label class="setting-field prompt-field"><span>联系要求</span><textarea data-field="relations" rows="3" placeholder="补充联系要求">${e(s.relations)}</textarea></label>
     </div>
-    <p class="news-processing-note" hidden>审核通过后进入数据库的快讯列表，不拆分，不生成标签与主题。</p>
   </section>
   <section class="special-settings" aria-labelledby="special-title"><h3 id="special-title">特殊设置</h3><button class="compact-button" data-panel="history" aria-haspopup="dialog"><span data-icon="history"></span>往期补收 <span data-icon="arrow"></span></button></section>`;
 }
@@ -202,6 +201,7 @@ export function historyMarkup() {
     .filter(
       (s) =>
         ['rss', 'web'].includes(s.kind) &&
+        sourceRecord(s.id)?.receiving?.contentMode !== 'news' &&
         !sourceRecord(s.id)?.isPrivate &&
         sourceRecord(s.id)?.receiving?.history !== 'none',
     )

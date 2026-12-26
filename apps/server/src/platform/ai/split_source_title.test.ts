@@ -140,6 +140,23 @@ it('binds a shifted title to its final source range instead of the neighbouring 
     }),
   ).toBe('Moonrock profiler');
 });
+it('uses a listed paper caption only when a different column supplied its title', () => {
+  const input = [
+    {ordinal: 0, text: '## Processors\n\nA separate report.'},
+    {
+      ordinal: 1,
+      text: '- [Cache isolation](https://example.invalid/paper) (Lab A)',
+    },
+  ];
+  const range = {startOrdinal: 1, endOrdinal: 1};
+  expect(splitSourceTitle(input, {...range, titlePath: 'Processors'})).toBe(
+    'Cache isolation (Lab A)',
+  );
+  expect(splitSourceTitle(input, {...range, titlePath: 'Cache security'})).toBe(
+    'Cache security',
+  );
+});
+
 it('does not take code, images, URLs or out-of-range headings as a title', () => {
   const input = [
     {
@@ -210,6 +227,18 @@ it('skips an internal-link contents outline and keeps the actual article heading
       titlePath: 'Incorrect generated title',
     }),
   ).toBe('Valve design');
+});
+
+it('keeps wrapped menu captions out of the title before a divider', () => {
+  const text =
+    '## Quick links\n\n[Research](#research)\n\n— Circuit measurements.\n\n[Equipment](#equipment) (including sensors)\n\n[Production](#lines) — Factory updates.\n\n---\n\n## Production\n\nA new production line opened.';
+  expect(
+    splitSourceTitle([{ordinal: 0, text}], {
+      startOrdinal: 0,
+      endOrdinal: 0,
+      titlePath: 'Quick links',
+    }),
+  ).toBe('Production');
 });
 
 it('keeps a source-backed article title when the range also includes a cover', () => {

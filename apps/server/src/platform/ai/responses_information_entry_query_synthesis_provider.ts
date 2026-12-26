@@ -29,7 +29,7 @@ export const OPENAI_QUERY_SYNTHESIS_PROMPT_VERSION =
   'struinfo.openai-entry-query-synthesis.v4';
 const MAXIMUM_RESPONSE_BYTES = 1024 * 1024;
 // A cited answer includes prose, claims and limitations; the tag budget is too small.
-const MAXIMUM_OUTPUT_TOKENS = 4_096;
+export const ANSWER_MAXIMUM_OUTPUT_TOKENS = 4_096;
 
 export class ResponsesInformationEntryQuerySynthesisProvider implements InformationEntryQuerySynthesisProviderPort {
   public readonly providerKey: AiProposalProviderConfig['providerKey'];
@@ -119,7 +119,7 @@ function createRequest(
     model: config.model,
     ...responsesOptions(config),
     store: false,
-    max_output_tokens: MAXIMUM_OUTPUT_TOKENS,
+    max_output_tokens: ANSWER_MAXIMUM_OUTPUT_TOKENS,
     instructions: [
       'Answer the user question using only the supplied public evidence records.',
       'Do not use external knowledge, browse, call tools, or invent missing facts.',

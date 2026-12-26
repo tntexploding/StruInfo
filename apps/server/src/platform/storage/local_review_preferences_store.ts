@@ -60,7 +60,8 @@ import {
 
 const CANONICAL_UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
-const MAXIMUM_PREFERENCES_FILE_BYTES = 512 * 1024;
+// The split catalog alone can retain 12,800 scored observations plus recipe trials.
+const MAXIMUM_PREFERENCES_FILE_BYTES = 8 * 1024 * 1024;
 
 /** Workspace-scoped personal UI preferences under the external data root. */
 export class LocalReviewPreferencesStore implements ReviewPreferencesStore {

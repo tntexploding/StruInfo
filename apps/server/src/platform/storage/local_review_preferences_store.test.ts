@@ -31,6 +31,35 @@ afterEach(() => {
 });
 
 describe('LocalReviewPreferencesStore', () => {
+  it('keeps settings writable with a full window of source observations', async () => {
+    const {store, root} = createStore();
+    const observations = Array.from({length: 12_800}, (_, i) => ({
+      snapshotId: '11111111-1111-4111-8111-' + String(i).padStart(12, '0'),
+      sourceId: WORKSPACE_B,
+      recipeId: WORKSPACE_A,
+      recipeRevision: 1,
+      format: 'headings:2',
+      score: 100,
+      low: false,
+      reason: 'recipe_ready',
+      checkedAt: '2026-01-01T00:00:00.000Z',
+    }));
+    await store.update(WORKSPACE_A, (current) => ({
+      next: patchReviewPreferences(current, {
+        sourceSplitRecipes: {revision: 1, recipes: [], observations},
+      }),
+      result: undefined,
+    }));
+    const reopened = new LocalReviewPreferencesStore(root);
+    await reopened.update(WORKSPACE_A, (current) => ({
+      next: patchReviewPreferences(current, {quickTags: ['test']}),
+      result: undefined,
+    }));
+    const saved = await store.load(WORKSPACE_A);
+    expect(saved.quickTags).toEqual(['test']);
+    expect(saved.sourceSplitRecipes?.observations).toHaveLength(12_800);
+  });
+
   it('reads a replacement consistently when its size changes after path inspection', async () => {
     const {store, root} = createStore();
     await store.save(WORKSPACE_A, ['before']);

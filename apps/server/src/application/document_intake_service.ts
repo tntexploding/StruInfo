@@ -4,13 +4,18 @@ import {
   type EvidenceReadRepositoryPort,
   type EvidenceRepositoryPort,
 } from '../modules/evidence/index.js';
-import type {SourceConnectorReadResult} from '../modules/subscriptions/source_connector.js';
+import type {
+  SourceConnectorDocument,
+  SourceConnectorReadResult,
+} from '../modules/subscriptions/source_connector.js';
+import {paidPreview} from '../modules/subscriptions/source_receiving.js';
 import {deriveProcessingRunId} from '../modules/processing/processing_identity.js';
 import type {BlobStore} from '../storage/blob_store.js';
 import type {
   DocumentIntelligenceProvider,
   DocumentIntakeRepository,
   IntakePolicy,
+  IntakeRecheck,
   IntakeRecord,
   IntakeRecordValue,
   IntakePreparation,
@@ -35,6 +40,7 @@ import {
   manualIntakeDecision,
   selectManualIntakeExamples,
 } from './intake_feedback.js';
+import {reviewedSections} from './intake_sections.js';
 
 const pending: IntakeRecordValue = {
   decision: 'pending',
@@ -45,24 +51,24 @@ const pending: IntakeRecordValue = {
 
 /** These thresholds choose text to review; only a model/owner can admit it. */
 function readableParagraphSizes(text: string): number[] {
-  return text
-    .split(/\n\s*\n/u)
-    .filter((p) => !/^\s*#/u.test(p) && !/^\s*!?\[[^\]]+\]\(https?:/u.test(p))
-    .map((p) => p.match(/[\p{L}\p{N}]/gu)?.length ?? 0);
+  return text.split(/\n\s*\n/u).map(
+    (p) =>
+      p
+        .split('\n')
+        .filter(
+          (line) =>
+            !/^\s*#{1,6}(?:\s|$)/u.test(line) &&
+            !/^\s*!?\[[^\]]+\]\(https?:/u.test(line),
+        )
+        .join('')
+        .match(/[\p{L}\p{N}]/gu)?.length ?? 0,
+  );
 }
 function substantialReceivedBody(text: string): boolean {
   const sizes = readableParagraphSizes(text);
   return (
     sizes.filter((n) => n >= 100).length >= 2 &&
     sizes.reduce((a, b) => a + b, 0) >= 800
-  );
-}
-
-// A subscription invitation alone does not describe a restricted article.
-function paidPreview(text: string): boolean {
-  const tail = text.slice(-3000).replace(/\[([^\]]+)\]\([^)]*\)/gu, '$1');
-  return /(?:^|\n)\s*(?:This (?:post|article) is for (?:paid|paying) subscribers|This (?:post|article) has bonus content for paid subscribers|Subscribe to (?:read|continue reading) (?:the rest|this (?:post|article))|(?:本文|本篇|剩余内容|以下内容).{0,20}(?:仅限付费|付费订阅后|付费会员可读))/imu.test(
-    tail,
   );
 }
 
@@ -89,6 +95,10 @@ export class DocumentIntakeService {
         snapshotId: string,
         url: string,
       ) => Promise<Readonly<SourceConnectorReadResult>>;
+      supplementBody?: (
+        doc: SourceConnectorDocument,
+        snapshotId: string,
+      ) => Promise<Uint8Array>;
       provider?: DocumentIntelligenceProvider;
       assertBodyChangeAllowed: (
         snapshotIds: readonly string[],
@@ -113,13 +123,57 @@ export class DocumentIntakeService {
     return this.deps.repository.listNews(query);
   }
 
-  public async list(): Promise<readonly IntakeRecord[]> {
+  /** Import only the public body currently visible in the news feed. */
+  public async newsArticle(snapshotId: string) {
+    const record = await this.record(snapshotId);
+    if (
+      record?.snapshotId !== snapshotId ||
+      !isNewsReceipt(record.value) ||
+      record.value.receipt !== 'accepted' ||
+      record.value.decision !== 'admitted'
+    )
+      throw new OperationError('rejected', 'news_unavailable');
+    const root = await this.publicSnapshot(snapshotId);
+    const target = intakeTargetSnapshot(record);
+    const body =
+      target === snapshotId ? root : await this.publicSnapshot(target);
+    const evidence = await materializeEvidenceSnapshot(
+      body,
+      this.deps.blobStore,
+    );
+    const markdown = evidence.structures[0]?.normalizedText;
+    if (
+      !markdown?.trim() ||
+      record.value.restrictedSnapshotId === target ||
+      paidPreview(markdown)
+    )
+      throw new OperationError('rejected', 'news_unavailable');
+    return {
+      title: record.value.reception?.title ?? root.sourceKey,
+      markdown,
+      ...(root.canonicalUri ? {url: root.canonicalUri} : {}),
+      ...(root.publication ? {publishedAt: root.publication.instant} : {}),
+    };
+  }
+
+  public async list(
+    snapshots?: readonly {snapshotId: string; isPrivate?: boolean}[],
+    snapshotIds?: readonly string[],
+  ): Promise<readonly IntakeRecord[]> {
+    const records = await this.deps.repository.list(snapshotIds);
+    if (!records.length) return [];
+    const related = snapshotIds
+      ? [...new Set(records.flatMap(intakeSnapshotIds))]
+      : undefined;
     const visible = new Set(
-      (await this.deps.evidence.listSnapshots(this.deps.workspaceId))
+      (
+        snapshots ??
+        (await this.deps.evidence.listSnapshots(this.deps.workspaceId, related))
+      )
         .filter((s) => !s.isPrivate)
         .map((s) => s.snapshotId),
     );
-    return (await this.deps.repository.list()).filter((r) =>
+    return records.filter((r) =>
       intakeSnapshotIds(r).every((id) => visible.has(id)),
     );
   }
@@ -138,6 +192,7 @@ export class DocumentIntakeService {
     allowPendingReceipt = false,
   ): Promise<string | undefined> {
     const record = await this.record(snapshotId);
+    if (isNewsReceipt(record?.value)) return 'news_article_processing_disabled';
     if (record?.value.receipt === 'pending' && !allowPendingReceipt)
       return 'intake_receipt_pending';
     if (record?.value.receipt === 'rejected') return 'intake_receipt_rejected';
@@ -357,7 +412,8 @@ export class DocumentIntakeService {
       if (
         !options &&
         current &&
-        (current.value.origin === 'manual' ||
+        (isNewsReceipt(current.value) ||
+          current.value.origin === 'manual' ||
           current.value.decision === 'held' ||
           current.value.bodySource === 'received' ||
           current.value.preparedSnapshotId)
@@ -375,8 +431,6 @@ export class DocumentIntakeService {
       const received = await this.sourceText(root);
       if (!options && paidPreview(received.text))
         return this.holdRestricted(root, current, root);
-      // News is reviewed in its received form; explicit owner full-text recovery remains available.
-      if (!options && isNewsReceipt(current?.value)) return current;
       const key =
         'intake-fulltext:' +
         root +
@@ -388,11 +442,17 @@ export class DocumentIntakeService {
         key + ':snapshot',
       );
       try {
+        // Directory subscriptions already carry the Markdown file at its pinned
+        // revision. Its canonical URL points to a viewer, not a fuller article.
+        const nativeFile =
+          current?.value.captureOrigin?.kind === 'subscription' &&
+          snapshot.mediaType === 'text/markdown';
         if (
           !options &&
-          received.syndicated &&
-          substantialReceivedBody(received.text) &&
-          !continuationNotice(received.text)
+          (nativeFile ||
+            (received.syndicated &&
+              substantialReceivedBody(received.text) &&
+              !continuationNotice(received.text)))
         ) {
           if (
             !(await this.deps.repository.save(
@@ -426,6 +486,10 @@ export class DocumentIntakeService {
           restricted =
             doc.accessRestriction === 'paid' ||
             paidPreview(new TextDecoder().decode(doc.sourceUtf8));
+          const sourceUtf8 =
+            !restricted && this.deps.supplementBody
+              ? await this.deps.supplementBody(doc, root)
+              : doc.sourceUtf8;
           const resourceId = deriveProcessingRunId(
             this.deps.workspaceId,
             key + ':resource',
@@ -461,7 +525,7 @@ export class DocumentIntakeService {
                   : {}),
               },
               profile: 'commonmark-v1',
-              sourceUtf8: doc.sourceUtf8,
+              sourceUtf8,
               ...(doc.rawSourceBytes
                 ? {rawSourceBytes: doc.rawSourceBytes}
                 : {}),
@@ -636,9 +700,13 @@ export class DocumentIntakeService {
     snapshotId: string,
     input: IntakePolicy,
     receiptOnly = false,
+    recheck?: IntakeRecheck,
+    truncatedAttempts?: number,
   ) {
     const policy = intakePolicySchema.parse(input);
     const current = await this.record(snapshotId);
+    if (isNewsReceipt(current?.value))
+      throw new OperationError('rejected', 'news_article_processing_disabled');
     if (receiptOnly && current?.value.receipt !== 'pending')
       throw new OperationError('conflict', 'intake_receipt_not_pending');
     if (
@@ -668,11 +736,7 @@ export class DocumentIntakeService {
     if (!this.deps.provider)
       throw new OperationError('rejected', 'ai_not_configured');
     const examples = selectManualIntakeExamples(
-      (await this.list()).filter(
-        (r) =>
-          (r.value.reception?.strategy?.contentMode ?? 'article') ===
-          (current?.value.reception?.strategy?.contentMode ?? 'article'),
-      ),
+      (await this.list()).filter((r) => !isNewsReceipt(r.value)),
       await this.deps.evidence.listSnapshots(this.deps.workspaceId),
       current,
       current?.snapshotId ?? snapshotId,
@@ -701,17 +765,20 @@ export class DocumentIntakeService {
     const assessment = intakeAssessmentSchema.parse(
       await this.deps.provider.reviewIntake({
         text: source.text,
-        contentMode:
-          current?.value.reception?.strategy?.contentMode ?? 'article',
+        ...(recheck ? {recheck} : {}),
+        ...(truncatedAttempts ? {truncatedAttempts} : {}),
         preparation: current?.value.preparation ?? 'received',
         policy,
         ...(manualReviews.length ? {manualReviews} : {}),
       }),
     );
+    const selection = reviewedSections(source.text, assessment, policy);
     const admitted =
       assessment.decision === 'admit' &&
       assessment.completeness === 'complete' &&
-      !policy.blockedKinds.includes(assessment.contentKind);
+      selection.mode !== 'hold' &&
+      (selection.mode === 'partial' ||
+        !policy.blockedKinds.includes(assessment.contentKind));
     const saved = await this.deps.repository.save(
       current?.snapshotId ?? snapshotId,
       current?.version ?? 0,
@@ -738,6 +805,8 @@ export class DocumentIntakeService {
 
   public async receiptReviewReady(snapshotId: string, expectedVersion: number) {
     const record = await this.record(snapshotId);
+    if (isNewsReceipt(record?.value))
+      throw new OperationError('rejected', 'news_article_processing_disabled');
     if (record?.snapshotId !== snapshotId || record.version !== expectedVersion)
       throw new OperationError('conflict', 'stale_intake_version');
     if (record.value.receipt !== 'pending')
@@ -795,7 +864,8 @@ export class DocumentIntakeService {
     const current = await this.prepare(snapshotId, policy);
     return !(
       current &&
-      (current.value.origin === 'manual' ||
+      (isNewsReceipt(current.value) ||
+        current.value.origin === 'manual' ||
         current.value.decision === 'held' ||
         (current.value.assessment &&
           JSON.stringify(current.value.policy) === JSON.stringify(policy)))

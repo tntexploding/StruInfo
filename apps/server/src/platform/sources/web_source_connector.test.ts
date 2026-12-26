@@ -9,6 +9,100 @@ import {
 const SUBSCRIPTION_ID = '22222222-2222-4222-8222-222222222222';
 
 describe('WebSourceConnector', () => {
+  it('rejects an HTML substitute, a partial PDF and oversized PDF downloads before projection', async () => {
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response('<p>Login</p>', {headers: {'content-type': 'text/html'}}),
+      )
+      .mockResolvedValueOnce(
+        new Response('partial', {
+          status: 206,
+          headers: {'content-type': 'application/pdf'},
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          headers: {
+            'content-type': 'application/pdf',
+            'content-length': '8388609',
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(new Uint8Array(8388609), {
+          headers: {'content-type': 'application/pdf'},
+        }),
+      );
+    const connector = new WebSourceConnector({
+      fetch: fetcher,
+      resolveAddresses: () => Promise.resolve(['203.0.113.10']),
+    });
+    const read = () =>
+      connector.read({
+        subscriptionId: SUBSCRIPTION_ID,
+        configuration: {
+          pageUrl: 'https://example.invalid/slides.en.pdf',
+          additionalPaths: [],
+        },
+      });
+    for (const code of [
+      'connector_result_invalid',
+      'connector_result_invalid',
+      'connector_too_large',
+      'connector_too_large',
+    ]) {
+      await expect(read()).rejects.toMatchObject({code});
+    }
+  });
+  it('uses only the declared episode transcript during full-text recovery', async () => {
+    const href =
+      'https://rss.beehiiv.com/podcasts/transcriptions/11111111-1111-4111-8111-111111111111.vtt';
+    const html = (url: string) =>
+      new TextEncoder().encode(
+        '<a data-episode-transcript="12" href="' + url + '">Captions (VTT)</a>',
+      );
+    const vtt =
+      'WEBVTT\n\n1\n00:00:00.100 --> 00:00:04.000\nFirst answer.\n\n2\n00:00:04.100 --> 00:00:12.000\nSecond answer.';
+    const response = (text: string) =>
+      new Response(text, {
+        headers: {'content-type': 'text/vtt; charset=utf-8'},
+      });
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(response(vtt))
+      .mockResolvedValueOnce(response(vtt.split('\n\n2')[0] ?? ''))
+      .mockResolvedValueOnce(response(vtt.replace('\n\n2', '\n\n3')));
+    const connector = new WebSourceConnector({
+      fetch: fetcher,
+      resolveAddresses: () => Promise.resolve(['203.0.113.10']),
+    });
+    const doc = {
+      externalId: 'episode',
+      version: '1',
+      canonicalUri: 'https://example.invalid/episode',
+      profile: 'commonmark-v1' as const,
+      mediaType: 'text/html',
+      sourceUtf8: new TextEncoder().encode('# Interview\n\nSummary.\n'),
+      rawSourceBytes: html(href),
+    };
+    await connector.episodeBody({...doc, accessRestriction: 'paid'});
+    await connector.episodeBody({
+      ...doc,
+      rawSourceBytes: html(href.replace('rss.beehiiv.com', 'example.invalid')),
+    });
+    expect(fetcher).not.toHaveBeenCalled();
+    const sourceUtf8 = await connector.episodeBody(doc);
+    expect(new TextDecoder().decode(sourceUtf8)).toContain(
+      '00:00:00 First answer. Second answer.',
+    );
+    expect(await connector.episodeBody({...doc, sourceUtf8})).toBe(sourceUtf8);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(fetcher.mock.calls[0]?.[1]?.redirect).toBe('error');
+    await expect(connector.episodeBody(doc)).rejects.toThrow();
+    await expect(connector.episodeBody(doc)).rejects.toThrow();
+  });
+
   it('follows same-site article moves and preserves paywall metadata outside the body', async () => {
     const fetcher = vi
       .fn<typeof fetch>()

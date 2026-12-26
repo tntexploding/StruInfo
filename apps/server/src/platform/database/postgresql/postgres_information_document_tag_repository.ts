@@ -34,6 +34,7 @@ export const READ_CURRENT_INFORMATION_DOCUMENT_TAGS_SQL = sql(
   '  rule_version, is_private, entry_count',
   'FROM struinfo.information_document_tag_set',
   'WHERE workspace_id = $1 AND ($2::boolean OR NOT is_private)',
+  'AND ($3::uuid[] IS NULL OR snapshot_id=ANY($3))',
   'ORDER BY snapshot_id',
 );
 
@@ -46,6 +47,7 @@ export const READ_CURRENT_INFORMATION_DOCUMENT_TAG_VALUES_SQL = sql(
   '  ON tag_set.workspace_id = value.workspace_id',
   ' AND tag_set.snapshot_id = value.snapshot_id',
   'WHERE value.workspace_id = $1 AND ($2::boolean OR NOT tag_set.is_private)',
+  'AND ($3::uuid[] IS NULL OR value.snapshot_id=ANY($3))',
   'ORDER BY value.snapshot_id, value.tag_ordinal',
 );
 
@@ -194,6 +196,7 @@ export class PostgresInformationDocumentTagRepository implements InformationDocu
   public loadCurrentDocumentTags(
     workspaceIdInput: string,
     includePrivate: boolean,
+    snapshotIds?: readonly string[],
   ): Promise<readonly Readonly<CurrentInformationDocumentTags>[]> {
     const workspaceId = canonicalUuid(workspaceIdInput);
     return runPostgresTransaction(
@@ -202,11 +205,11 @@ export class PostgresInformationDocumentTagRepository implements InformationDocu
       async (client) => {
         const core = await client.query<Row>(
           READ_CURRENT_INFORMATION_DOCUMENT_TAGS_SQL,
-          [workspaceId, includePrivate],
+          [workspaceId, includePrivate, snapshotIds ?? null],
         );
         const values = await client.query<Row>(
           READ_CURRENT_INFORMATION_DOCUMENT_TAG_VALUES_SQL,
-          [workspaceId, includePrivate],
+          [workspaceId, includePrivate, snapshotIds ?? null],
         );
         return Object.freeze(
           core.rows.map((row) => {

@@ -11,10 +11,13 @@ export function saveAppearance(value) {
   applyAppearance(value);
 }
 export function applyAppearance(value) {
+  const host = document.documentElement.dataset.scheme;
   const light =
     (value.theme ?? 'system') === 'light' ||
     ((value.theme ?? 'system') === 'system' &&
-      matchMedia('(prefers-color-scheme: light)').matches);
+      (host
+        ? host === 'light'
+        : matchMedia('(prefers-color-scheme: light)').matches));
   const attrs = {
     theme: light ? 'light' : 'dark',
     glass: value.glass === false ? 'off' : 'on',
@@ -44,11 +47,15 @@ export function applyAppearance(value) {
   );
   window.dispatchEvent(new Event('motion-change'));
 }
-export function initializeEnvironment() {
+export function initializeEnvironment(workspace) {
   applyAppearance(localAppearance);
-  const scheme = matchMedia('(prefers-color-scheme: light)');
-  scheme.addEventListener('change', () => applyAppearance(localAppearance));
-  return request('workspace')
+  const refresh = () => applyAppearance(localAppearance);
+  if (window.parent !== window) window.addEventListener('host-theme', refresh);
+  matchMedia('(prefers-color-scheme: light)').addEventListener(
+    'change',
+    refresh,
+  );
+  return workspace
     .then((result) => {
       setPreferenceWorkspace(result.workspaceId);
       localAppearance = preference('appearance', {});

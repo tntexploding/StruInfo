@@ -48,6 +48,7 @@ export interface DocumentUseCasesDependencies {
 }
 
 export interface DocumentBrowseOptions {
+  readonly view?: 'page' | 'types' | 'sources';
   readonly contentMode?: 'article' | 'news' | 'all';
   readonly limit?: number;
   readonly query?: string;
@@ -128,20 +129,51 @@ export class DocumentUseCases {
   ) {
     this.#authority.require('documents.read', includePrivate);
 
+    const repo = this.#dependencies.informationEntryRepository;
+    const view = options.view;
+    // Free text also searches old headings recovered from the original blob.
+    const page =
+      view &&
+      !includeInbox &&
+      (!options.contentMode || options.contentMode === 'article') &&
+      !options.query &&
+      (view !== 'page' || options.limit !== undefined) &&
+      repo.loadDocumentPage
+        ? await repo.loadDocumentPage(
+            this.#authority.workspaceId,
+            includePrivate,
+            {...options, view, limit: options.limit ?? 1},
+          )
+        : undefined;
+    if (page && view !== 'page')
+      return {
+        status: 'ok' as const,
+        totalCount: 0,
+        documents: [],
+        facets: {
+          types: page.types ?? [],
+          manualSources: page.manualSources ?? [],
+          sources: [] as string[],
+        },
+      };
+    const ids = page?.ids;
+
     const [snapshots, entryCounts, currentTags, workingCopies, intake] =
       await Promise.all([
         this.#dependencies.evidenceReadRepository.listSnapshots(
           this.#authority.workspaceId,
+          ids,
         ),
-        this.documentEntryCounts(includePrivate),
+        this.documentEntryCounts(includePrivate, ids),
         this.#dependencies.informationDocumentTagRepository.loadCurrentDocumentTags(
           this.#authority.workspaceId,
           includePrivate,
+          ids,
         ),
         this.#dependencies.informationDocumentWorkingCopyRepository.list(
           this.#authority.workspaceId,
         ),
-        this.#dependencies.documentIntakeRepository?.list() ?? [],
+        this.#dependencies.documentIntakeRepository?.list(ids) ?? [],
       ]);
     const workingCopyBySource = new Map(
       workingCopies.map((workingCopy) => [
@@ -295,13 +327,13 @@ export class DocumentUseCases {
           .includes(query),
       );
     }
-    const totalCount = documents.length;
+    const totalCount = page?.totalCount ?? documents.length;
     documents.sort(
       (a, b) =>
         b.capturedAt.localeCompare(a.capturedAt) ||
         a.snapshotId.localeCompare(b.snapshotId),
     );
-    if (options.after) {
+    if (!page && options.after) {
       const after = options.after;
       documents = documents.filter(
         (d) =>
@@ -318,7 +350,7 @@ export class DocumentUseCases {
     return {
       status: 'ok' as const,
       totalCount,
-      facets,
+      ...(options.view === 'page' ? {} : {facets}),
       documents: Object.freeze(documents),
       ...(hasMore && last
         ? {
@@ -330,12 +362,16 @@ export class DocumentUseCases {
         : {}),
     };
   }
-  private async documentEntryCounts(includePrivate: boolean) {
+  private async documentEntryCounts(
+    includePrivate: boolean,
+    snapshotIds?: readonly string[],
+  ) {
     const repo = this.#dependencies.informationEntryRepository;
     if (repo.loadDocumentEntryCounts)
       return repo.loadDocumentEntryCounts(
         this.#authority.workspaceId,
         includePrivate,
+        snapshotIds,
       );
     const result = new Map<
       string,
@@ -401,37 +437,43 @@ export class DocumentUseCases {
     return [...result.values()];
   }
   public async summary() {
-    const [all, intake, terms] = await Promise.all([
-      this.list(false, true),
-      this.#dependencies.documentIntakeRepository?.list() ?? [],
-      this.#dependencies.informationEntryRepository.loadAnnotationTerms?.(
-        this.#authority.workspaceId,
-      ) ??
-        this.#dependencies.informationEntryRepository
-          .loadCurrentEntries(this.#authority.workspaceId, false)
+    this.#authority.require('documents.read', false);
+    const repo = this.#dependencies.informationEntryRepository;
+    const workspace = this.#authority.workspaceId;
+    const [inventory, terms] = await Promise.all([
+      repo.loadPublicDocumentSummary?.(workspace) ?? this.inventoryFromList(),
+      repo.loadAnnotationTerms?.(workspace) ??
+        repo
+          .loadCurrentEntries(workspace, false)
           .then((entries) =>
             entries.flatMap((e) =>
               entryTagWords(e.value).map((label) => ({label})),
             ),
           ),
     ]);
+    return {
+      status: 'ok',
+      ...inventory,
+      tagNames: [
+        ...new Set([...inventory.tagNames, ...terms.map((t) => t.label)]),
+      ],
+    };
+  }
+  private async inventoryFromList() {
+    const all = await this.list(false, true);
+    const intake =
+      (await this.#dependencies.documentIntakeRepository?.list()) ?? [];
     const pending = new Set(
       intake
         .filter((r) => r.value.receipt === 'pending')
         .map(intakeTargetSnapshot),
     );
     return {
-      status: 'ok',
       documents: all.totalCount,
       entries: all.documents.reduce((n, d) => n + d.entryCount, 0),
-      tagNames: [
-        ...new Set([
-          ...terms.map((t) => t.label),
-          ...all.documents.flatMap(
-            (d) => d.currentTags?.value.tags.map((t) => t.displayValue) ?? [],
-          ),
-        ]),
-      ],
+      tagNames: all.documents.flatMap(
+        (d) => d.currentTags?.value.tags.map((t) => t.displayValue) ?? [],
+      ),
       pendingCount: all.documents.filter((d) => pending.has(d.snapshotId))
         .length,
       recentDocuments: all.documents.slice(0, 100).map((d) => ({

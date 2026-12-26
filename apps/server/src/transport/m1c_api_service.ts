@@ -53,6 +53,8 @@ import {
   InformationEntryRetrievalServiceError,
   InformationEntrySearchCursorError,
   buildInformationEntryAssociationProjection,
+  RestructureAssociationIndex,
+  type InformationEntryAssociationRepositorySnapshot,
   decodeEntrySplitRuleProfile,
   decodeEntrySplitRuleSettings,
   decodeSourceReviewRequest,
@@ -203,7 +205,7 @@ type LoadedInformationEntryRestructure =
   | Readonly<{
       kind: 'loaded';
       materialized: Readonly<MaterializedEvidenceSnapshot>;
-      allEntries: readonly Readonly<CurrentInformationEntry>[];
+      snapshotEntries: readonly Readonly<CurrentInformationEntry>[];
       currentDocumentTags?: Readonly<CurrentInformationDocumentTags>;
       preparation: Readonly<InformationEntryRestructurePreparation>;
     }>;
@@ -371,6 +373,7 @@ export interface M1cApiServicePort {
 /** Owner-facing HTTP adapter over the accepted domain commands. */
 export class M1cApiService implements M1cApiServicePort {
   readonly #dependencies: Readonly<M1cApiServiceDependencies>;
+  readonly #restructureIndex = new RestructureAssociationIndex();
   readonly #documents: DocumentUseCases;
   readonly #entries: EntryUseCases;
   readonly #aggregations: EntryAggregationService;
@@ -1533,17 +1536,12 @@ export class M1cApiService implements M1cApiServicePort {
         });
       }
       const policy = await this.#loadInformationEntryAssociationPolicy();
-      const visibleCurrentEntries = input.includePrivate
-        ? loaded.allEntries
-        : loaded.allEntries.filter((entry) => !entry.value.isPrivate);
-      const resultingEntries = Object.freeze([
-        ...visibleCurrentEntries.filter(
-          (entry) => entry.snapshotId !== preparation.snapshotId,
-        ),
-        ...preparation.resultingEntries,
-      ]);
-      const projections = buildInformationEntryAssociationProjection(
-        resultingEntries,
+      const projectionChanges = await this.#restructureIndex.plan(
+        this.#dependencies.informationEntryRepository,
+        this.#dependencies.workspaceId,
+        input.includePrivate,
+        loaded.snapshotEntries,
+        preparation.resultingEntries,
         policy,
       );
       const documentTags = prepareRestructuredDocumentTags(
@@ -1563,7 +1561,7 @@ export class M1cApiService implements M1cApiServicePort {
         retiredEntryIds: preparation.retiredEntryIds,
         lineage: preparation.lineage,
         overrideTransfers: preparation.overrideTransfers,
-        projections,
+        ...projectionChanges,
         ...(documentTags === undefined ? {} : {documentTags}),
       });
       if (outcome === 'stale') {
@@ -1572,23 +1570,61 @@ export class M1cApiService implements M1cApiServicePort {
           issue: Object.freeze({code: 'stale_entry_restructure_preview'}),
         });
       }
-      const refreshed =
-        await this.#dependencies.informationEntryRepository.loadCurrentEntries(
-          this.#dependencies.workspaceId,
-          input.includePrivate,
-        );
+      const entries = await this.#loadSnapshotEntries(
+        preparation.snapshotId,
+        input.includePrivate,
+      );
       return httpResult(200, {
         ...informationEntryRestructurePreview(preparation),
         status: outcome,
-        entries: Object.freeze(
-          refreshed.filter(
-            (entry) => entry.snapshotId === preparation.snapshotId,
-          ),
-        ),
+        entries,
       });
     } catch {
       return repositoryFailure();
     }
+  }
+
+  async #loadSnapshotEntries(snapshotId: string, includePrivate: boolean) {
+    const {informationEntryRepository: entries, workspaceId} =
+      this.#dependencies;
+    if (entries.loadCurrentEntriesForSnapshot)
+      return entries.loadCurrentEntriesForSnapshot(
+        workspaceId,
+        includePrivate,
+        snapshotId,
+      );
+    return (
+      await entries.loadCurrentEntries(workspaceId, includePrivate)
+    ).filter((entry) => entry.snapshotId === snapshotId);
+  }
+
+  async #loadRestructureOverrides(ids: ReadonlySet<string>) {
+    const {informationEntryAssociationRepository: associations, workspaceId} =
+      this.#dependencies;
+    if (!associations.loadAssociationSnapshotForEntries) {
+      const snapshot = await associations.loadAssociationSnapshot(
+        workspaceId,
+        true,
+      );
+      return snapshot.overrides.filter(
+        (o) => ids.has(o.entryLowId) || ids.has(o.entryHighId),
+      );
+    }
+    const overrides = new Map<
+      string,
+      InformationEntryAssociationRepositorySnapshot['overrides'][number]
+    >();
+    const values = [...ids];
+    for (let i = 0; i < values.length; i += 100) {
+      const snapshot = await associations.loadAssociationSnapshotForEntries(
+        workspaceId,
+        true,
+        values.slice(i, i + 100),
+      );
+      for (const row of snapshot.overrides)
+        overrides.set(`${row.entryLowId}:${row.entryHighId}`, row);
+    }
+    return [...overrides.values()];
   }
 
   async #loadInformationEntryRestructure(
@@ -1615,23 +1651,16 @@ export class M1cApiService implements M1cApiServicePort {
       snapshot,
       this.#dependencies.blobStore,
     );
-    const [allEntries, associationSnapshot, documentTags] = await Promise.all([
-      this.#dependencies.informationEntryRepository.loadCurrentEntries(
-        this.#dependencies.workspaceId,
-        true,
-      ),
-      this.#dependencies.informationEntryAssociationRepository.loadAssociationSnapshot(
-        this.#dependencies.workspaceId,
-        true,
-      ),
+    const {workspaceId, informationEntryRepository: entries} =
+      this.#dependencies;
+    const [snapshotEntries, documentTags] = await Promise.all([
+      this.#loadSnapshotEntries(input.snapshotId, true),
       this.#dependencies.informationDocumentTagRepository.loadCurrentDocumentTags(
-        this.#dependencies.workspaceId,
+        workspaceId,
         true,
+        [input.snapshotId],
       ),
     ]);
-    const snapshotEntries = allEntries.filter(
-      (entry) => entry.snapshotId === input.snapshotId,
-    );
     if (snapshotEntries.length === 0) {
       return Object.freeze({
         kind: 'response' as const,
@@ -1644,17 +1673,23 @@ export class M1cApiService implements M1cApiServicePort {
     const snapshotEntryIds = new Set(
       snapshotEntries.map((entry) => entry.entryId),
     );
-    const entryById = new Map(
-      allEntries.map((entry) => [entry.entryId, entry]),
+    const overrides = await this.#loadRestructureOverrides(snapshotEntryIds);
+    const related = new Set(
+      overrides.flatMap((o) => [o.entryLowId, o.entryHighId]),
     );
-    const touchesHiddenRelationship = associationSnapshot.overrides.some(
-      (override) =>
-        (snapshotEntryIds.has(override.entryLowId) ||
-          snapshotEntryIds.has(override.entryHighId)) &&
-        (entryById.get(override.entryLowId)?.value.isPrivate === true ||
-          entryById.get(override.entryHighId)?.value.isPrivate === true),
-    );
-    if (!input.includePrivate && touchesHiddenRelationship) {
+    const external = [...related].filter((id) => !snapshotEntryIds.has(id));
+    const peers =
+      input.includePrivate || !external.length
+        ? []
+        : entries.loadCurrentEntriesByIds
+          ? await entries.loadCurrentEntriesByIds(workspaceId, true, external)
+          : await entries.loadCurrentEntries(workspaceId, true);
+    if (
+      !input.includePrivate &&
+      [...snapshotEntries, ...peers].some(
+        (entry) => related.has(entry.entryId) && entry.value.isPrivate,
+      )
+    ) {
       return Object.freeze({
         kind: 'response' as const,
         response: httpResult(409, {
@@ -1681,7 +1716,7 @@ export class M1cApiService implements M1cApiServicePort {
       materialized,
       snapshotEntries,
       groups,
-      associationSnapshot.overrides,
+      overrides,
     );
     if (preparation === undefined) {
       return Object.freeze({
@@ -1698,7 +1733,7 @@ export class M1cApiService implements M1cApiServicePort {
     return Object.freeze({
       kind: 'loaded' as const,
       materialized,
-      allEntries,
+      snapshotEntries,
       preparation,
       ...(currentDocumentTags === undefined ? {} : {currentDocumentTags}),
     });
@@ -2623,6 +2658,9 @@ export class M1cApiService implements M1cApiServicePort {
       return httpResult(
         200,
         await this.#documents.list(includePrivate, false, {
+          ...(q.view === 'page' || q.view === 'types' || q.view === 'sources'
+            ? {view: q.view}
+            : {}),
           ...(limit === undefined ? {} : {limit}),
           ...(typeof q.q === 'string' ? {query: q.q} : {}),
           ...(typeof q.type === 'string' ? {type: q.type} : {}),
@@ -4210,6 +4248,7 @@ function sourceSubscriptionFailure(error: unknown): M1cHttpResult {
   }
   if (
     error.code === 'source_not_found' ||
+    error.code === 'source_human_verification' ||
     error.code === 'source_too_large' ||
     error.code === 'source_invalid' ||
     error.code === 'source_unavailable'
@@ -4315,6 +4354,7 @@ function aiProviderNotConfigured(): M1cHttpResult {
 }
 
 function informationEntryQuerySynthesisFailure(error: unknown): M1cHttpResult {
+  if (error instanceof OperationError) return operationFailure(error);
   if (!(error instanceof InformationEntryQuerySynthesisServiceError)) {
     return repositoryFailure();
   }

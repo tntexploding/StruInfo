@@ -28,7 +28,13 @@ import {
   type ProcessingTagProposalPayload,
 } from '../../../modules/processing/index.js';
 
-import {PostgresProcessingRunRepository} from './postgres_processing_run_repository.js';
+import {
+  PostgresProcessingRunRepository,
+  PROPOSAL_FROM_SQL,
+  PROPOSAL_STATUS_SQL,
+  READ_PROPOSALS_SQL,
+  READ_RUN_PROPOSALS_SQL,
+} from './postgres_processing_run_repository.js';
 import type {
   PostgresClientBoundary,
   PostgresPoolBoundary,
@@ -58,16 +64,6 @@ const READ_RUN_SQL = sql(
   'WHERE workspace_id = $1 AND run_id = $2',
 );
 
-const READ_RUN_PROPOSALS_SQL = sql(
-  'SELECT workspace_id::text, proposal_id::text, run_id::text,',
-  '  proposal_ordinal, stage, proposal_kind, target_snapshot_id::text,',
-  '  target_entry_id::text, related_entry_id::text, status, summary,',
-  '  created_at, decided_at',
-  'FROM struinfo.processing_proposal',
-  'WHERE workspace_id = $1 AND run_id = ANY($2::uuid[])',
-  'ORDER BY run_id, proposal_ordinal',
-);
-
 const READ_ENTRY_TAG_PROPOSALS_SQL = sql(
   'SELECT workspace_id::text, proposal_id::text, run_id::text,',
   '  proposal_ordinal, stage, proposal_kind, target_snapshot_id::text,',
@@ -80,11 +76,7 @@ const READ_ENTRY_TAG_PROPOSALS_SQL = sql(
 );
 
 const READ_SNAPSHOT_SPLIT_PROPOSALS_SQL = sql(
-  'SELECT workspace_id::text, proposal_id::text, run_id::text,',
-  '  proposal_ordinal, stage, proposal_kind, target_snapshot_id::text,',
-  '  target_entry_id::text, related_entry_id::text, status, summary,',
-  '  created_at, decided_at',
-  'FROM struinfo.processing_proposal',
+  READ_PROPOSALS_SQL,
   "WHERE workspace_id = $1 AND target_snapshot_id = $2 AND proposal_kind = 'split'",
   'ORDER BY created_at DESC, proposal_id DESC',
   'LIMIT $3',
@@ -205,10 +197,10 @@ const INSERT_TAG_DOMAIN_SQL = sql(
 );
 
 const LOCK_PROPOSAL_SQL = sql(
-  'SELECT status',
-  'FROM struinfo.processing_proposal',
+  'SELECT ' + PROPOSAL_STATUS_SQL,
+  PROPOSAL_FROM_SQL,
   'WHERE workspace_id = $1 AND proposal_id = $2',
-  'FOR UPDATE',
+  'FOR UPDATE OF p',
 );
 
 const DECIDE_PROPOSAL_SQL = sql(

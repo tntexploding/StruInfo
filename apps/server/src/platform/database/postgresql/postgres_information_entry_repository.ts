@@ -332,6 +332,52 @@ const INSERT_DOMAIN_KEYWORD_SQL = sql(
 
 type Row = Readonly<Record<string, unknown>>;
 
+// Resolve received, prepared and superseded versions before applying a cursor.
+const DOCUMENT_TARGETS = `WITH intake AS MATERIALIZED (
+         SELECT snapshot_id, prepared_snapshot_id, state_text::jsonb AS state
+         FROM struinfo.processing_document_intake WHERE workspace_id=$1 AND NOT state_text::jsonb ? 'mergedInto'
+       ), targets AS (
+         SELECT snapshot_id AS original, prepared_snapshot_id AS prepared,
+           CASE WHEN state->>'bodySource'='received' THEN snapshot_id
+                ELSE coalesce(prepared_snapshot_id,snapshot_id) END AS target,
+           state->'previousPreparedSnapshotIds' AS previous,
+           state->>'receipt'='pending' AS pending,
+           coalesce(state->>'receipt','accepted')='accepted' AS accepted,
+           state #>> '{captureOrigin,kind}' AS origin,
+           state #>> '{reception,strategy,contentMode}'='news' AS news
+         FROM intake
+       ), excluded AS (
+         SELECT id FROM targets t CROSS JOIN LATERAL (
+           SELECT original AS id UNION ALL SELECT prepared
+           UNION ALL SELECT jsonb_array_elements_text(t.previous)::uuid
+         ) versions WHERE id<>t.target
+       )`;
+const VISIBLE_DOCUMENTS = `${DOCUMENT_TARGETS}, docs AS MATERIALIZED (
+         SELECT s.snapshot_id, s.captured_at, r.source_key, t.origin
+         FROM struinfo.snapshot s JOIN struinfo.resource r USING(workspace_id,resource_id)
+         LEFT JOIN targets t ON t.target=s.snapshot_id
+         WHERE s.workspace_id=$1 AND ($2::boolean OR NOT r.is_private)
+           AND NOT EXISTS (SELECT 1 FROM excluded WHERE id=s.snapshot_id)
+           AND t.accepted IS DISTINCT FROM false AND t.news IS DISTINCT FROM true
+       )`;
+const DOCUMENT_FORM = `coalesce((SELECT l->'term'->>'label' FROM jsonb_array_elements(e.annotation->'labels') l
+        WHERE e.annotation->>'inputBodySha256'=e.body_sha256 AND l->>'dimensionId' IN
+          (SELECT d->>'id' FROM jsonb_array_elements(e.annotation->'dimensions') d WHERE d->>'role'='form') LIMIT 1),
+        e.type_custom_name,e.type_keyword)`;
+const DOCUMENT_READING_STATE = `CASE WHEN bool_and(coalesce(e.annotation->>'readingState','unread')='read') THEN 'read'
+        WHEN bool_or(coalesce(e.annotation->>'readingState','unread') IN ('reading','read')) THEN 'reading' ELSE 'unread' END`;
+const DOCUMENT_LABELS = `, entries AS MATERIALIZED (
+  SELECT e.snapshot_id,e.entry_id,e.workspace_id,e.body_sha256,e.type_custom_name,e.type_keyword, a.value_text::jsonb AS annotation
+      FROM struinfo.information_entry e
+      LEFT JOIN struinfo.information_entry_annotation a ON a.workspace_id=e.workspace_id AND a.entry_id=e.entry_id
+      WHERE e.workspace_id=$1 AND e.is_current_structure AND ($2::boolean OR NOT e.is_private)
+        AND EXISTS (SELECT 1 FROM docs WHERE snapshot_id=e.snapshot_id)
+  ), labels AS (
+    SELECT e.snapshot_id, array_remove(array_agg(DISTINCT ${DOCUMENT_FORM}),NULL) AS types,
+      ${DOCUMENT_READING_STATE} AS reading_state
+    FROM entries e GROUP BY e.snapshot_id
+  )`;
+
 export class PostgresInformationEntryRepository
   implements
     InformationEntryRepositoryPort,
@@ -575,35 +621,146 @@ export class PostgresInformationEntryRepository
     );
   }
 
+  public async loadPublicDocumentSummary(workspaceId: string) {
+    // Count the selected body once. Keep the original and earlier prepared
+    // copies out of the inventory, including when the original is reselected.
+    const result = await this.#pool.query<Row>(
+      `${DOCUMENT_TARGETS}, docs AS MATERIALIZED (
+         SELECT s.snapshot_id, s.captured_at, r.source_key, r.canonical_uri
+         FROM struinfo.snapshot s JOIN struinfo.resource r USING(workspace_id,resource_id)
+         WHERE s.workspace_id=$1 AND NOT r.is_private
+           AND NOT EXISTS (SELECT 1 FROM excluded WHERE id=s.snapshot_id)
+       )
+       SELECT count(*)::int AS documents,
+         count(*) FILTER (WHERE snapshot_id IN (SELECT target FROM targets WHERE pending))::int AS pending,
+         (SELECT count(*)::int FROM struinfo.information_entry e JOIN docs d USING(snapshot_id)
+          WHERE e.workspace_id=$1 AND e.is_current_structure AND NOT e.is_private
+            AND NOT EXISTS (SELECT 1 FROM targets WHERE target=e.snapshot_id AND news)) AS entries,
+         ARRAY(SELECT DISTINCT v.display_value FROM struinfo.information_document_tag_value v
+           JOIN struinfo.information_document_tag_set t USING(workspace_id,snapshot_id)
+           JOIN docs d USING(snapshot_id)
+           WHERE v.workspace_id=$1 AND NOT t.is_private) AS tags,
+         (SELECT json_agg(recent) FROM (
+           SELECT snapshot_id, source_key, canonical_uri FROM docs
+           ORDER BY captured_at DESC,snapshot_id LIMIT 100
+         ) recent) AS recent
+       FROM docs`,
+      [canonicalUuid(workspaceId)],
+    );
+    const row = result.rows[0];
+    if (
+      !row ||
+      !Array.isArray(row.tags) ||
+      (row.recent !== null && !Array.isArray(row.recent))
+    )
+      throw new PostgresAdapterError();
+    return {
+      documents: integer(row.documents, 0),
+      entries: integer(row.entries, 0),
+      pendingCount: integer(row.pending, 0),
+      tagNames: row.tags.map(text),
+      recentDocuments: (row.recent ?? []).map((r: Row) => {
+        const canonicalUri = optionalText(r.canonical_uri);
+        return {
+          snapshotId: canonicalUuid(r.snapshot_id),
+          sourceKey: text(r.source_key),
+          ...(canonicalUri === undefined ? {} : {canonicalUri}),
+        };
+      }),
+    };
+  }
+
+  public async loadDocumentPage(
+    workspaceId: string,
+    includePrivate: boolean,
+    options: Parameters<
+      NonNullable<InformationEntryRepositoryPort['loadDocumentPage']>
+    >[2],
+  ) {
+    const args = [canonicalUuid(workspaceId), includePrivate];
+    if (options.view === 'sources') {
+      const result = await this.#pool.query<Row>(
+        `${VISIBLE_DOCUMENTS} SELECT DISTINCT source_key FROM docs WHERE origin IS DISTINCT FROM 'subscription'`,
+        args,
+      );
+      return {
+        ids: [],
+        totalCount: 0,
+        manualSources: result.rows.map((r) => text(r.source_key)).sort(),
+      };
+    }
+    if (options.view === 'types') {
+      const result = await this.#pool.query<Row>(
+        `${VISIBLE_DOCUMENTS}${DOCUMENT_LABELS} SELECT DISTINCT unnest(types) AS name FROM labels`,
+        args,
+      );
+      return {
+        ids: [],
+        totalCount: 0,
+        types: result.rows.map((r) => text(r.name)).sort(),
+      };
+    }
+    const filter = Boolean(options.type) || Boolean(options.readingState);
+    const result = await this.#pool.query<Row>(
+      `${VISIBLE_DOCUMENTS}${filter ? DOCUMENT_LABELS : ''}, matching AS MATERIALIZED (
+        SELECT d.captured_at,d.snapshot_id FROM docs d
+        ${filter ? 'LEFT JOIN labels l USING(snapshot_id)' : ''}
+        WHERE ($3::uuid IS NULL OR d.snapshot_id=$3)
+        ${filter ? "AND ($7::text IS NULL OR $7=ANY(l.types)) AND ($8::text IS NULL OR $8=coalesce(l.reading_state,'unread'))" : ''}
+      )
+      SELECT count(*)::int AS total, ARRAY(
+        SELECT snapshot_id FROM matching
+        WHERE ($4::timestamptz IS NULL OR captured_at<$4 OR (captured_at=$4 AND snapshot_id>$5::uuid))
+        ORDER BY captured_at DESC,snapshot_id ASC LIMIT $6
+      ) AS ids FROM matching`,
+      [
+        ...args,
+        options.snapshotId ?? null,
+        options.after?.capturedAt ?? null,
+        options.after?.snapshotId ?? null,
+        options.limit + 1,
+        ...(filter ? [options.type ?? null, options.readingState ?? null] : []),
+      ],
+    );
+    const row = result.rows[0];
+    if (!row || !Array.isArray(row.ids)) throw new PostgresAdapterError();
+    return {
+      ids: row.ids.map((id) => canonicalUuid(id)),
+      totalCount: integer(row.total, 0),
+    };
+  }
+
   public async loadDocumentEntryCounts(
     workspaceIdInput: string,
     includePrivate: boolean,
+    snapshotIds?: readonly string[],
   ) {
     const result = await this.#pool.query<Row>(
-      `SELECT e.snapshot_id::text,
-      count(*)::integer AS entry_count,
-      jsonb_agg(CASE WHEN a.value_text::jsonb->>'inputBodySha256'=e.body_sha256 AND a.value_text::jsonb->>'originVersion'<>'reading-state.v1'
-        THEN (SELECT jsonb_agg(l->'term'->>'label') FROM jsonb_array_elements(a.value_text::jsonb->'labels') l)
-        WHEN a.value_text IS NULL OR a.value_text::jsonb->>'originVersion'='reading-state.v1'
-        THEN (SELECT jsonb_agg(k.display_value) FROM struinfo.information_entry_content_keyword k WHERE k.workspace_id=e.workspace_id AND k.entry_id=e.entry_id)
-        ELSE '[]'::jsonb END) AS tag_groups,
-      max(substring(left(e.body, 1024) from '^#[[:blank:]]+([^[:cntrl:]]+)'))
-        FILTER (WHERE e.document_order=0) AS title,
-      CASE WHEN count(*)=1 THEN min(e.title_path) END AS single_title,
-      array_remove(array_agg(DISTINCT coalesce((SELECT l->'term'->>'label' FROM jsonb_array_elements(a.value_text::jsonb->'labels') l
-        WHERE a.value_text::jsonb->>'inputBodySha256'=e.body_sha256 AND l->>'dimensionId' IN
-          (SELECT d->>'id' FROM jsonb_array_elements(a.value_text::jsonb->'dimensions') d WHERE d->>'role'='form') LIMIT 1),
-        e.type_custom_name,e.type_keyword)),NULL) AS types,
-      CASE WHEN bool_and(coalesce(a.value_text::jsonb->>'readingState','unread')='read') THEN 'read'
-        WHEN bool_or(coalesce(a.value_text::jsonb->>'readingState','unread') IN ('reading','read')) THEN 'reading' ELSE 'unread' END AS reading_state,
-      count(*) FILTER (WHERE (a.value_text::jsonb->>'inputBodySha256'=e.body_sha256 AND a.value_text::jsonb->>'status' IN ('complete','partial','none')) OR e.type_keyword IS NOT NULL
-        OR EXISTS (SELECT 1 FROM struinfo.information_entry_content_keyword k WHERE k.workspace_id=e.workspace_id AND k.entry_id=e.entry_id)
-        OR EXISTS (SELECT 1 FROM struinfo.information_entry_domain_keyword d WHERE d.workspace_id=e.workspace_id AND d.entry_id=e.entry_id))::integer AS annotated_entry_count
+      `WITH entries AS MATERIALIZED (
+      SELECT e.snapshot_id,e.entry_id,e.workspace_id,e.body_sha256,e.type_custom_name,e.type_keyword, a.value_text::jsonb AS annotation, e.title_path,e.document_order,
+      CASE WHEN e.document_order=0 THEN left(e.body,1024) END AS body
       FROM struinfo.information_entry e
       LEFT JOIN struinfo.information_entry_annotation a ON a.workspace_id=e.workspace_id AND a.entry_id=e.entry_id
       WHERE e.workspace_id=$1 AND e.is_current_structure AND ($2::boolean OR NOT e.is_private)
-      GROUP BY e.snapshot_id`,
-      [canonicalUuid(workspaceIdInput), includePrivate],
+       AND ($3::uuid[] IS NULL OR e.snapshot_id=ANY($3))
+  )
+  SELECT e.snapshot_id::text,
+      count(*)::integer AS entry_count,
+      jsonb_agg(CASE WHEN e.annotation->>'inputBodySha256'=e.body_sha256 AND e.annotation->>'originVersion'<>'reading-state.v1'
+        THEN (SELECT jsonb_agg(l->'term'->>'label') FROM jsonb_array_elements(e.annotation->'labels') l)
+        WHEN e.annotation IS NULL OR e.annotation->>'originVersion'='reading-state.v1'
+        THEN (SELECT jsonb_agg(k.display_value) FROM struinfo.information_entry_content_keyword k WHERE k.workspace_id=e.workspace_id AND k.entry_id=e.entry_id)
+        ELSE '[]'::jsonb END ORDER BY e.document_order,e.entry_id) AS tag_groups,
+      max(substring(left(e.body, 1024) from '^#[[:blank:]]+([^[:cntrl:]]+)'))
+        FILTER (WHERE e.document_order=0) AS title,
+      CASE WHEN count(*)=1 THEN min(e.title_path) END AS single_title,
+      array_remove(array_agg(DISTINCT ${DOCUMENT_FORM}),NULL) AS types,
+      ${DOCUMENT_READING_STATE} AS reading_state,
+      count(*) FILTER (WHERE (e.annotation->>'inputBodySha256'=e.body_sha256 AND e.annotation->>'status' IN ('complete','partial','none')) OR e.type_keyword IS NOT NULL
+        OR EXISTS (SELECT 1 FROM struinfo.information_entry_content_keyword k WHERE k.workspace_id=e.workspace_id AND k.entry_id=e.entry_id)
+        OR EXISTS (SELECT 1 FROM struinfo.information_entry_domain_keyword d WHERE d.workspace_id=e.workspace_id AND d.entry_id=e.entry_id))::integer AS annotated_entry_count
+     FROM entries e GROUP BY e.snapshot_id`,
+      [canonicalUuid(workspaceIdInput), includePrivate, snapshotIds ?? null],
     );
     return result.rows.map((row) => ({
       snapshotId: text(row.snapshot_id),
@@ -712,6 +869,27 @@ export class PostgresInformationEntryRepository
           includePrivate,
           result.rows.map((row) => text(row.entry_id)),
         );
+      },
+    );
+  }
+
+  public loadAssociationEntryRevisions(
+    workspaceIdInput: string,
+    includePrivate: boolean,
+  ) {
+    const workspaceId = canonicalUuid(workspaceIdInput);
+    return runPostgresTransaction(
+      this.#pool,
+      'repeatable_read_only',
+      async (client) => {
+        const result = await client.query<Row>(
+          'SELECT entry_id::text, current_revision_id::text FROM struinfo.information_entry WHERE workspace_id = $1 AND is_current_structure AND ($2::boolean OR NOT is_private)',
+          [workspaceId, includePrivate],
+        );
+        return result.rows.map((row) => ({
+          entryId: text(row.entry_id),
+          revisionId: text(row.current_revision_id),
+        }));
       },
     );
   }

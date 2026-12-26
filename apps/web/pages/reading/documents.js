@@ -20,6 +20,10 @@ export let loadError = '';
 export let privateScope = false;
 export function setPrivateScope(value) {
   privateScope = Boolean(value);
+  browseSequence++;
+  browse.types = [];
+  browse.ids = [];
+  browse.nextCursor = null;
   loaded.clear();
   articles.length = 0;
   edges.clear();
@@ -44,28 +48,40 @@ const words = (s) => [
   ),
 ];
 export function entryAt(d, index) {
-  const r = d.ranges?.[index];
-  if (!r) return;
-  return (
-    loaded.get(d.id)?.entries.find((x) =>
-      x.value.fragmentRanges?.some((g, j) => {
-        const f = loaded
-          .get(d.id)
-          .snapshot.structures.flatMap((s) => s.fragments)
-          .find((f) => f.fragmentId === x.value.fragmentIds[j]);
-        const start = (f?.codePointRange.start || 0) + g.startCodePoint;
-        return (
-          r.start >= start &&
-          r.start < start + g.endCodePoint - g.startCodePoint
-        );
-      }),
-    ) ||
-    loaded
-      .get(d.id)
-      ?.entries.find((x) =>
-        x.value.body.includes(d.paragraphs[index]?.[1] || '\u0000'),
-      )
+  return d?.paragraphEntries?.[index];
+}
+function indexParagraphs(d, {snapshot, entries}) {
+  const offsets = new Map(
+    snapshot.structures.flatMap((s) =>
+      (s.fragments ?? []).map((f) => [
+        f.fragmentId,
+        f.codePointRange?.start ?? 0,
+      ]),
+    ),
   );
+  const intervals = entries.flatMap(
+    (entry) =>
+      entry.value.fragmentRanges?.map((range, j) => {
+        const base = offsets.get(entry.value.fragmentIds[j]) ?? 0;
+        return {
+          entry,
+          start: base + range.startCodePoint,
+          end: base + range.endCodePoint,
+        };
+      }) ?? [],
+  );
+  d.firstParagraph = new Map();
+  d.paragraphEntries = d.ranges.map(({start}, i) => {
+    const item =
+      intervals.find((range) => range.start <= start && start < range.end)
+        ?.entry ??
+      entries.find((e) =>
+        e.value.body.includes(d.paragraphs[i]?.[1] || '\u0000'),
+      );
+    if (item && !d.firstParagraph.has(item.entryId))
+      d.firstParagraph.set(item.entryId, i);
+    return item;
+  });
 }
 function annotate(d) {
   annotations[d.id] = d.paragraphs.map((_, i) => {
@@ -81,17 +97,21 @@ function annotate(d) {
   });
 }
 export async function loadDocument(id) {
-  if (loaded.has(id)) return original(id);
+  if (loaded.has(id)) {
+    resumeDetails(id);
+    return original(id);
+  }
   if (!original(id)) {
-    const result = await documentPage(privateScope, {limit: 1, snapshotId: id});
+    const result = await documentPage(privateScope, {
+      view: 'page',
+      limit: 1,
+      snapshotId: id,
+    });
     if (!result.documents.length)
       throw new Error('该文档不存在，或不在当前查看范围');
     remember(result.documents[0]);
   }
-  const [result, publication] = await Promise.all([
-    documentRead(id, privateScope),
-    tasks('document_publication_status', {snapshotId: id}),
-  ]);
+  const result = await documentRead(id, privateScope);
   const d = original(id);
   if (!d) throw new Error('文档不在当前查看范围');
   const text = textOf(result.snapshot),
@@ -128,32 +148,49 @@ export async function loadDocument(id) {
     result.entries[0]?.value.typeCustomName ||
     result.entries[0]?.value.typeKeyword ||
     '文档';
-  loaded.set(id, {...result, publication});
+  loaded.set(id, result);
+  indexParagraphs(d, result);
   annotate(d);
-  const starts = new Set([0]);
-  for (const entry of result.entries) {
-    const idx = d.paragraphs.findIndex(
-      (_, i) => entryAt(d, i)?.entryId === entry.entryId,
-    );
-    if (idx >= 0) starts.add(idx);
-  }
-  d.starts = [...starts].sort((a, b) => a - b);
-  d.linksStatus = 'loading';
-  d.linksReady = loadLinks(id, d)
-    .then(() => {
-      d.linksStatus = 'ready';
-      page.root.dispatchEvent(new CustomEvent('document-links', {detail: id}));
-    })
-    .catch((error) => {
-      if (error.name !== 'AbortError') {
-        d.linksStatus = 'error';
-        d.linksError = error.message;
-        page.root.dispatchEvent(
-          new CustomEvent('document-links', {detail: id}),
-        );
-      }
-    });
+  d.starts = [...new Set([0, ...d.firstParagraph.values()])].sort(
+    (a, b) => a - b,
+  );
+  void readPublication(id);
+  startLinks(d);
   return d;
+}
+function startLinks(d) {
+  d.linksReady = retryLinks(d.id).catch(() => {
+    /* The reader presents the error and retry action. */
+  });
+}
+export function resumeDetails(id) {
+  const d = original(id);
+  if (!d) return;
+  if (d.linksStatus === 'interrupted') startLinks(d);
+  if (!publicationState(id) && !d.publicationError) void readPublication(id);
+}
+export async function readPublication(id) {
+  const item = loaded.get(id),
+    d = original(id);
+  if (!item || !d || d.summaryRecord.isPrivate || item.checking) return;
+  item.checking = true;
+  d.publicationError = false;
+  const update = () =>
+    page.root.dispatchEvent(
+      new CustomEvent('document-publication', {detail: id}),
+    );
+  update();
+  try {
+    item.publication = await tasks('document_publication_status', {
+      snapshotId: id,
+    });
+  } catch (error) {
+    if (loaded.get(id) === item)
+      d.publicationError = error.name !== 'AbortError';
+  } finally {
+    item.checking = false;
+    if (loaded.get(id) === item) update();
+  }
 }
 export async function retryLinks(id) {
   const d = original(id);
@@ -163,7 +200,7 @@ export async function retryLinks(id) {
     await loadLinks(id, d);
     d.linksStatus = 'ready';
   } catch (e) {
-    d.linksStatus = 'error';
+    d.linksStatus = e.name === 'AbortError' ? 'interrupted' : 'error';
     d.linksError = e.message;
     throw e;
   } finally {
@@ -171,8 +208,11 @@ export async function retryLinks(id) {
   }
 }
 async function loadLinks(id, d) {
-  const result = await ingestion('topics_list', {snapshotId: id});
-  if (!loaded.has(id)) return;
+  const result = await ingestion('topics_list', {
+    snapshotId: id,
+    view: 'links',
+  });
+  if (!loaded.has(id) || original(id) !== d) return;
   for (const entry of loaded.get(id).entries) {
     for (const topic of result.topics) {
       if (!topics.some((t) => t.id === topic.id))
@@ -203,12 +243,7 @@ async function loadLinks(id, d) {
           version: topic.version,
           relation,
           a: id,
-          ai: Math.max(
-            0,
-            d.paragraphs.findIndex(
-              (_, i) => entryAt(d, i)?.entryId === entry.entryId,
-            ),
-          ),
+          ai: d.firstParagraph.get(entry.entryId) ?? 0,
           b: target.snapshotId,
           targetTitle: target.title,
           bi: 0,
@@ -362,6 +397,12 @@ export function annotationDraft(entry) {
     claims: structuredClone(a?.claims || []),
   };
 }
+export async function loadVocabulary() {
+  if (!vocabulary)
+    vocabulary = (
+      await ingestion('annotation_vocabulary', {view: 'dimensions'})
+    ).vocabulary;
+}
 export const tagDimensions = () => vocabulary?.dimensions || [];
 async function saveAnnotation(entry, annotation) {
   const result = await ingestion('entry_annotations_save', {
@@ -374,6 +415,7 @@ async function saveAnnotation(entry, annotation) {
   return result;
 }
 export async function saveChanges(id) {
+  await loadVocabulary();
   const base = loaded.get(id),
     d = original(id),
     change = config(id),
@@ -448,9 +490,9 @@ export async function saveRelations(id) {
             scope: edge.reason,
           });
       edge.topicId = created.topicId;
-      let topic = (await ingestion('topics_list')).topics.find(
-        (t) => t.id === created.topicId,
-      );
+      let topic = (
+        await ingestion('topics_list', {topicId: created.topicId})
+      ).topics.find((t) => t.id === created.topicId);
       const evidence = (entry) => ({
         entryId: entry.entryId,
         revision: entry.revision,
@@ -468,9 +510,9 @@ export async function saveRelations(id) {
           expectedVersion: topic.version,
           member: {...evidence(entry), reason: edge.reason, decision: 'pinned'},
         });
-        topic = (await ingestion('topics_list')).topics.find(
-          (t) => t.id === topic.id,
-        );
+        topic = (
+          await ingestion('topics_list', {topicId: topic.id})
+        ).topics.find((t) => t.id === topic.id);
       }
       await ingestion('topic_relation_set', {
         topicId: topic.id,
@@ -491,9 +533,9 @@ export async function saveRelations(id) {
       if (change.relations.some((e) => e.id === edge.id)) continue;
       await ingestion('topic_relation_set', {
         topicId: edge.topicId,
-        expectedVersion: (await ingestion('topics_list')).topics.find(
-          (t) => t.id === edge.topicId,
-        )?.version,
+        expectedVersion: (
+          await ingestion('topics_list', {topicId: edge.topicId})
+        ).topics.find((t) => t.id === edge.topicId)?.version,
         relation: {
           ...Object.fromEntries(
             Object.entries(edge.relation).filter(([key]) => key !== 'origin'),
@@ -519,8 +561,9 @@ async function reloadDocument(id) {
   loaded.delete(id);
   for (const [key, edge] of edges)
     if (edge.a === id || edge.b === id) edges.delete(key);
-  const summary = (await documentPage(privateScope, {limit: 1, snapshotId: id}))
-    .documents[0];
+  const summary = (
+    await documentPage(privateScope, {view: 'page', limit: 1, snapshotId: id})
+  ).documents[0];
   if (summary) original(id).summaryRecord = summary;
   await loadDocument(id);
 }
@@ -533,7 +576,12 @@ export const browse = {
   readingState: '',
   types: [],
 };
-let browseSequence = 0;
+let browseSequence = 0,
+  browsing;
+export function cancelBrowse() {
+  browseSequence++;
+  browsing?.abort();
+}
 function remember(d) {
   const found = original(d.snapshotId);
   const value = {
@@ -565,25 +613,41 @@ function remember(d) {
   articles.push(value);
   return value;
 }
+export async function loadDocumentTypes() {
+  const scope = privateScope;
+  const result = await documentPage(scope, {view: 'types'});
+  if (privateScope === scope) browse.types = result.facets?.types ?? [];
+}
 export async function loadDocuments({
   q = '',
   type = '',
   readingState = '',
   append = false,
+  limit = 50,
 } = {}) {
-  const sequence = ++browseSequence;
+  cancelBrowse();
+  const sequence = browseSequence;
+  browsing = new AbortController();
   loadError = '';
   try {
     const after = append ? browse.nextCursor : null;
-    const result = await documentPage(privateScope, {
-      limit: 50,
-      q,
-      ...(type ? {type} : {}),
-      ...(readingState ? {readingState} : {}),
-      ...(after
-        ? {afterCapturedAt: after.capturedAt, afterSnapshotId: after.snapshotId}
-        : {}),
-    });
+    const result = await documentPage(
+      privateScope,
+      {
+        view: 'page',
+        limit,
+        q,
+        ...(type ? {type} : {}),
+        ...(readingState ? {readingState} : {}),
+        ...(after
+          ? {
+              afterCapturedAt: after.capturedAt,
+              afterSnapshotId: after.snapshotId,
+            }
+          : {}),
+      },
+      browsing.signal,
+    );
     if (sequence !== browseSequence) return;
     result.documents.forEach(remember);
     browse.ids = append
@@ -595,12 +659,10 @@ export async function loadDocuments({
       query: q,
       type,
       readingState,
-      types: result.facets?.types || [],
     });
-    if (!vocabulary)
-      vocabulary = (await ingestion('annotation_vocabulary')).vocabulary;
   } catch (error) {
-    if (error.name !== 'AbortError') loadError = error.message;
+    if (sequence === browseSequence && error.name !== 'AbortError')
+      loadError = error.message;
     throw error;
   }
 }

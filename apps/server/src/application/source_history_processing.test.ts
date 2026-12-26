@@ -3,6 +3,7 @@ import {
   advanceHistoryTasks,
   currentHistoryJob,
   pauseHistoryTasks,
+  resolveHistoryTask,
   type HistoryTaskPorts,
 } from './source_history_processing.js';
 import type {HistorySession} from '../modules/subscriptions/source_history.js';
@@ -28,6 +29,128 @@ it('displays an externally resumed task using its current status and retains its
   ).toBe('other');
   expect(currentHistoryJob(checkpoint)).toBe(checkpoint);
   expect(checkpoint.reason).toBe('preferences_unavailable');
+});
+
+it('clears a resolved intake hold without hiding failures or rewriting history', () => {
+  const job = {taskId: 'task', finished: true, reason: 'intake_held'};
+  const task = {status: 'paused', errorCode: 'intake_held'};
+  expect(currentHistoryJob(job, {...task, receipt: 'rejected'})).toEqual({
+    taskId: 'task',
+    finished: true,
+  });
+  expect(currentHistoryJob(job, {...task, receipt: 'pending'})).toEqual(job);
+  expect(
+    currentHistoryJob(job, {
+      status: 'failed',
+      receipt: 'rejected',
+      errorCode: 'ai_provider_invalid_response',
+    }).reason,
+  ).toBe('ai_provider_invalid_response');
+  expect(job.reason).toBe('intake_held');
+});
+
+it('follows only linked recovery rounds and keeps the saved history reference intact', async () => {
+  const original: AgentTask = {
+    taskId: 'old',
+    workspaceId: 'workspace',
+    actorKind: 'owner',
+    actorId: 'owner',
+    policyVersion: 'struinfo.agent-task.v1',
+    requestKey: 'import',
+    model: 'synthetic',
+    request: {
+      kind: 'document',
+      snapshotId: 'source',
+      budgetId: 'batch',
+      maxEntries: 10,
+      maxRelations: 0,
+      maxModelCalls: 3,
+    },
+    state: {
+      status: 'failed',
+      phase: 'split',
+      calls: 3,
+      steps: [],
+      supersededBy: 'next',
+    },
+    pauseRequested: false,
+    cancelRequested: false,
+    version: 1,
+    createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-01T00:00:00Z',
+  };
+  const recovery = (previousTaskId: string) => ({
+    previousTaskId,
+    firstStartedAt: original.createdAt,
+    previousCalls: 3,
+  });
+  const next: AgentTask = {
+    ...original,
+    taskId: 'next',
+    state: {
+      ...original.state,
+      recovery: recovery('old'),
+      supersededBy: 'last',
+    },
+  };
+  const last: AgentTask = {
+    ...next,
+    taskId: 'last',
+    state: {
+      status: 'succeeded',
+      phase: 'complete',
+      steps: [],
+      calls: 2,
+      recovery: recovery('next'),
+    },
+  };
+  const read = (id: string) =>
+    Promise.resolve([next, last].find((t) => t.taskId === id));
+  const resolved = await resolveHistoryTask(original, read);
+  const job = {
+    taskId: 'old',
+    reason: 'step_attempt_budget_exhausted',
+    finished: true,
+  };
+  expect(
+    currentHistoryJob(job, {taskId: resolved.taskId, ...resolved.state}),
+  ).toEqual({
+    taskId: 'last',
+    finished: true,
+  });
+  expect(job.taskId).toBe('old');
+  expect(currentHistoryJob(job, {taskId: 'next', status: 'running'})).toEqual({
+    taskId: 'next',
+    finished: false,
+  });
+  expect(
+    currentHistoryJob(job, {taskId: 'last', status: 'paused'}).reason,
+  ).toBe('task_paused');
+  expect(
+    currentHistoryJob(job, {
+      taskId: 'last',
+      status: 'failed',
+      errorCode: 'ai_provider_timeout',
+    }).reason,
+  ).toBe('ai_provider_timeout');
+  expect(
+    await resolveHistoryTask(original, () => Promise.resolve(undefined)),
+  ).toBe(original);
+  expect(
+    await resolveHistoryTask(original, () =>
+      Promise.resolve({
+        ...next,
+        state: {...next.state, recovery: recovery('unrelated')},
+      }),
+    ),
+  ).toBe(original);
+  if (next.request.kind !== 'document') throw Error('expected document');
+  for (const changed of [{snapshotId: 'other'}, {budgetId: 'different'}]) {
+    const foreign = {...next, request: {...next.request, ...changed}};
+    expect(
+      await resolveHistoryTask(original, () => Promise.resolve(foreign)),
+    ).toBe(original);
+  }
 });
 
 it('recovers a submitted native task and observes the same pause, budget and manual decisions', async () => {

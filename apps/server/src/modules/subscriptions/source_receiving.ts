@@ -82,6 +82,10 @@ export const receptionSchema = z
   .object({
     title: z.string().max(240).optional(),
     channel: z.enum(['live', 'history', 'manual']),
+    revisionOf: z
+      .object({documentId: z.uuid(), publicationId: z.uuid()})
+      .strict()
+      .optional(),
     historyImportKey: z
       .string()
       .regex(/^[a-f0-9-]{36}:[a-f0-9]{64}$/u)
@@ -90,6 +94,13 @@ export const receptionSchema = z
   })
   .strict();
 export type Reception = z.infer<typeof receptionSchema>;
+
+export function paidPreview(text: string): boolean {
+  const tail = text.slice(-3000).replace(/\[([^\]]+)\]\([^)]*\)/gu, '$1');
+  return /(?:^|\n)\s*(?:This (?:post|article) is for (?:paid|paying) subscribers|This (?:post|article) has bonus content for paid subscribers|Subscribe to (?:read|continue reading) (?:the rest|this (?:post|article))|(?:本文|本篇|剩余内容|以下内容).{0,20}(?:仅限付费|付费订阅后|付费会员可读))/imu.test(
+    tail,
+  );
+}
 
 /** Source scope is a deterministic title/URL filter, not an AI annotation. */
 export function sourceContentMatches(

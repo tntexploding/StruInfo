@@ -1,7 +1,9 @@
 import type {AiSplitProposalSection} from '../../modules/processing/ai_split_proposal.js';
 import {
+  headingLabel,
   isReferenceOnly,
   markdownHeadings,
+  trimCollectionDividers,
   withoutPublicationContext,
 } from '../../modules/processing/publication_context.js';
 
@@ -54,7 +56,9 @@ export function splitSourceTitle(
     .filter((section) => !framing.has(section.ordinal))
     .map((section) => section.text)
     .join('\n');
-  const lines = withoutPublicationContext(text).split('\n');
+  const lines = trimCollectionDividers(withoutPublicationContext(text)).split(
+    '\n',
+  );
   const proposedKey = titleKey(group.titlePath);
   // A printed speaker credit often shares the first line with the quotation.
   const opening = lines.find((line) => line.trim()) ?? '';
@@ -266,9 +270,28 @@ export function splitSourceTitle(
       break;
     }
   }
+  // A list may start with a paper's caption and an attribution. A heading
+  // from another column cannot name it. Preserve independent model titles.
+  if (!selected && /^\s*[-+*]\s+/u.test(opening)) {
+    const caption = /\[([^\]\n]+)\]\(https?:\/\/[^)\s]+\)/u.exec(opening)?.[1];
+    if (
+      caption &&
+      !/^(?:https?:|here$|link$|详情$|链接$)/iu.test(caption) &&
+      sections.some(
+        (s) =>
+          (s.ordinal < group.startOrdinal || s.ordinal > group.endOrdinal) &&
+          markdownHeadings(s.text).some(
+            (h) => titleKey(headingLabel(h.title)) === proposedKey,
+          ),
+      )
+    ) {
+      const label = headingLabel(opening.replace(/^\s*[-+*]\s+/u, ''));
+      if (label && Array.from(label).length <= 200) return label;
+    }
+  }
   const nextHeadings =
     /^(?:#{1,6}\s+[^\n]+\s*)+/u.exec(
-      (sections[group.endOrdinal + 1]?.text ?? '').trimStart(),
+      trimCollectionDividers(sections[group.endOrdinal + 1]?.text ?? ''),
     )?.[0] ?? '';
   const unsupported = [
     ...lines.filter((line, index) => {

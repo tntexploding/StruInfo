@@ -219,7 +219,11 @@ export interface TopicRecord {
 }
 export interface TopicRepository {
   read(id: string): Promise<TopicRecord | undefined>;
-  list(kind: 'topic' | 'job'): Promise<TopicRecord[]>;
+  list(
+    kind: 'topic' | 'job',
+    limit?: number,
+    entryId?: string,
+  ): Promise<TopicRecord[]>;
   save(
     writes: readonly {
       id: string;

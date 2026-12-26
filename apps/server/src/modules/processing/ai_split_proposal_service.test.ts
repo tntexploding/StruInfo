@@ -13,7 +13,10 @@ import type {
   EvidenceReadRepositoryPort,
   EvidenceSnapshotReadState,
 } from '../evidence/index.js';
-import type {AiSplitProposalProviderPort} from './ai_split_proposal.js';
+import {
+  AiSplitProposalProviderError,
+  type AiSplitProposalProviderPort,
+} from './ai_split_proposal.js';
 import {
   AiSplitProposalService,
   AiSplitProposalServiceError,
@@ -31,6 +34,32 @@ const SECTION_A = 'Synthetic public section A.';
 const SECTION_B = 'Synthetic public section B.';
 
 describe('AiSplitProposalService', () => {
+  it('persists only safe split diagnostics on failed runs', async () => {
+    const f = createFixture(false);
+    f.proposeSplit
+      .mockRejectedValueOnce(
+        new AiSplitProposalProviderError(
+          'ai_provider_invalid_response',
+          'groups.1.startOrdinal:out_of_order',
+        ),
+      )
+      .mockRejectedValueOnce(
+        new AiSplitProposalProviderError(
+          'ai_provider_invalid_response',
+          'Untrusted text from a reply',
+        ),
+      );
+    expect((await f.service.start(SNAPSHOT_ID, 'bad-order')).run).toMatchObject(
+      {
+        status: 'failed',
+        currentStep: '拆分校验失败：groups.1.startOrdinal:out_of_order',
+        errorCode: 'ai_provider_invalid_response',
+      },
+    );
+    expect(
+      (await f.service.start(SNAPSHOT_ID, 'bad-detail')).run.currentStep,
+    ).toBe('拆分提案生成失败');
+  });
   it('checks the source limit before staging a directly accepted proposal', async () => {
     const f = createFixture(false, [SECTION_A, SECTION_B], 1);
     f.proposeSplit.mockResolvedValue({
@@ -98,6 +127,34 @@ describe('AiSplitProposalService', () => {
       splitRuleVersion: 'struinfo.entry-split.ai-group.v1',
       isPrivate: false,
     });
+  });
+
+  it('stores continuous proposal cuts and publishes only verified columns with original offsets', async () => {
+    const lead = '# Weekly notes 😀\n\n## Offer (Sponsored)\n\nBuy now.\n\n';
+    const a = '## 1 - Storage\n\nTwo replicas keep the data available.\n\n';
+    const ad = '## Event (Sponsored)\n\nBook a seat.\n\n';
+    const b = '## 2 - Radio\n\nThe receiver samples both channels.';
+    const f = createFixture(false, [lead + a + ad + b]);
+    f.proposeSplit.mockResolvedValue({
+      summary: 'Two independent columns',
+      groups: [0, 1].map((i) => ({
+        titlePath: 'Newsletter',
+        startOrdinal: i,
+        endOrdinal: i,
+      })),
+    });
+    const started = await f.service.start(SNAPSHOT_ID, 'synthetic-issue');
+    expect(started.run.status).toBe('succeeded');
+    expect(f.proposeSplit.mock.calls[0]?.[0].map((s) => s.text)).toEqual([
+      a,
+      b,
+    ]);
+    const [proposal] = await f.service.listForSnapshot(SNAPSHOT_ID);
+    await f.service.accept(SNAPSHOT_ID, proposal?.proposalId ?? '');
+    expect(f.currentEntries.map((e) => e.value.body)).toEqual([a, b]);
+    expect(f.currentEntries[1]?.value.fragmentRanges?.[0]?.startCodePoint).toBe(
+      Array.from(lead + a + ad).length,
+    );
   });
 
   it.each([1, 64])(
@@ -385,7 +442,9 @@ function evidenceSnapshot(
           : '00000000-0000-4000-8000-' + String(index).padStart(12, '0');
     const value = fragment(id, start, end, text);
     start = end + 1;
-    return value;
+    return texts.length === 1
+      ? {...value, nodeKind: 'document' as const}
+      : value;
   });
   return {
     workspaceId: WORKSPACE_ID,

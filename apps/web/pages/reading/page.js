@@ -31,11 +31,16 @@ import {
   browse,
   discard,
   retryLinks,
+  resumeDetails,
+  readPublication,
+  loadVocabulary,
+  loadDocumentTypes,
   loadDocument,
   loadError,
   draftNote,
   privateScope,
   loadDocuments,
+  cancelBrowse,
   setPrivateScope,
   anyDraft,
 } from './documents.js';
@@ -248,13 +253,19 @@ export async function mount() {
       '</span>'
     );
   }
-  function articleHeader(d) {
+  function publicationLabel(d) {
+    if (d.summaryRecord.isPrivate) return '';
+    if (d.publicationError)
+      return '<button class="secondary-action" data-retry-publication>重读发布状态</button>';
     const publication = publicationState(d.id);
-    const status = publication?.hasDraft
+    if (!publication) return '正在读取发布状态…';
+    return publication.hasDraft
       ? '待发布'
-      : publication?.visibility === 'published'
+      : publication.visibility === 'published'
         ? '已发布'
         : '未发布';
+  }
+  function articleHeader(d) {
     return (
       '<header class="document-heading"><div class="document-meta"><span>' +
       esc(d.source) +
@@ -262,8 +273,8 @@ export async function mount() {
       esc(d.date) +
       '</span><span class="content-type">' +
       esc(d.type) +
-      '</span><span>' +
-      status +
+      '</span><span data-publication>' +
+      publicationLabel(d) +
       '</span>' +
       (d.summaryRecord.isPrivate ? '<span>私密</span>' : '') +
       '</div><h2>' +
@@ -443,6 +454,36 @@ export async function mount() {
       });
     if (focus) section.focus({preventScroll: true});
   }
+  function updateActions() {
+    const content = localContentChanges(state.id),
+      links = relationChanges(state.id),
+      publication = publicationState(state.id);
+    const ready = Boolean(publication || current()?.summaryRecord.isPrivate);
+    $('#edit-document').disabled = !ready;
+    $('#read-state').disabled = !ready;
+    $('#confirm-draft').disabled = !ready;
+    $('#draft-bar').hidden = !(content || links || publication?.hasDraft);
+    $('#confirm-draft').hidden = !content;
+    $('#publish-document').hidden = !publication?.hasDraft;
+    $('#publish-document').disabled = content;
+    $('#save-relations').hidden = !links;
+    $('#save-relations').disabled =
+      !ready || content || publication?.hasDraft === true;
+    $('#draft-bar>span').textContent = content
+      ? '有未保存的修改'
+      : publication?.hasDraft
+        ? '内容已保存，待发布'
+        : links
+          ? '有未保存的联系'
+          : '已保存';
+  }
+  page.root.addEventListener('document-publication', ({detail}) => {
+    const label = $('#primary-reader [data-publication]');
+    if (detail !== state.id || !label || !current()?.ranges || currentError)
+      return;
+    label.innerHTML = publicationLabel(current());
+    updateActions();
+  });
   function render({restore = true} = {}) {
     if (currentError || !current()) {
       $('#draft-bar').hidden = true;
@@ -453,7 +494,11 @@ export async function mount() {
       $('#reading-stage').innerHTML =
         '<div class="empty"><h3>' +
         esc(currentError || loadError || '暂无已接受的文档') +
-        '</h3><a class="secondary-action" href="#/sources">打开源管理</a></div>';
+        '</h3>' +
+        (currentError || loadError
+          ? '<button type="button" class="secondary-action" data-retry-reading>重新读取</button>'
+          : '<a class="secondary-action" href="#/sources">打开源管理</a>') +
+        '</div>';
       ['edit-document', 'read-state', 'reading-options'].forEach(
         (id) => ($('#' + id).disabled = true),
       );
@@ -470,22 +515,7 @@ export async function mount() {
     ['edit-document', 'read-state', 'reading-options'].forEach(
       (id) => ($('#' + id).disabled = false),
     );
-    const content = localContentChanges(state.id),
-      links = relationChanges(state.id),
-      publication = publicationState(state.id);
-    $('#draft-bar').hidden = !(content || links || publication?.hasDraft);
-    $('#confirm-draft').hidden = !content;
-    $('#publish-document').hidden = !publication?.hasDraft;
-    $('#publish-document').disabled = content;
-    $('#save-relations').hidden = !links;
-    $('#save-relations').disabled = content || publication?.hasDraft === true;
-    $('#draft-bar>span').textContent = content
-      ? '有未保存的修改'
-      : publication?.hasDraft
-        ? '内容已保存，待发布'
-        : links
-          ? '有未保存的联系'
-          : '已保存';
+    updateActions();
     let html =
       '<div class="reading-scroll" id="primary-reader" tabindex="0" role="region" aria-label="原文阅读区">' +
       articleMarkup(d) +
@@ -630,6 +660,10 @@ export async function mount() {
     $('#state-filter').value = '';
     void readPicker();
     pickerDialog.open();
+    void attempt(async () => {
+      await loadDocumentTypes();
+      if (page.active) updateTypeOptions($('#type-filter').value);
+    }, notice);
   }
   function readingSettings() {
     const v = prefs.values;
@@ -658,20 +692,40 @@ export async function mount() {
     optionsDialog.open();
   }
   function edit(kind = 'structure') {
-    openEditor({
-      id: state.id,
-      section: current().groups[state.segment].indices[0],
-      kind,
-      onSave: () => {
-        render();
-        notice(draftNote(state.id));
-      },
-    });
+    const id = state.id;
+    void attempt(async () => {
+      await loadVocabulary();
+      if (!page.active || state.id !== id) return;
+      await openEditor({
+        id: state.id,
+        section: current().groups[state.segment].indices[0],
+        kind,
+        onSave: () => {
+          render();
+          notice(draftNote(state.id));
+        },
+      });
+    }, notice);
   }
 
   $('#choose-document').onclick = () => openPicker();
   let searchTimer;
+  function updateTypeOptions(type) {
+    $('#type-filter').replaceChildren(
+      new Option('全部类型', ''),
+      ...browse.types.map((t) => new Option(t, t)),
+    );
+    $('#type-filter').value = type;
+  }
+  let pickerSequence = 0;
+  function cancelPicker() {
+    pickerSequence++;
+    clearTimeout(searchTimer);
+    cancelBrowse();
+  }
+  $('#document-picker').addEventListener('close', cancelPicker);
   async function readPicker(append = false) {
+    const seq = ++pickerSequence;
     const type = $('#type-filter').value,
       readingState = $('#state-filter').value;
     $('#picker-count').textContent = '读取中…';
@@ -685,18 +739,15 @@ export async function mount() {
       });
       return true;
     }, notice);
+    if (seq !== pickerSequence || !page.active) return;
     if (ok) {
-      $('#type-filter').replaceChildren(
-        new Option('全部类型', ''),
-        ...browse.types.map((t) => new Option(t, t)),
-      );
-      $('#type-filter').value = type;
+      updateTypeOptions(type);
       pickerRows();
     } else $('#picker-count').textContent = '读取失败';
     $('#more-documents').disabled = false;
   }
   $('#document-search').oninput = () => {
-    clearTimeout(searchTimer);
+    cancelPicker();
     searchTimer = setTimeout(() => void readPicker(), 250);
   };
   $('#more-documents').onclick = () => readPicker(true);
@@ -732,6 +783,9 @@ export async function mount() {
     }
   };
   $('#reading-stage').onclick = (e) => {
+    if (e.target.closest('[data-retry-reading]')) return void enterReading();
+    if (e.target.closest('[data-retry-publication]'))
+      return void readPublication(state.id);
     if (e.target.closest('[data-retry-links]')) {
       void attempt(() => retryLinks(state.id), notice);
       return;
@@ -818,14 +872,35 @@ export async function mount() {
 
   let initialReading = true,
     entering = false;
+  function syncRouteScope() {
+    const scope = page.state.includePrivate;
+    if (scope === undefined || scope === privateScope) return true;
+    if (anyDraft()) {
+      notice('先保存或撤销修改，再切换查看范围。');
+      page.state.includePrivate = privateScope;
+      return false;
+    }
+    setPrivateScope(scope);
+    $('#private-scope').checked = scope;
+    return true;
+  }
   async function enterReading() {
-    if (entering || (!initialReading && current()?.ranges && !currentError))
+    if (entering || !syncRouteScope()) return;
+    if (!initialReading && current()?.ranges && !currentError) {
+      resumeDetails(state.id);
       return;
+    }
+    const signal = page.signal;
     entering = true;
+    $('#current-document').textContent = '正在读取…';
+    $('#reading-stage').innerHTML =
+      '<div class="empty" role="status">正在读取文档…</div>';
     initialReading = false;
     currentError = '';
-    await attempt(() => loadDocuments(), notice);
-    const id = routeParams().get('doc') || state.id || browse.ids[0];
+    const requestedId = routeParams().get('doc') || state.id;
+    if (!requestedId) await attempt(() => loadDocuments({limit: 1}), notice);
+    if (signal.aborted) return;
+    const id = requestedId || browse.ids[0];
     state.id = id;
     if (id)
       try {
@@ -833,6 +908,7 @@ export async function mount() {
       } catch (error) {
         if (error.name !== 'AbortError') currentError = error.message;
       }
+    if (signal.aborted) return;
     $('#choose-document').disabled = false;
     entering = false;
     if (!page.active) return;
@@ -863,19 +939,7 @@ export async function mount() {
   page.canLeave = () => !editorDirty() || closeEditor();
   page.onRoute = async (params) => {
     if (entering) return;
-    if (
-      page.state.includePrivate !== undefined &&
-      page.state.includePrivate !== privateScope
-    ) {
-      if (anyDraft()) {
-        notice('先保存或撤销修改，再切换查看范围。');
-        page.state.includePrivate = privateScope;
-        return;
-      }
-      setPrivateScope(page.state.includePrivate);
-      $('#private-scope').checked = privateScope;
-      await attempt(() => loadDocuments(), notice);
-    }
+    if (!syncRouteScope()) return;
     const id = params.get('doc');
     if (!id || (id === state.id && !currentError && current()?.ranges)) return;
     const serial = ++selectionSequence;
@@ -888,7 +952,11 @@ export async function mount() {
       currentError = '';
       render({restore: true});
     } catch (error) {
-      if (error.name !== 'AbortError') {
+      if (
+        serial === selectionSequence &&
+        page.active &&
+        error.name !== 'AbortError'
+      ) {
         currentError = error.message;
         render();
       }
@@ -908,6 +976,8 @@ export async function mount() {
     }
   });
   page.onStop(() => {
+    entering = false;
+    selectionSequence++;
     const el = $('#primary-reader');
     if (el && state.id) {
       scrollPositions.set(state.id, el.scrollTop);
@@ -917,7 +987,7 @@ export async function mount() {
           Object.fromEntries([...scrollPositions].slice(-40)),
         );
     }
-    clearTimeout(searchTimer);
+    cancelPicker();
     cancelAnimationFrame(scrollRaf);
     scrollRaf = 0;
   });

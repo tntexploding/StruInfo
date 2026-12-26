@@ -13,7 +13,10 @@ export type AiSplitProposalProviderErrorCode =
 
 export class AiSplitProposalProviderError extends Error {
   public readonly code: AiSplitProposalProviderErrorCode;
-  public constructor(code: AiSplitProposalProviderErrorCode) {
+  public constructor(
+    code: AiSplitProposalProviderErrorCode,
+    public readonly detail?: string,
+  ) {
     super('The AI split proposal provider operation failed.');
     this.name = 'AiSplitProposalProviderError';
     this.code = code;
@@ -22,6 +25,7 @@ export class AiSplitProposalProviderError extends Error {
 export interface AiSplitProposalSection {
   readonly ordinal: number;
   readonly text: string;
+  readonly collectionTitle?: string;
 }
 export interface AiSplitProposalProviderGroup {
   readonly titlePath: string;

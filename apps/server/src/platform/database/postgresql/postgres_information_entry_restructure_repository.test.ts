@@ -103,7 +103,15 @@ describe('PostgresInformationEntryRestructureRepository', () => {
           'DELETE FROM struinfo.information_entry_association_projection',
         ),
       )?.parameters,
-    ).toEqual([WORKSPACE_ID, false]);
+    ).toEqual([WORKSPACE_ID, false, [PREDECESSOR_ID, SUCCESSOR_ID], [], []]);
+    const deletion = statements.find((s) =>
+      s.sql.startsWith(
+        'DELETE FROM struinfo.information_entry_association_projection',
+      ),
+    )?.sql;
+    expect(deletion).toContain('entry_low_id = ANY($3::uuid[])');
+    expect(deletion).toContain('entry_high_id = ANY($3::uuid[])');
+    expect(deletion).toContain('unnest($4::uuid[], $5::uuid[])');
     expect(
       statements.some((statement) =>
         statement.sql.startsWith('INSERT INTO struinfo.information_entry ('),

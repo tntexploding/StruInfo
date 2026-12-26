@@ -92,7 +92,7 @@ describe('M1M deployment source policy', () => {
     }).toThrow(M1mDeploymentError);
   });
 
-  it('rejects a missing project MIT license boundary', () => {
+  it('rejects a missing or inconsistent MITNC-1.0 license', () => {
     const sources = readSources();
     const rootPackage = JSON.parse(sources.rootPackage) as {
       license: string;
@@ -106,7 +106,16 @@ describe('M1M deployment source policy', () => {
       });
     }).toThrow(M1mDeploymentError);
     expect(() => {
-      validateM1mDeploymentSources({...sources, projectLicense: 'MIT'});
+      validateM1mDeploymentSources({
+        ...sources,
+        projectLicense: sources.projectLicense.replace('2. NO CLAUDE', ''),
+      });
+    }).toThrow(M1mDeploymentError);
+    expect(() => {
+      validateM1mDeploymentSources({
+        ...sources,
+        dockerfile: sources.dockerfile.replace('LicenseRef-MITNC-1.0', 'MIT'),
+      });
     }).toThrow(M1mDeploymentError);
   });
 
