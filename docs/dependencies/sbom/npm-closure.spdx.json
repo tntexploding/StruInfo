@@ -3,9 +3,9 @@
   "dataLicense": "CC0-1.0",
   "SPDXID": "SPDXRef-DOCUMENT",
   "name": "StruInfo-v0.5.4-npm-closure",
-  "documentNamespace": "https://struinfo.invalid/spdx/releases/v0.5.4/npm-closure-mitnc-1.0",
+  "documentNamespace": "https://struinfo.invalid/spdx/releases/v0.5.4/npm-closure-9a248cf5714d56c7",
   "creationInfo": {
-    "created": "2026-12-21T12:00:00Z",
+    "created": "2026-12-26T14:32:24Z",
     "creators": [
       "Tool: StruInfo M0-S Maintenance audit-npm-closure.mjs",
       "Tool: M0-S-FOUNDATION-MAINT-001 exact-closure materialization",
@@ -770,10 +770,10 @@
       "comment": "Security update; exact archive integrity and MIT license checked."
     },
     {
-      "SPDXID": "SPDXRef-Package-6d5ede40eaa9142c",
+      "SPDXID": "SPDXRef-Package-31923f59b6c825c5",
       "name": "@oxc-project/types",
-      "versionInfo": "0.155.0",
-      "downloadLocation": "https://registry.npmjs.org/@oxc-project/types/-/types-0.155.0.tgz",
+      "versionInfo": "0.156.0",
+      "downloadLocation": "https://registry.npmjs.org/@oxc-project/types/-/types-0.156.0.tgz",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
       "licenseDeclared": "MIT",
@@ -781,24 +781,24 @@
       "checksums": [
         {
           "algorithm": "SHA256",
-          "checksumValue": "FDC38C0C4EE5FECF7E6F90093BE14CC828D4453F81FD847C659DE871C0C44853"
+          "checksumValue": "9EA3E4FF27F4C9C7BC9B5A8FEB7B7D4F2181DD2B1D90067D52F267B6C5897DBC"
         },
         {
           "algorithm": "SHA512",
-          "checksumValue": "49E13C24FC16D71B35B4778DC9C8D4B5405D868AD16BCA388E5BE3C24E3D47BFD9DBDD62FB80D06BB2492203A6FD3698419C7E42B3D06D527FF5CF1D30864DF1"
+          "checksumValue": "D43BB2838F1374935DCA1101F179F52F7E9B4FD3EFE8652D94A8C7C4ECACF3191A17FAD0AB75C913E6C0BAB48AFC0808CF998616C6FBEDC9FD3DBDB4F9609273"
         }
       ],
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:npm/%40oxc-project%2Ftypes@0.155.0"
+          "referenceLocator": "pkg:npm/%40oxc-project%2Ftypes@0.156.0"
         }
       ],
       "supplier": "Person: GitHub Actions",
       "originator": "NOASSERTION",
       "primaryPackagePurpose": "SOURCE",
-      "comment": "October 28 security reconciliation; exact archive legal material: docs/dependencies/licenses/npm/oxc-project__types@0.155.0/"
+      "comment": "Archive and license checked against the npm lockfile. License files in docs/dependencies/licenses/npm/oxc-project__types@0.156.0/"
     },
     {
       "SPDXID": "SPDXRef-Package-f135db8ebd3c8f8c",
@@ -832,10 +832,10 @@
       "comment": "Role=development; category=ROUTINE_REVIEW; exact tarball identity accepted by M0-S review; legal material retained under docs/dependencies/licenses/npm/."
     },
     {
-      "SPDXID": "SPDXRef-Package-201e1b3436fcb213",
+      "SPDXID": "SPDXRef-Package-ab4eef779af3cce2",
       "name": "@rolldown/binding-linux-x64-gnu",
-      "versionInfo": "1.2.15",
-      "downloadLocation": "https://registry.npmjs.org/@rolldown/binding-linux-x64-gnu/-/binding-linux-x64-gnu-1.2.15.tgz",
+      "versionInfo": "1.2.19",
+      "downloadLocation": "https://registry.npmjs.org/@rolldown/binding-linux-x64-gnu/-/binding-linux-x64-gnu-1.2.19.tgz",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
       "licenseDeclared": "MIT",
@@ -843,30 +843,30 @@
       "checksums": [
         {
           "algorithm": "SHA256",
-          "checksumValue": "C13DB693E72BD7C5E9B30BB1B43AA96015E4B8610EDB4143C540BCC68AACA3C1"
+          "checksumValue": "0E190F8D423A92EC707B65712372556F6740DB159491E2DF1DA89D012F71D83E"
         },
         {
           "algorithm": "SHA512",
-          "checksumValue": "14783AD2B4BA0C178F01867D5FD17AEF1F8939B15D9A09FAB6EA40D42FDADC1F82B9F1664C3E265FE7BC33BE6D0A200EDDFA11FFAC70541234290888EEC9FFAF"
+          "checksumValue": "AE6EF9FFD0E41CA794D969C0F30E17F785866202E50C21427E4402FB86E0B952660BF8EF0D1BF607EDB02CE621C84D1F56EBFBFFF0A4937F4EA0EB9FC82BBBE9"
         }
       ],
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:npm/%40rolldown%2Fbinding-linux-x64-gnu@1.2.15"
+          "referenceLocator": "pkg:npm/%40rolldown%2Fbinding-linux-x64-gnu@1.2.19"
         }
       ],
       "supplier": "Person: GitHub Actions",
       "originator": "NOASSERTION",
       "primaryPackagePurpose": "SOURCE",
-      "comment": "October 28 security reconciliation; exact archive legal material: docs/dependencies/licenses/npm/rolldown@1.2.15/"
+      "comment": "Archive and license checked against the npm lockfile. License files in docs/dependencies/licenses/npm/rolldown@1.2.19/"
     },
     {
-      "SPDXID": "SPDXRef-Package-f7df41ceedd5fecf",
+      "SPDXID": "SPDXRef-Package-f109d74547d3d79d",
       "name": "@rolldown/binding-win32-x64-msvc",
-      "versionInfo": "1.2.15",
-      "downloadLocation": "https://registry.npmjs.org/@rolldown/binding-win32-x64-msvc/-/binding-win32-x64-msvc-1.2.15.tgz",
+      "versionInfo": "1.2.19",
+      "downloadLocation": "https://registry.npmjs.org/@rolldown/binding-win32-x64-msvc/-/binding-win32-x64-msvc-1.2.19.tgz",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
       "licenseDeclared": "MIT",
@@ -874,24 +874,24 @@
       "checksums": [
         {
           "algorithm": "SHA256",
-          "checksumValue": "B0B5E3F40E330952D99A084BD6278BE6B8015679395A96361F389AE87167A40E"
+          "checksumValue": "A84C57E86C32F0DCF36B8C5591782315972E2CFD18CBA3E1A9C64DB24A266CD6"
         },
         {
           "algorithm": "SHA512",
-          "checksumValue": "1C565DD90350627D496C88BE1E977B1FEAFF9645B171F22EDBC9E2AD9E9E0A7D8B69FBAF984C4C95BFCFF7A49FC79B5FEE93C0AF0DFD21D866085F2F995F8D85"
+          "checksumValue": "CBFB2A45173A77B8440B33857399F72D27AA72D988A7D98C8D8D4AAB8B35E2E2CF77F2D9E33EE2D73AD6E9F32DA7698F7AE4080B87BA50B31CC10CCCA26A906A"
         }
       ],
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:npm/%40rolldown%2Fbinding-win32-x64-msvc@1.2.15"
+          "referenceLocator": "pkg:npm/%40rolldown%2Fbinding-win32-x64-msvc@1.2.19"
         }
       ],
       "supplier": "Person: GitHub Actions",
       "originator": "NOASSERTION",
       "primaryPackagePurpose": "SOURCE",
-      "comment": "October 28 security reconciliation; exact archive legal material: docs/dependencies/licenses/npm/rolldown@1.2.15/"
+      "comment": "Archive and license checked against the npm lockfile. License files in docs/dependencies/licenses/npm/rolldown@1.2.19/"
     },
     {
       "SPDXID": "SPDXRef-Package-3f649c36a41c36c4",
@@ -2955,10 +2955,10 @@
       "comment": "Role=transitive; category=ROUTINE_REVIEW; exact tarball identity accepted by M0-S review; legal material retained under docs/dependencies/licenses/npm/."
     },
     {
-      "SPDXID": "SPDXRef-Package-e571bc42a2ae2806",
+      "SPDXID": "SPDXRef-Package-515e19b8ed43a85c",
       "name": "cron-parser",
-      "versionInfo": "5.7.0",
-      "downloadLocation": "https://registry.npmjs.org/cron-parser/-/cron-parser-5.7.0.tgz",
+      "versionInfo": "5.10.1",
+      "downloadLocation": "https://registry.npmjs.org/cron-parser/-/cron-parser-5.10.1.tgz",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
       "licenseDeclared": "MIT",
@@ -2966,24 +2966,24 @@
       "checksums": [
         {
           "algorithm": "SHA256",
-          "checksumValue": "4F09A8DB83A1498B53D921C463D18DD8DFC55B5F71E632A77701B29EB5A18EFA"
+          "checksumValue": "1CF22A8CBBE58FB57BEA8A8D3E66F7F9C14A25B9A2382C1626F1DF97E433D2B5"
         },
         {
           "algorithm": "SHA512",
-          "checksumValue": "892A431E9C305BF1A1220E0954E0D8956504A4C3528A6687BEA3A11E93B3D56F98F7BCF594BD677FE769705D7B70DC054694ED28DF5D7AF822D5FC5F969DCF87"
+          "checksumValue": "A4A46B45A808B7093DAC6212B5C532331157DF8C79EB3A17DCA0DFF47278B6DC245C82B5AB12BADC4BD7BC40E697123D01D3C9F98ED310A45FB51956E5E492EC"
         }
       ],
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:npm/cron-parser@5.7.0"
+          "referenceLocator": "pkg:npm/cron-parser@5.10.1"
         }
       ],
       "supplier": "Person: harrisiirak",
       "originator": "NOASSERTION",
       "primaryPackagePurpose": "SOURCE",
-      "comment": "Role=transitive; category=ROUTINE_REVIEW; exact tarball identity accepted by M0-S review; legal material retained under docs/dependencies/licenses/npm/."
+      "comment": "Archive and license checked against the npm lockfile. License files in docs/dependencies/licenses/npm/cron-parser@5.10.1/"
     },
     {
       "SPDXID": "SPDXRef-Package-8e96c4d47ddc9ad2",
@@ -3358,10 +3358,10 @@
       "comment": "Role=transitive; category=ROUTINE_REVIEW; exact tarball identity accepted by M0-S review; legal material retained under docs/dependencies/licenses/npm/."
     },
     {
-      "SPDXID": "SPDXRef-Package-2e887580fed655ab",
+      "SPDXID": "SPDXRef-Package-04ecad3899de0c7b",
       "name": "entities",
-      "versionInfo": "8.0.0",
-      "downloadLocation": "https://registry.npmjs.org/entities/-/entities-8.0.0.tgz",
+      "versionInfo": "9.0.0",
+      "downloadLocation": "https://registry.npmjs.org/entities/-/entities-9.0.0.tgz",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
       "licenseDeclared": "BSD-2-Clause",
@@ -3369,24 +3369,24 @@
       "checksums": [
         {
           "algorithm": "SHA256",
-          "checksumValue": "8E8B16388E19C12FC80F9F75F518A0F83D99428BE6765A38F04C264A078CC25B"
+          "checksumValue": "F93F36AE30DBC07243B5CA8E060DEE3713FC60968A9475715606C54FA48B48D9"
         },
         {
           "algorithm": "SHA512",
-          "checksumValue": "CF07F325E710FD47A3EADBAC32AC00A94FFA28BD97681D95676260E7825EE9A84D046347E8493A8378E33421747C6F4459028664D75D3635391756509FFB019C"
+          "checksumValue": "A0914D0C98379133F0003D5C367DBE5A652AE30168A34F67A5CDD875FD43EC40F8B264625ABB0A9DA2F1CA4AD35A0C8611CBAC73CECFE5DC650257A897D92992"
         }
       ],
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:npm/entities@8.0.0"
+          "referenceLocator": "pkg:npm/entities@9.0.0"
         }
       ],
       "supplier": "Person: Felix Böhm",
       "originator": "NOASSERTION",
       "primaryPackagePurpose": "LIBRARY",
-      "comment": "Role=transitive; category=ROUTINE_REVIEW; exact tarball identity admitted by M1E-5B; legal material retained under docs/dependencies/licenses/npm/."
+      "comment": "Archive and license checked against the npm lockfile. License files in docs/dependencies/licenses/npm/entities@9.0.0/"
     },
     {
       "SPDXID": "SPDXRef-Package-6a37646cc624feb0",
@@ -4826,29 +4826,33 @@
       "comment": "Role=transitive; category=ROUTINE_REVIEW; exact tarball identity accepted by M0-S review; legal material retained under docs/dependencies/licenses/npm/."
     },
     {
-      "SPDXID": "SPDXRef-Package-3e2c53770f706450",
+      "SPDXID": "SPDXRef-Package-9cabeb4153996a46",
       "name": "hono",
-      "versionInfo": "4.13.16",
-      "downloadLocation": "https://registry.npmjs.org/hono/-/hono-4.13.16.tgz",
+      "versionInfo": "4.13.26",
+      "downloadLocation": "https://registry.npmjs.org/hono/-/hono-4.13.26.tgz",
       "filesAnalyzed": false,
       "licenseConcluded": "MIT",
       "licenseDeclared": "MIT",
       "copyrightText": "Copyright (c) 2021 - present, Yusuke Wada and Hono contributors | The above copyright notice and this permission notice shall be included in all | AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER",
       "checksums": [
         {
+          "algorithm": "SHA256",
+          "checksumValue": "C209DF23FC35C24FFB88CE48BF01D0CC14F312D3BDB7A862D57E0141E749A545"
+        },
+        {
           "algorithm": "SHA512",
-          "checksumValue": "00E2CE121BEB57E887F76C570A716BFF9FB72A33CA708DF13FADD726D5F9B290279339CF7478A3948B144E98BBFFD1215AAAD309E930E5CE738752BE62C570EC"
+          "checksumValue": "54716B41F03AF616B72746E9C59D0FD06828295BFABCC1FA9268580B98E659F46B0EDDF3E46B2947B52B092C8301CEB7ADE23D56FB1F756BCF5178F3354DF161"
         }
       ],
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:npm/hono@4.13.16"
+          "referenceLocator": "pkg:npm/hono@4.13.26"
         }
       ],
       "primaryPackagePurpose": "LIBRARY",
-      "comment": "Archive integrity and MIT license verified for the security update."
+      "comment": "Archive and license checked against the npm lockfile. License files in docs/dependencies/licenses/npm/hono@4.13.26/"
     },
     {
       "SPDXID": "SPDXRef-Package-707a89567e9b013e",
@@ -7183,10 +7187,10 @@
       "comment": "Role=transitive; category=ROUTINE_REVIEW; exact tarball identity accepted by M0-S review; legal material retained under docs/dependencies/licenses/npm/."
     },
     {
-      "SPDXID": "SPDXRef-Package-e18dc8ba2437a39c",
+      "SPDXID": "SPDXRef-Package-79ac491fb9d6a032",
       "name": "parse5",
-      "versionInfo": "8.0.1",
-      "downloadLocation": "https://registry.npmjs.org/parse5/-/parse5-8.0.1.tgz",
+      "versionInfo": "8.1.1",
+      "downloadLocation": "https://registry.npmjs.org/parse5/-/parse5-8.1.1.tgz",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
       "licenseDeclared": "MIT",
@@ -7194,24 +7198,24 @@
       "checksums": [
         {
           "algorithm": "SHA256",
-          "checksumValue": "D94EC8606E3CEF24B8EC001AC121DF5D7938F015BE69615DA27B53A082F86832"
+          "checksumValue": "D5DE6C6B89FB1BD6574CB236D19A19F6635A6630E41F127A88B72C177F6CA321"
         },
         {
           "algorithm": "SHA512",
-          "checksumValue": "CF57BF1CC1BDD286D219E89D9658B7863EDC6E8728BB4FF06B91DA72F237012C77E0F79C36335079A1CDA395886695A87CDF64824A95D6AE58BD77B71741683F"
+          "checksumValue": "11C47FE960DC53B6F6377BD04B12802C293D9571AD50C4315E2A34D3C38430113491ABEEFFB24B7C111E14FCE2E379CCA950D26C49F74022BE04C09CF733BFFF"
         }
       ],
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:npm/parse5@8.0.1"
+          "referenceLocator": "pkg:npm/parse5@8.1.1"
         }
       ],
       "supplier": "Person: Ivan Nikulin",
       "originator": "NOASSERTION",
       "primaryPackagePurpose": "LIBRARY",
-      "comment": "Role=runtime; category=ROUTINE_REVIEW; exact tarball identity admitted by M1E-5B; legal material retained under docs/dependencies/licenses/npm/."
+      "comment": "Archive and license checked against the npm lockfile. License files in docs/dependencies/licenses/npm/parse5@8.1.1/"
     },
     {
       "SPDXID": "SPDXRef-Package-c3fdd1b6fb725cb3",
@@ -8283,10 +8287,10 @@
       "comment": "ADR 0075 MCP dependency increment. Integrity recorded from the pnpm lock; installed package license text reviewed and retained."
     },
     {
-      "SPDXID": "SPDXRef-Package-a98f919c565eb3b0",
+      "SPDXID": "SPDXRef-Package-2cecaac0d02e7e5a",
       "name": "rolldown",
-      "versionInfo": "1.2.15",
-      "downloadLocation": "https://registry.npmjs.org/rolldown/-/rolldown-1.2.15.tgz",
+      "versionInfo": "1.2.19",
+      "downloadLocation": "https://registry.npmjs.org/rolldown/-/rolldown-1.2.19.tgz",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
       "licenseDeclared": "MIT",
@@ -8294,24 +8298,24 @@
       "checksums": [
         {
           "algorithm": "SHA256",
-          "checksumValue": "0F4E689F37F168B87605F3B9756B150C63BD1CB52BD04BA5D90E156794625067"
+          "checksumValue": "F9A8F5065C938C361C9CC5CABC8DA4E378FDD13D36BD63C56892A0FA2DA9D43C"
         },
         {
           "algorithm": "SHA512",
-          "checksumValue": "EA874D0FE7DE979CD5C3723861CD9EEBD82F82E0E75F408000688D0D94AAE2293959471A2EB903D862EEA20D1770E0DBA2BDF5859E5AC843205439E8F8A3D5E6"
+          "checksumValue": "408895D49F5DD29CCDE2379E4C7E2C8CFCB4019E9C032D9C1B41317A8135F94F11BE3FA1477818928931D186DE50D1A566A890249DAEB5C1137B4A0A5F0CECB8"
         }
       ],
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:npm/rolldown@1.2.15"
+          "referenceLocator": "pkg:npm/rolldown@1.2.19"
         }
       ],
       "supplier": "Person: GitHub Actions",
       "originator": "NOASSERTION",
       "primaryPackagePurpose": "SOURCE",
-      "comment": "October 28 security reconciliation; exact archive legal material: docs/dependencies/licenses/npm/rolldown@1.2.15/"
+      "comment": "Archive and license checked against the npm lockfile. License files in docs/dependencies/licenses/npm/rolldown@1.2.19/"
     },
     {
       "SPDXID": "SPDXRef-Package-1b270661457a8f73",
@@ -8407,10 +8411,10 @@
       "comment": "Role=transitive; category=ROUTINE_REVIEW; exact tarball identity accepted by M0-S review; legal material retained under docs/dependencies/licenses/npm/."
     },
     {
-      "SPDXID": "SPDXRef-Package-82a86616e50ded79",
+      "SPDXID": "SPDXRef-Package-302f8da5f167ba57",
       "name": "semver",
-      "versionInfo": "7.8.5",
-      "downloadLocation": "https://registry.npmjs.org/semver/-/semver-7.8.5.tgz",
+      "versionInfo": "7.8.6",
+      "downloadLocation": "https://registry.npmjs.org/semver/-/semver-7.8.6.tgz",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
       "licenseDeclared": "ISC",
@@ -8418,24 +8422,24 @@
       "checksums": [
         {
           "algorithm": "SHA256",
-          "checksumValue": "D85045D4300D7D57C891336B95DF532E73F34C22FFCD222452B6D08B9D127D5D"
+          "checksumValue": "C6584C324E8B1E5D0403C6C16EE2B25DD61567C13F0449A58820350C21CD71BF"
         },
         {
           "algorithm": "SHA512",
-          "checksumValue": "63BFCA0EC6FC2E3A28669C1AA86CAE94EE8342592C8029DC7211C693EB19218E1206F52870C044147E54AF57C8E1D57E26F974C3A723BEE71A222E34A6E462A0"
+          "checksumValue": "F65A52494E0C972DE6AEDAEEC0BB3578B2BAFA0CDBCEA78117044D8C88C4FBD2EE0E959D61CB6B4254377A3D489608BB8249E9B134673E82CFF03A421EA1C827"
         }
       ],
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:npm/semver@7.8.5"
+          "referenceLocator": "pkg:npm/semver@7.8.6"
         }
       ],
       "supplier": "Person: GitHub Actions",
       "originator": "NOASSERTION",
       "primaryPackagePurpose": "SOURCE",
-      "comment": "Role=transitive; category=ROUTINE_REVIEW; exact tarball identity accepted by M0-S review; legal material retained under docs/dependencies/licenses/npm/."
+      "comment": "Archive and license checked against the npm lockfile. License files in docs/dependencies/licenses/npm/semver@7.8.6/"
     },
     {
       "SPDXID": "SPDXRef-Package-2519670ce9ac452c",
@@ -9736,10 +9740,10 @@
       "comment": "Role=transitive; category=ROUTINE_REVIEW; exact tarball identity accepted by M0-S review; legal material retained under docs/dependencies/licenses/npm/."
     },
     {
-      "SPDXID": "SPDXRef-Package-8e3254f5f0b57f28",
+      "SPDXID": "SPDXRef-Package-177506a958d9582d",
       "name": "vite",
-      "versionInfo": "8.2.4",
-      "downloadLocation": "https://registry.npmjs.org/vite/-/vite-8.2.4.tgz",
+      "versionInfo": "8.2.6",
+      "downloadLocation": "https://registry.npmjs.org/vite/-/vite-8.2.6.tgz",
       "filesAnalyzed": false,
       "licenseConcluded": "NOASSERTION",
       "licenseDeclared": "MIT",
@@ -9747,24 +9751,24 @@
       "checksums": [
         {
           "algorithm": "SHA256",
-          "checksumValue": "1D132A84F4980B2CBB15E1C1C78728AED90F5EB81C70791ED0CF133A1211139A"
+          "checksumValue": "ADCA171E7BCA2F747318B2BB669DA8815ECF7B99A4077DB796554EFC9BF61C58"
         },
         {
           "algorithm": "SHA512",
-          "checksumValue": "95F6AE5E7ADFDB1D29F94A00FB05E1D1D8055A75230B21BA26CF79281920682C1453D9340C01C8E16E90D160B1FA1FB983E02571ED72E198B64238CAD14BC607"
+          "checksumValue": "FB8628401A540A4F0D785AD457FB2098903FE511688FE2059036B37EF89D2E0FF0ACFF21D6E8E709F83DF884BC4CB3DA3F83B90433C97A1CA2F660D2AEBCDECD"
         }
       ],
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:npm/vite@8.2.4"
+          "referenceLocator": "pkg:npm/vite@8.2.6"
         }
       ],
       "supplier": "Person: GitHub Actions",
       "originator": "NOASSERTION",
       "primaryPackagePurpose": "SOURCE",
-      "comment": "October 28 security reconciliation; exact archive legal material: docs/dependencies/licenses/npm/vite@8.2.4/"
+      "comment": "Archive and license checked against the npm lockfile. License files in docs/dependencies/licenses/npm/vite@8.2.6/"
     },
     {
       "SPDXID": "SPDXRef-Package-e72c6806447a50b5",
@@ -10600,7 +10604,7 @@
     {
       "spdxElementId": "SPDXRef-Package-33cdb6733f581f32",
       "relationshipType": "DEPENDS_ON",
-      "relatedSpdxElement": "SPDXRef-Package-8e3254f5f0b57f28"
+      "relatedSpdxElement": "SPDXRef-Package-177506a958d9582d"
     },
     {
       "spdxElementId": "SPDXRef-Package-33cdb6733f581f32",
@@ -10805,7 +10809,7 @@
     {
       "spdxElementId": "SPDXRef-Package-3e54aeb1e745a025",
       "relationshipType": "DEPENDS_ON",
-      "relatedSpdxElement": "SPDXRef-Package-82a86616e50ded79"
+      "relatedSpdxElement": "SPDXRef-Package-302f8da5f167ba57"
     },
     {
       "spdxElementId": "SPDXRef-Package-3e54aeb1e745a025",
@@ -10835,7 +10839,7 @@
     {
       "spdxElementId": "SPDXRef-Package-f4d594b4535f0fa4",
       "relationshipType": "DEPENDS_ON",
-      "relatedSpdxElement": "SPDXRef-Package-3e2c53770f706450"
+      "relatedSpdxElement": "SPDXRef-Package-9cabeb4153996a46"
     },
     {
       "spdxElementId": "SPDXRef-Package-415d3b31f709d000",
@@ -11330,7 +11334,7 @@
     {
       "spdxElementId": "SPDXRef-Package-7683462a532876db",
       "relationshipType": "DEPENDS_ON",
-      "relatedSpdxElement": "SPDXRef-Package-e571bc42a2ae2806"
+      "relatedSpdxElement": "SPDXRef-Package-515e19b8ed43a85c"
     },
     {
       "spdxElementId": "SPDXRef-Package-7683462a532876db",
@@ -11648,42 +11652,42 @@
       "relatedSpdxElement": "SPDXRef-Package-ac1d8053759f4403"
     },
     {
-      "spdxElementId": "SPDXRef-Package-8e3254f5f0b57f28",
+      "spdxElementId": "SPDXRef-Package-177506a958d9582d",
       "relationshipType": "DEPENDS_ON",
       "relatedSpdxElement": "SPDXRef-Package-7129b0f4411357cf"
     },
     {
-      "spdxElementId": "SPDXRef-Package-8e3254f5f0b57f28",
+      "spdxElementId": "SPDXRef-Package-177506a958d9582d",
       "relationshipType": "DEPENDS_ON",
       "relatedSpdxElement": "SPDXRef-Package-7d81eefbb722500d"
     },
     {
-      "spdxElementId": "SPDXRef-Package-8e3254f5f0b57f28",
+      "spdxElementId": "SPDXRef-Package-177506a958d9582d",
       "relationshipType": "DEPENDS_ON",
-      "relatedSpdxElement": "SPDXRef-Package-a98f919c565eb3b0"
+      "relatedSpdxElement": "SPDXRef-Package-2cecaac0d02e7e5a"
     },
     {
-      "spdxElementId": "SPDXRef-Package-8e3254f5f0b57f28",
+      "spdxElementId": "SPDXRef-Package-177506a958d9582d",
       "relationshipType": "DEPENDS_ON",
       "relatedSpdxElement": "SPDXRef-Package-b066f6a628712391"
     },
     {
-      "spdxElementId": "SPDXRef-Package-8e3254f5f0b57f28",
+      "spdxElementId": "SPDXRef-Package-177506a958d9582d",
       "relationshipType": "DEPENDS_ON",
       "relatedSpdxElement": "SPDXRef-Package-c78c64a6fc75782d"
     },
     {
-      "spdxElementId": "SPDXRef-Package-8e3254f5f0b57f28",
+      "spdxElementId": "SPDXRef-Package-177506a958d9582d",
       "relationshipType": "DEPENDS_ON",
       "relatedSpdxElement": "SPDXRef-Package-d3e856da30b4a795"
     },
     {
-      "spdxElementId": "SPDXRef-Package-8e3254f5f0b57f28",
+      "spdxElementId": "SPDXRef-Package-177506a958d9582d",
       "relationshipType": "DEPENDS_ON",
       "relatedSpdxElement": "SPDXRef-Package-dd6223d49d4c2170"
     },
     {
-      "spdxElementId": "SPDXRef-Package-8e3254f5f0b57f28",
+      "spdxElementId": "SPDXRef-Package-177506a958d9582d",
       "relationshipType": "DEPENDS_ON",
       "relatedSpdxElement": "SPDXRef-Package-e5f02a509c431155"
     },
@@ -11773,24 +11777,24 @@
       "relatedSpdxElement": "SPDXRef-Package-ef439651e21b69e8"
     },
     {
-      "spdxElementId": "SPDXRef-Package-a98f919c565eb3b0",
+      "spdxElementId": "SPDXRef-Package-2cecaac0d02e7e5a",
       "relationshipType": "DEPENDS_ON",
-      "relatedSpdxElement": "SPDXRef-Package-201e1b3436fcb213"
+      "relatedSpdxElement": "SPDXRef-Package-ab4eef779af3cce2"
     },
     {
-      "spdxElementId": "SPDXRef-Package-a98f919c565eb3b0",
+      "spdxElementId": "SPDXRef-Package-2cecaac0d02e7e5a",
       "relationshipType": "DEPENDS_ON",
       "relatedSpdxElement": "SPDXRef-Package-3f649c36a41c36c4"
     },
     {
-      "spdxElementId": "SPDXRef-Package-a98f919c565eb3b0",
+      "spdxElementId": "SPDXRef-Package-2cecaac0d02e7e5a",
       "relationshipType": "DEPENDS_ON",
-      "relatedSpdxElement": "SPDXRef-Package-6d5ede40eaa9142c"
+      "relatedSpdxElement": "SPDXRef-Package-31923f59b6c825c5"
     },
     {
-      "spdxElementId": "SPDXRef-Package-a98f919c565eb3b0",
+      "spdxElementId": "SPDXRef-Package-2cecaac0d02e7e5a",
       "relationshipType": "DEPENDS_ON",
-      "relatedSpdxElement": "SPDXRef-Package-f7df41ceedd5fecf"
+      "relatedSpdxElement": "SPDXRef-Package-f109d74547d3d79d"
     },
     {
       "spdxElementId": "SPDXRef-Package-a9cba97b71b818fb",
@@ -12318,9 +12322,9 @@
       "relatedSpdxElement": "SPDXRef-Package-8c721e9fd842a552"
     },
     {
-      "spdxElementId": "SPDXRef-Package-e18dc8ba2437a39c",
+      "spdxElementId": "SPDXRef-Package-79ac491fb9d6a032",
       "relationshipType": "DEPENDS_ON",
-      "relatedSpdxElement": "SPDXRef-Package-2e887580fed655ab"
+      "relatedSpdxElement": "SPDXRef-Package-04ecad3899de0c7b"
     },
     {
       "spdxElementId": "SPDXRef-Package-e38521ddd1b9e6cd",
@@ -12373,7 +12377,7 @@
       "relatedSpdxElement": "SPDXRef-Package-e500ed061b70ae87"
     },
     {
-      "spdxElementId": "SPDXRef-Package-e571bc42a2ae2806",
+      "spdxElementId": "SPDXRef-Package-515e19b8ed43a85c",
       "relationshipType": "DEPENDS_ON",
       "relatedSpdxElement": "SPDXRef-Package-68c789a327224405"
     },
@@ -12455,7 +12459,7 @@
     {
       "spdxElementId": "SPDXRef-Package-e72c6806447a50b5",
       "relationshipType": "DEPENDS_ON",
-      "relatedSpdxElement": "SPDXRef-Package-8e3254f5f0b57f28"
+      "relatedSpdxElement": "SPDXRef-Package-177506a958d9582d"
     },
     {
       "spdxElementId": "SPDXRef-Package-e72c6806447a50b5",
@@ -12575,7 +12579,7 @@
     {
       "spdxElementId": "SPDXRef-Package-e9209062eb98dc73",
       "relationshipType": "DEPENDS_ON",
-      "relatedSpdxElement": "SPDXRef-Package-3e2c53770f706450"
+      "relatedSpdxElement": "SPDXRef-Package-9cabeb4153996a46"
     },
     {
       "spdxElementId": "SPDXRef-Package-e9209062eb98dc73",
@@ -12895,7 +12899,7 @@
     {
       "spdxElementId": "SPDXRef-RootPackage",
       "relationshipType": "DEPENDS_ON",
-      "relatedSpdxElement": "SPDXRef-Package-8e3254f5f0b57f28"
+      "relatedSpdxElement": "SPDXRef-Package-177506a958d9582d"
     },
     {
       "spdxElementId": "SPDXRef-RootPackage",
@@ -12930,7 +12934,7 @@
     {
       "spdxElementId": "SPDXRef-RootPackage",
       "relationshipType": "DEPENDS_ON",
-      "relatedSpdxElement": "SPDXRef-Package-e18dc8ba2437a39c"
+      "relatedSpdxElement": "SPDXRef-Package-79ac491fb9d6a032"
     },
     {
       "spdxElementId": "SPDXRef-RootPackage",

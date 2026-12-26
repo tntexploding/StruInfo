@@ -2,7 +2,7 @@
 
 - Foundation task: `M0-S-FOUNDATION-MAINT-001`
 - Dependency increments: `M1A-MD-DEP-MAINT-001`, `M1E-5B-DOCUMENT-IMPORT`, `M1I-2-RSS-ATOM`, `UI-READING-20260908` (existing parser reuse)
-- Tracked lock SHA-256: `E81F005FD813C931D466CB65A569115BAC8AE6A3F3EB42EFD8E8A9D88AD6E258`
+- Tracked lock SHA-256: `9A248CF5714D56C7372EC9A53473263DB54418A9DF7128217057D61CBFF046E8`
 - M1I-2 pre-increment lock SHA-256: `10FB9E8A9E6403A7D7F5BE445776C50F6DF748D33F85923E54CDBE9B18471C4A`
 - M1E-5B pre-increment lock SHA-256: `99F261C35311919380BF6AEF018E0B2A9D076DC7937A5EDE1E0D7F26F56192A0`
 - Foundation pre-M1A lock SHA-256: `A783E1C5B2DADD8B653D8E16446847530473D5569BB08830D7FC03D79400880B`
@@ -98,7 +98,7 @@ attested source release, or canonical SPDX text. The complete decisions are in
 | `cookie-signature@1.2.2` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/cookie-signature@1.2.2/LICENSE` |
 | `cookie@0.7.2` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/cookie@0.7.2/LICENSE` |
 | `cors@2.8.6` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/cors@2.8.6/LICENSE` |
-| `cron-parser@5.7.0` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/cron-parser@5.7.0/LICENSE` |
+| `cron-parser@5.10.1` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/cron-parser@5.10.1/LICENSE` |
 | `cross-spawn@7.1.1` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/cross-spawn@7.1.1/LICENSE` |
 | `debug@4.4.3` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/debug@4.4.3/LICENSE` |
 | `decode-named-character-reference@1.3.0` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/decode-named-character-reference@1.3.0/license` |
@@ -111,7 +111,7 @@ attested source release, or canonical SPDX text. The complete decisions are in
 | `dunder-proto@1.0.1` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/dunder-proto@1.0.1/LICENSE` |
 | `ee-first@1.1.1` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/ee-first@1.1.1/LICENSE` |
 | `encodeurl@2.0.0` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/encodeurl@2.0.0/LICENSE` |
-| `entities@8.0.0` | transitive | `BSD-2-Clause` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/entities@8.0.0/LICENSE` |
+| `entities@9.0.0` | transitive | `BSD-2-Clause` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/entities@9.0.0/LICENSE` |
 | `es-define-property@1.0.1` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/es-define-property@1.0.1/LICENSE` |
 | `es-errors@1.3.0` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/es-errors@1.3.0/LICENSE` |
 | `es-module-lexer@2.3.1` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/es-module-lexer@2.3.1/LICENSE` |
@@ -226,7 +226,7 @@ attested source release, or canonical SPDX text. The complete decisions are in
 | `optionator@0.9.4` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/optionator@0.9.4/LICENSE` |
 | `p-limit@3.1.0` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/p-limit@3.1.0/license` |
 | `p-locate@5.0.0` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/p-locate@5.0.0/license` |
-| `parse5@8.0.1` | runtime | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/parse5@8.0.1/LICENSE` |
+| `parse5@8.1.1` | runtime | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/parse5@8.1.1/LICENSE` |
 | `parseurl@1.3.3` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/parseurl@1.3.3/LICENSE` |
 | `path-exists@4.0.0` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/path-exists@4.0.0/license` |
 | `path-expression-matcher@1.6.2` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/path-expression-matcher@1.6.2/LICENSE` |
@@ -262,7 +262,7 @@ attested source release, or canonical SPDX text. The complete decisions are in
 | `router@2.2.0` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/router@2.2.0/LICENSE` |
 | `rxjs@7.8.2` | runtime | `Apache-2.0` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/rxjs@7.8.2/LICENSE.txt` |
 | `safer-buffer@2.1.2` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/safer-buffer@2.1.2/LICENSE` |
-| `semver@7.8.5` | transitive | `ISC` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/semver@7.8.5/LICENSE` |
+| `semver@7.8.6` | transitive | `ISC` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/semver@7.8.6/LICENSE` |
 | `send@1.2.1` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/send@1.2.1/LICENSE` |
 | `serialize-error@13.0.1` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/serialize-error@13.0.1/license` |
 | `serve-static@2.2.1` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/serve-static@2.2.1/LICENSE` |
@@ -313,9 +313,9 @@ attested source release, or canonical SPDX text. The complete decisions are in
 | `xtend@4.0.2` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/xtend@4.0.2/LICENSE` |
 | `yocto-queue@0.1.0` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/yocto-queue@0.1.0/license` |
 | `@modelcontextprotocol/sdk@1.32.0` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/modelcontextprotocol__sdk@1.32.0/LICENSE` |
-| `@oxc-project/types@0.155.0` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/oxc-project__types@0.155.0/LICENSE` |
-| `@rolldown/binding-linux-x64-gnu@1.2.15` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/rolldown@1.2.15/LICENSE`, `docs/dependencies/licenses/npm/rolldown@1.2.15/THIRD-PARTY-LICENSE` |
-| `@rolldown/binding-win32-x64-msvc@1.2.15` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/rolldown@1.2.15/LICENSE`, `docs/dependencies/licenses/npm/rolldown@1.2.15/THIRD-PARTY-LICENSE` |
+| `@oxc-project/types@0.156.0` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/oxc-project__types@0.156.0/LICENSE` |
+| `@rolldown/binding-linux-x64-gnu@1.2.19` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/rolldown@1.2.19/LICENSE`, `docs/dependencies/licenses/npm/rolldown@1.2.19/THIRD-PARTY-LICENSE` |
+| `@rolldown/binding-win32-x64-msvc@1.2.19` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/rolldown@1.2.19/LICENSE`, `docs/dependencies/licenses/npm/rolldown@1.2.19/THIRD-PARTY-LICENSE` |
 | `@vitest/expect@4.1.12` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/vitest__expect@4.1.12/LICENSE` |
 | `@vitest/mocker@4.1.12` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/vitest__mocker@4.1.12/LICENSE` |
 | `@vitest/pretty-format@4.1.12` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/vitest__pretty-format@4.1.12/LICENSE` |
@@ -326,12 +326,12 @@ attested source release, or canonical SPDX text. The complete decisions are in
 | `body-parser@2.4.0` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/body-parser@2.4.0/LICENSE` |
 | `content-type@2.1.0` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/content-type@2.1.0/LICENSE` |
 | `fast-uri@3.1.9` | transitive | `BSD-3-Clause` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/fast-uri@3.1.9/LICENSE` |
-| `hono@4.13.16` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/hono@4.13.16/LICENSE` |
+| `hono@4.13.26` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/hono@4.13.26/LICENSE` |
 | `ip-address@10.7.4` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/ip-address@10.7.4/LICENSE` |
 | `multer@2.5.0` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/multer@2.5.0/LICENSE` |
 | `qs@6.16.1` | transitive | `BSD-3-Clause` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/qs@6.16.1/LICENSE.md` |
-| `rolldown@1.2.15` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/rolldown@1.2.15/LICENSE`, `docs/dependencies/licenses/npm/rolldown@1.2.15/THIRD-PARTY-LICENSE` |
-| `vite@8.2.4` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/vite@8.2.4/LICENSE.md` |
+| `rolldown@1.2.19` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/rolldown@1.2.19/LICENSE`, `docs/dependencies/licenses/npm/rolldown@1.2.19/THIRD-PARTY-LICENSE` |
+| `vite@8.2.6` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/vite@8.2.6/LICENSE.md` |
 | `vitest@4.1.12` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/vitest@4.1.12/LICENSE.md` |
 | `zod@4.6.6` | transitive | `MIT` | ROUTINE_REVIEW | `docs/dependencies/licenses/npm/zod@4.6.6/LICENSE` |
 
@@ -340,8 +340,8 @@ attested source release, or canonical SPDX text. The complete decisions are in
 - `@esbuild/linux-x64@0.28.1`: ROUTINE_REVIEW; expression=`MIT`; source reconciliation=true.
 - `@esbuild/win32-x64@0.28.1`: ROUTINE_REVIEW; expression=`MIT`; source reconciliation=true.
 - `@humanfs/types@0.15.0`: ROUTINE_REVIEW; expression=`Apache-2.0`; source reconciliation=true.
-- `@rolldown/binding-linux-x64-gnu@1.2.15`: ROUTINE_REVIEW; expression=`MIT`; source reconciliation=true.
-- `@rolldown/binding-win32-x64-msvc@1.2.15`: ROUTINE_REVIEW; expression=`MIT`; source reconciliation=true.
+- `@rolldown/binding-linux-x64-gnu@1.2.19`: ROUTINE_REVIEW; expression=`MIT`; source reconciliation=true.
+- `@rolldown/binding-win32-x64-msvc@1.2.19`: ROUTINE_REVIEW; expression=`MIT`; source reconciliation=true.
 - `@tokenizer/token@0.3.0`: ROUTINE_REVIEW; expression=`MIT`; source reconciliation=true.
 - `busboy@1.6.0`: CONDITIONAL_REVIEW; expression=`(MIT)`; source reconciliation=true.
 - `caniuse-lite@1.0.30001809`: CONDITIONAL_REVIEW; expression=`CC-BY-4.0`; source reconciliation=false.
@@ -434,7 +434,7 @@ record in the tracked actions SPDX document.
 | `ms@2.1.3` | `MIT` | `F6616E15E530ED552F9DAA2D3CE71963947C6BC7C98C9B64FD3E673FD02622C6` | `tracked legal/reconciliation route` |
 | `path-expression-matcher@1.5.0` | `MIT` | `1351FF7F33DAE4660827CF6FB74C109F0840DAEA989FAA2C991CD85BC3E9B173` | `tracked legal/reconciliation route` |
 | `semver@7.8.4` | `ISC` | `700E9AFEBC59F214DC2D833D159ACD050712800E7868AD50B5412994B7731C12` | `tracked legal/reconciliation route` |
-| `semver@7.8.5` | `ISC` | `D85045D4300D7D57C891336B95DF532E73F34C22FFCD222452B6D08B9D127D5D` | `tracked legal/reconciliation route` |
+| `semver@7.8.6` | `ISC` | `D85045D4300D7D57C891336B95DF532E73F34C22FFCD222452B6D08B9D127D5D` | `tracked legal/reconciliation route` |
 | `strnum@2.2.3` | `MIT` | `F21E40E405870567DA029D909533A9B3444CCFD515877F84D23C0716DA33FCE8` | `tracked legal/reconciliation route` |
 | `tslib@2.8.1` | `0BSD` | `66F635D5EEABAE44807534976913A102CF615B9A045368359C9F79AE6EE2119E` | `tracked legal/reconciliation route` |
 | `tunnel@0.0.6` | `MIT` | `24F765728141836F8C34F32997F0B3CF3CBAB6CF382BB46501ADC68355BA7D4D` | `tracked legal/reconciliation route` |

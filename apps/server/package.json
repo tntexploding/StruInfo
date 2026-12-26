@@ -21,7 +21,7 @@
     "drizzle-orm": "0.45.2",
     "fast-xml-parser": "5.12.1",
     "mdast-util-from-markdown": "2.0.3",
-    "parse5": "8.0.1",
+    "parse5": "8.1.1",
     "pdfjs-dist": "6.2.108",
     "pg": "8.22.0",
     "pg-boss": "12.26.3",
