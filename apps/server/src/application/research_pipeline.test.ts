@@ -1,6 +1,8 @@
 import {describe, it, expect, vi} from 'vitest';
 import {ResearchService, researchSettingsId} from './research_service.js';
+import {OperationError} from './operation_error.js';
 import {ReportPipeline} from './report_pipeline.js';
+import {ReportCommands} from './report_commands.js';
 import {ReportService} from './report_service.js';
 import {ExecutionAuthority} from './execution_authority.js';
 import {AiWorkQueue} from './ai_work_queue.js';
@@ -9,6 +11,7 @@ import {
   researchRecordValueSchema,
   scheduleSchema,
   type ResearchRepository,
+  type NoticeRow,
   type ResearchRecord,
   type WebSearchProvider,
 } from './research_contract.js';
@@ -35,6 +38,56 @@ const id = (n: number) =>
   '00000000-0000-4000-8000-' + String(n).padStart(12, '0');
 const owner = ExecutionAuthority.owner(id(1));
 class MemoryResearch implements ResearchRepository {
+  reports = new Map<string, ReportRecord>();
+  async hasPublication(reportId: string) {
+    return (await this.list('notice')).some(
+      (n) => n.value.kind === 'notice' && n.value.reportId === reportId,
+    );
+  }
+  async noticePage(
+    q: Parameters<ResearchRepository['noticePage']>[0],
+    now: string,
+  ) {
+    const rows: NoticeRow[] = [];
+    for (const n of await this.list('notice')) {
+      const v = n.value;
+      if (
+        v.kind !== 'notice' ||
+        v.visibleAt > now ||
+        (q.category && q.category !== v.category)
+      )
+        continue;
+      if (
+        q.view === 'published' &&
+        (!v.reportId ||
+          [...this.rows.values()].some(
+            (r) =>
+              r.value.kind === 'notice' &&
+              r.value.reportId === v.reportId &&
+              (r.value.reportVersion ?? 0) > (v.reportVersion ?? 0),
+          ))
+      )
+        continue;
+      if (q.unreadOnly && v.read) continue;
+      if (
+        q.after &&
+        (v.visibleAt > q.after.at ||
+          (v.visibleAt === q.after.at && n.id >= q.after.id))
+      )
+        continue;
+      rows.push({
+        notice: {...n, value: v},
+        ...(v.reportId ? {report: required(this.reports.get(v.reportId))} : {}),
+      });
+    }
+    return rows
+      .sort(
+        (a, b) =>
+          b.notice.value.visibleAt.localeCompare(a.notice.value.visibleAt) ||
+          b.notice.id.localeCompare(a.notice.id),
+      )
+      .slice(0, q.limit);
+  }
   rows = new Map<string, ResearchRecord>();
   tail: Promise<unknown> = Promise.resolve();
   read(id: string) {
@@ -77,7 +130,11 @@ const webRow = {
   contentKind: 'body' as const,
   retrievedAt: '2040-01-02T00:00:00.000Z',
 };
-async function searchFixture(enabled = true) {
+async function searchFixture(
+  enabled = true,
+  checkAnswerBudget?: () => Promise<void>,
+  withImmediateAnswer?: <T>(run: () => Promise<T>) => Promise<T>,
+) {
   const repository = new MemoryResearch();
   await repository.save([
     {
@@ -142,6 +199,8 @@ async function searchFixture(enabled = true) {
     answer,
     queue: new AiWorkQueue(() => Promise.resolve(2)),
     checkAllowed: gate,
+    ...(withImmediateAnswer ? {withImmediateAnswer} : {}),
+    ...(checkAnswerBudget ? {checkAnswerBudget} : {}),
     visibleEntryIds: () => Promise.resolve(visible),
     capture,
     clock: () => new Date('2040-01-02T12:00:00Z'),
@@ -149,6 +208,44 @@ async function searchFixture(enabled = true) {
   return {service, repository, web, gate, capture, local, answer, visible};
 }
 describe('P6 DeepSeek public research', () => {
+  it('allows only explicit owner questions to opt in, without waiving spending checks', async () => {
+    const immediate = vi.fn();
+    const budget = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    const f = await searchFixture(true, budget, (run) => {
+      immediate();
+      return run();
+    });
+    const request = {
+      requestKey: 'ask-now',
+      question: 'memory',
+      mode: 'mixed',
+      query: {},
+      ignorePriceWindow: true,
+    };
+    const agent = ExecutionAuthority.agent(id(1), 'reader', [
+      'entries.search',
+      'models.use',
+    ]);
+    await expect(f.service.answer(agent, request)).rejects.toMatchObject({
+      name: 'ZodError',
+    });
+    expect(immediate).not.toHaveBeenCalled();
+    await f.service.answer(owner, request);
+    expect(immediate).toHaveBeenCalledOnce();
+    expect(f.web.search).toHaveBeenCalledOnce();
+    expect(f.answer.synthesize).toHaveBeenCalledOnce();
+    await expect(
+      f.service.answer(owner, {...request, ignorePriceWindow: false}),
+    ).rejects.toMatchObject({code: 'idempotency_conflict'});
+    budget.mockRejectedValueOnce(
+      new OperationError('rejected', 'answer_budget_insufficient'),
+    );
+    await expect(
+      f.service.answer(owner, {...request, requestKey: 'empty'}),
+    ).rejects.toMatchObject({code: 'answer_budget_insufficient'});
+    expect(f.web.search).toHaveBeenCalledOnce();
+    expect(f.answer.synthesize).toHaveBeenCalledOnce();
+  });
   it('rechecks cached answers and in-flight model results against public visibility', async () => {
     const f = await searchFixture();
     const request = {
@@ -240,6 +337,29 @@ describe('P6 DeepSeek public research', () => {
     ).rejects.toThrow('paused');
     expect(await f.repository.list('charge')).toEqual([]);
     expect(f.web.search).not.toHaveBeenCalled();
+  });
+  it('checks spending before web and local retrieval, then accepts a fresh question', async () => {
+    const gate = vi
+      .fn<() => Promise<void>>()
+      .mockRejectedValueOnce(
+        new OperationError('rejected', 'answer_budget_required'),
+      )
+      .mockResolvedValue(undefined);
+    const f = await searchFixture(true, gate);
+    const request = {
+      requestKey: 'first',
+      question: 'memory',
+      mode: 'mixed',
+      query: {},
+    };
+    await expect(f.service.answer(owner, request)).rejects.toMatchObject({
+      code: 'answer_budget_required',
+    });
+    expect(f.web.search).not.toHaveBeenCalled();
+    expect(f.local.retrieve).not.toHaveBeenCalled();
+    expect(await f.repository.list('charge')).toEqual([]);
+    await f.service.answer(owner, {...request, requestKey: 'second'});
+    expect(f.answer.synthesize).toHaveBeenCalledTimes(1);
   });
   it('uses the current public question when no override is supplied, and checks availability first', async () => {
     const f = await searchFixture();
@@ -359,7 +479,7 @@ describe('P6 DeepSeek public research', () => {
 
 function reportFixture() {
   const repository = new MemoryResearch(),
-    reports = new Map<string, ReportRecord>();
+    reports = repository.reports;
   let now = new Date('2040-01-02T00:00:00Z');
   const entry: CurrentInformationEntry = {
     workspaceId: id(1),
@@ -574,6 +694,26 @@ describe('P6 schedules and independent publication', () => {
     await f.pipeline.publish(owner, r.reportId, r.version);
     expect(await f.repository.list('notice')).toHaveLength(1);
   });
+  it('allows an AI schedule with a report allowance and no import batch', async () => {
+    const f = reportFixture();
+    const s = schedule();
+    s.request.composition = 'ai';
+    const pipeline = new ReportPipeline({
+      ...f.deps,
+      budgetStatus: () =>
+        Promise.resolve({
+          batchId: 'report',
+          paused: false,
+          remainingCny: 1,
+        }),
+    });
+    await pipeline.execute(owner, 'report_schedule_save', {
+      id: id(21),
+      expectedVersion: 0,
+      schedule: s,
+    });
+    expect(await f.repository.list('schedule')).toHaveLength(1);
+  });
   it('skips missed windows when requested and never grants an unbudgeted AI schedule', async () => {
     const f = reportFixture();
     await f.pipeline.execute(owner, 'report_schedule_save', {
@@ -596,6 +736,116 @@ describe('P6 schedules and independent publication', () => {
         schedule: s,
       }),
     ).rejects.toMatchObject({code: 'report_budget_required'});
+  });
+  it('keeps the publication separate from edits and resolves earlier notices after a correction', async () => {
+    const f = reportFixture();
+    const commands = new ReportCommands(owner, f.service, f.pipeline);
+    const {report: r} = await f.service.create(owner, 'edition', {
+      ...schedule().request,
+      date: '2040-01-02',
+    });
+    const first = required(
+      await f.pipeline.publish(owner, r.reportId, r.version),
+    );
+    const ref = {reportId: r.reportId, publishedVersion: r.version};
+    const old = await f.service.export(owner, r.reportId);
+    const {report: edit} = await f.service.edit(owner, r.reportId, r.version, {
+      title: 'Private draft edits',
+      reviewed: true,
+      items: [
+        {
+          included: true,
+          story: {
+            title: 'Revised section',
+            points: [{text: 'Draft changes', sources: [1]}],
+          },
+        },
+      ],
+    });
+    expect(
+      await commands.execute('reports_list', {view: 'published'}),
+    ).toMatchObject({reports: [{...ref, title: r.state.title}]});
+    expect(await commands.execute('report_read', ref)).toMatchObject({
+      report: {
+        ...ref,
+        state: {
+          title: r.state.title,
+          items: [{edited: r.state.items[0]?.draft}],
+        },
+      },
+    });
+    expect(await commands.execute('report_export', ref)).toMatchObject({
+      markdown: old.markdown,
+    });
+    await expect(
+      commands.execute('report_read', {...ref, publishedVersion: edit.version}),
+    ).rejects.toMatchObject({code: 'notice_missing'});
+    const revised = required(
+      await f.pipeline.publish(owner, r.reportId, edit.version),
+    );
+    await f.pipeline.execute(owner, 'notice_read', {
+      id: revised.id,
+      expectedVersion: revised.version,
+    });
+    expect(
+      (await f.pipeline.publications(owner, {unreadOnly: true})).reports,
+    ).toHaveLength(0);
+    expect((await f.pipeline.publications(owner, {})).reports).toMatchObject([
+      {correction: true, title: edit.state.title},
+    ]);
+    if (first.value.kind !== 'notice') throw new Error('expected publication');
+    delete first.value.stories;
+    f.repository.rows.set(first.id, first);
+    const legacy = await commands.execute('report_read', ref);
+    expect(legacy).toMatchObject({
+      report: {state: {markdown: old.markdown, items: []}},
+    });
+    expect(JSON.stringify(legacy)).not.toContain('Draft changes');
+    expect(await commands.execute('report_export', ref)).toMatchObject({
+      markdown: old.markdown,
+    });
+    const entry = required(f.entries[0]);
+    f.entries[0] = {...entry, value: {...entry.value, isPrivate: true}};
+    expect((await f.pipeline.publications(owner, {})).reports).toEqual([]);
+    for (const operation of ['report_read', 'report_export'])
+      await expect(commands.execute(operation, ref)).rejects.toMatchObject({
+        code: 'report_sources_unavailable',
+      });
+  });
+  it('continues past 100 notices at one timestamp without counting hidden records or moving read notices', async () => {
+    const f = reportFixture();
+    const now = '2040-01-02T00:00:00.000Z';
+    await f.repository.save(
+      Array.from({length: 103}, (_, i) => ({
+        id: id(100 + i),
+        expectedVersion: 0,
+        value: {
+          kind: 'notice',
+          category: 'content',
+          title: String(i),
+          entryIds: [i === 102 ? id(7) : id(2)],
+          eventKey: 'event',
+          fingerprint: 'test',
+          correction: false,
+          urgent: false,
+          read: false,
+          visibleAt: now,
+          createdAt: now,
+        },
+      })),
+    );
+    const page = await f.pipeline.status(owner);
+    expect(page.notices).toHaveLength(100);
+    expect(page.notices[0]?.id).toBe(id(201));
+    await f.pipeline.execute(owner, 'notice_read', {
+      id: id(102),
+      expectedVersion: 1,
+    });
+    const last = await f.pipeline.status(owner, {
+      after: page.nextCursor ?? undefined,
+    });
+    expect(last.notices.map((n) => n.id)).toEqual([id(101), id(100)]);
+    expect(last.nextCursor).toBeNull();
   });
   it('freezes published Markdown and hides it after a source becomes private', async () => {
     const f = reportFixture();

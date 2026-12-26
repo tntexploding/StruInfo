@@ -16,6 +16,8 @@ import {
   type IngestionStatusQuery,
 } from '../../../application/ingestion_contract.js';
 import type {ValidatedCaptureEvidence} from '../../../modules/evidence/index.js';
+import type {BlobStore} from '../../../storage/blob_store.js';
+import {recordNewsNotice} from './postgres_research_repository.js';
 import {OperationError} from '../../../application/operation_error.js';
 import type {
   PostgresPoolBoundary,
@@ -24,16 +26,32 @@ import type {
 import {deriveWorkspaceWriteLockKey} from './workspace_write_lock.js';
 import {PostgresAgentTaskRepository} from './postgres_agent_task_repository.js';
 
+// Preserve scheduler ownership during waits. Only project the task status for display.
+const displayedStatus = `CASE WHEN i.status='running' THEN
+  CASE t.state_text::jsonb->>'status'
+    WHEN 'paused' THEN 'paused' WHEN 'queued' THEN 'pending'
+    WHEN 'failed' THEN 'attention' WHEN 'succeeded' THEN 'completed'
+    WHEN 'cancelled' THEN 'taken_over' ELSE i.status END
+  ELSE i.status END`;
 export async function recordIngestionCapture(
   client: PostgresClientBoundary,
   capture: ValidatedCaptureEvidence,
   origin: IngestionOrigin,
-  options: {reviewOnly?: boolean; reception?: Reception} = {},
+  options: {
+    reviewOnly?: boolean;
+    reception?: Reception;
+    newsBlobs?: Pick<BlobStore, 'read'>;
+  } = {},
 ) {
   if (capture.resource.isPrivate) return;
+  const liveNews =
+    !options.reviewOnly &&
+    origin.kind === 'subscription' &&
+    options.reception?.channel === 'live' &&
+    options.reception.strategy?.contentMode === 'news';
   // Persist the inbox choice in the same transaction as the new source evidence,
   // including when model automation is disabled. Duplicate captures never reset it.
-  await client.query(
+  const inserted = await client.query(
     'INSERT INTO struinfo.processing_document_intake (workspace_id,snapshot_id,state_text) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING',
     [
       capture.workspaceId,
@@ -43,15 +61,23 @@ export async function recordIngestionCapture(
           channel: origin.kind === 'upload' ? 'manual' : 'live',
         },
         captureOrigin: origin,
-        receipt: 'pending',
-        decision: 'pending',
+        receipt: liveNews ? 'accepted' : 'pending',
+        decision: liveNews ? 'admitted' : 'pending',
         origin: 'system',
         reason: '',
         preparation: 'received',
       }),
     ],
   );
-  if (options.reviewOnly) return;
+  if (liveNews && inserted.rowCount === 1 && options.newsBlobs) {
+    await recordNewsNotice(
+      client,
+      capture,
+      options.newsBlobs,
+      options.reception?.title,
+    );
+  }
+  if (options.reviewOnly || liveNews) return;
   const result = await client.query(
     'SELECT current_version,settings_text,authorized_by_kind,authorized_by_id FROM struinfo.processing_ingestion_policy WHERE workspace_id=$1',
     [capture.workspaceId],
@@ -95,6 +121,12 @@ export class PostgresIngestionRepository implements IngestionRepository {
       JOIN struinfo.snapshot s USING(workspace_id,snapshot_id)
       JOIN struinfo.resource r USING(workspace_id,resource_id)
       WHERE d.workspace_id=$1 AND NOT r.is_private AND d.state_text::jsonb->>'receipt'='pending'
+        AND NOT d.state_text::jsonb ? 'mergedInto'
+        AND NOT EXISTS (
+          SELECT 1 FROM jsonb_array_elements_text(coalesce(d.state_text::jsonb->'previousPreparedSnapshotIds','[]') || coalesce(d.state_text::jsonb->'preparedSnapshotId','[]')) AS linked(id)
+          LEFT JOIN struinfo.snapshot ls ON ls.workspace_id=d.workspace_id AND ls.snapshot_id=linked.id::uuid
+          LEFT JOIN struinfo.resource lr USING(workspace_id,resource_id) WHERE lr.is_private IS DISTINCT FROM false
+        )
       GROUP BY source_id`,
       [this.workspaceId],
     );
@@ -122,6 +154,7 @@ export class PostgresIngestionRepository implements IngestionRepository {
       JOIN struinfo.snapshot s USING(workspace_id,snapshot_id)
       JOIN struinfo.resource r USING(workspace_id,resource_id)
       WHERE d.workspace_id=$1 AND NOT r.is_private AND d.state_text::jsonb->'captureOrigin'->>'kind'='subscription'
+        AND NOT d.state_text::jsonb ? 'mergedInto'
         AND ((d.state_text::jsonb->>'receiptOrigin'='manual' AND d.state_text::jsonb->>'receipt' IN ('accepted','rejected'))
           OR (d.state_text::jsonb->>'origin'='manual' AND d.state_text::jsonb->>'decision' IN ('admitted','blocked'))
           OR (d.state_text::jsonb ? 'assessment' AND d.state_text::jsonb->>'decision' IN ('admitted','held','blocked')))
@@ -157,7 +190,7 @@ export class PostgresIngestionRepository implements IngestionRepository {
   }
   public async summary() {
     const result = await this.pool.query(
-      "SELECT i.status, count(*) AS count, count(*) FILTER (WHERE i.admitted_at >= date_trunc('day', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS today, COALESCE(sum((t.state_text::jsonb->>'calls')::integer),0) AS attempts FROM struinfo.processing_ingestion_item i LEFT JOIN struinfo.processing_agent_task t USING(workspace_id,task_id) WHERE i.workspace_id=$1 GROUP BY i.status",
+      `SELECT ${displayedStatus} AS status, count(*) AS count, count(*) FILTER (WHERE i.admitted_at >= date_trunc('day', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS today, COALESCE(sum((t.state_text::jsonb->>'calls')::integer),0) AS attempts FROM struinfo.processing_ingestion_item i LEFT JOIN struinfo.processing_agent_task t USING(workspace_id,task_id) WHERE i.workspace_id=$1 GROUP BY 1`,
       [this.workspaceId],
     );
     return {
@@ -228,15 +261,15 @@ export class PostgresIngestionRepository implements IngestionRepository {
     status?: IngestionStatus,
   ) {
     const result = await this.pool.query(
-      `SELECT i.*, (SELECT d.state_text::jsonb->'reception' FROM struinfo.processing_document_intake d WHERE d.workspace_id=i.workspace_id AND d.snapshot_id=i.snapshot_id) AS reception, (SELECT r.source_key FROM struinfo.snapshot s JOIN struinfo.resource r USING(workspace_id,resource_id) WHERE s.workspace_id=i.workspace_id AND s.snapshot_id=i.snapshot_id) AS source_label FROM struinfo.processing_ingestion_item i WHERE workspace_id=$1
-      AND ($2::boolean = false OR status IN ('pending','running'))
+      `SELECT i.*, ${activeOnly ? 'i.status' : displayedStatus} AS display_status, (SELECT d.state_text::jsonb->'reception' FROM struinfo.processing_document_intake d WHERE d.workspace_id=i.workspace_id AND d.snapshot_id=i.snapshot_id) AS reception, (SELECT r.source_key FROM struinfo.snapshot s JOIN struinfo.resource r USING(workspace_id,resource_id) WHERE s.workspace_id=i.workspace_id AND s.snapshot_id=i.snapshot_id) AS source_label FROM struinfo.processing_ingestion_item i LEFT JOIN struinfo.processing_agent_task t USING(workspace_id,task_id) WHERE i.workspace_id=$1
+      AND ($2::boolean = false OR i.status IN ('pending','running'))
       AND ($2::boolean = false OR i.task_id IS NOT NULL OR NOT EXISTS (
         SELECT 1 FROM struinfo.processing_document_intake d WHERE d.workspace_id=i.workspace_id AND d.snapshot_id=i.snapshot_id
         AND (d.state_text::jsonb->>'receipt' = 'rejected'
           OR d.state_text::jsonb->>'deferProcessing' = 'true')))
-      AND ($4::timestamptz IS NULL OR (created_at,snapshot_id) < ($4::timestamptz,$5::uuid))
-      AND ($6::text IS NULL OR status=$6)
-      ORDER BY created_at ${activeOnly ? 'ASC' : 'DESC'},snapshot_id ${activeOnly ? 'ASC' : 'DESC'} LIMIT $3`,
+      AND ($4::timestamptz IS NULL OR (i.created_at,i.snapshot_id) < ($4::timestamptz,$5::uuid))
+      AND ($6::text IS NULL OR ${activeOnly ? 'i.status' : displayedStatus}=$6)
+      ORDER BY i.created_at ${activeOnly ? 'ASC' : 'DESC'},i.snapshot_id ${activeOnly ? 'ASC' : 'DESC'} LIMIT $3`,
       [
         this.workspaceId,
         activeOnly,
@@ -246,7 +279,9 @@ export class PostgresIngestionRepository implements IngestionRepository {
         status ?? null,
       ],
     );
-    return result.rows.map(decodeItem);
+    return result.rows.map((row) =>
+      decodeItem({...row, status: row.display_status ?? row.status}),
+    );
   }
   public async update(
     snapshotId: string,

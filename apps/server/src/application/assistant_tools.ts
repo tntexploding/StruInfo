@@ -72,8 +72,9 @@ const readNames = new Set([
   'document_queue_status',
 ]);
 const descriptions: Record<string, string> = {
-  news_list:
-    '查询已审核快讯，支持标题、来源和日期筛选。快讯不生成文章条目、标签和主题。',
+  news_list: '按标题、来源和日期查询快讯。快讯收到后直接展示。',
+  news_to_article:
+    '将一条公开快讯作为文章导入，保留原快讯。重复转入返回已有文章。',
   entries_search:
     '搜索已确认条目：标题、正文、标签、来源、类型、日期。返回条目编号及文档编号。',
   documents_list:
@@ -97,7 +98,8 @@ const descriptions: Record<string, string> = {
     '创建报告。先 report_preview 确认范围，再 report_generate 启动生成。',
   report_generate:
     '生成已有报告，返回持久化报告任务；通过 report_read 继续查看。',
-  report_export: '导出已生成报告的 Markdown 内容。',
+  report_export:
+    '导出报告 Markdown。导出发布版时传入目录中的 publishedVersion。',
   split_recipe_save: '保存来源的拆分方案。保留基础模板与来源特化版本。',
   entry_annotations_save:
     '修改结构化标注，保留当前条目版本、词表版本和原文证据。',
@@ -142,8 +144,10 @@ const descriptions: Record<string, string> = {
   report_pipeline_status: '读取报告计划、执行记录和通知。',
   web_capture: '将选定联网结果存入待审核。',
   report_preview: '预览报告的候选内容。',
-  reports_list: '读取报告及生成队列。',
-  report_read: '读取报告内容和生成状态。',
+  reports_list:
+    '按 text、kind、month 查询报告。view 为 published 时只查已发布版，支持 unreadOnly。用 nextCursor 传给 after 翻页。',
+  report_read:
+    '读取报告内容和状态。查看发布版时传入目录中的 publishedVersion。',
   report_cancel: '取消报告生成任务。',
   report_edit: '修改已有报告。',
   report_publish: '发布报告到站内消息。',

@@ -9,6 +9,7 @@ import {
   type PublicationInput,
 } from '../evidence/index.js';
 import type {BlobStore} from '../../storage/blob_store.js';
+import type {Reception} from './source_receiving.js';
 
 const CANONICAL_UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
@@ -25,6 +26,7 @@ export const MAX_SOURCE_CONNECTOR_RAW_BYTES = 8 * 1024 * 1024;
 
 export type SourceConnectorErrorCode =
   | 'connector_duplicate'
+  | 'connector_human_verification'
   | 'connector_not_available'
   | 'connector_result_invalid'
   | 'connector_too_large'
@@ -49,6 +51,7 @@ export interface SourceConnectorReadRequest {
   readonly subscriptionId: string;
   readonly configuration: unknown;
   readonly previousCursor?: string;
+  readonly liveNews?: boolean;
 }
 
 export type SourceConnectorOrigin = 'builtin' | 'plugin';
@@ -199,15 +202,19 @@ function decodeConnectorDescriptor(
 }
 
 export interface SourceConnectorImportDependencies {
-  readonly latestHistorySnapshot?: (
+  readonly latestSourceSnapshot?: (
     sourceId: string,
     uri: string,
-  ) => Promise<string | undefined>;
+    gitDirectory?: boolean,
+  ) => Promise<
+    {snapshotId: string; revisionOf?: Reception['revisionOf']} | undefined
+  >;
   readonly evidenceRead?: EvidenceReadRepositoryPort;
   readonly blobStore: BlobStore;
   readonly evidenceRepository: EvidenceRepositoryPort;
   readonly evidenceForDocument?: (
     document: SourceConnectorDocument,
+    revisionOf?: Reception['revisionOf'],
   ) => EvidenceRepositoryPort;
   readonly importEvidence?: typeof importMarkdownEvidence;
 }
@@ -216,6 +223,7 @@ export interface SourceConnectorImportInput {
   readonly workspaceId: string;
   readonly subscriptionId: string;
   readonly connectorId: string;
+  readonly liveNews?: boolean;
   readonly sourceAlias: string;
   readonly isPrivate: boolean;
   readonly capturedAt: string;
@@ -243,33 +251,56 @@ export type SourceConnectorImportResult =
         | 'connector_result_invalid';
     }>;
 
-// RSS wraps its body in a title and a source link. An archived page can also
-// contain a repeated heading, a publication date and a trailing navigation link.
-function containsFeedBody(original: string, incoming: string) {
-  const feed = incoming.split('\n\n');
-  const title = feed.shift();
+// Compare only within one public subscription and article URL. Keep Markdown
+// structure, links, inline media and code verbatim. Never rewrite the evidence.
+export function sameArticleBody(original: string, incoming: string) {
+  if (original.trim() === incoming.trim()) return true;
+  const parts = (text: string) => {
+    const blocks = text.trim().split('\n\n');
+    const heading = blocks.shift();
+    if (!heading?.startsWith('# ')) return;
+    const feed = /^\[查看原始条目\]\(https?:\/\/[^\s]+\)$/u.test(
+      blocks.at(-1) ?? '',
+    );
+    if (feed) blocks.pop();
+    if (!feed && blocks[0] === heading) blocks.shift();
+    if (
+      !feed &&
+      /^(?:[A-Za-z]{3,9} \d{1,2}, \d{4}|\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?)$/u.test(
+        blocks[0] ?? '',
+      )
+    )
+      blocks.shift();
+    if (
+      blocks.length > 1 &&
+      /^!\[[^\]\n]*\]\(https?:\/\/[^\s]+\)$/u.test(blocks[0] ?? '')
+    )
+      blocks.shift();
+    return {heading: heading.toLowerCase(), blocks, feed};
+  };
+  const saved = parts(original);
+  const next = parts(incoming);
+  if (!saved || !next) return false;
   if (
-    !title?.startsWith('# ') ||
-    !feed.pop()?.startsWith('[查看原始条目](') ||
-    !feed.length
-  )
-    return false;
-  const page = original.trim().split('\n\n');
-  if (page.shift() !== title) return false;
-  if (page[0] === title) page.shift();
-  if (
-    /^(?:[A-Za-z]{3,9} \d{1,2}, \d{4}|\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?)$/u.test(
-      page[0] ?? '',
+    saved.heading !== next.heading &&
+    !(
+      next.feed &&
+      !saved.feed &&
+      saved.heading.startsWith(next.heading + ' | ')
     )
   )
-    page.shift();
+    return false;
   if (
-    page.length === feed.length + 1 &&
-    /^\[[^\]\n]+\]\([^\s]+\)$/u.test(page.at(-1) ?? '')
+    !saved.feed &&
+    next.feed &&
+    saved.blocks.length === next.blocks.length + 1 &&
+    /^\[[^\]\n]+\]\([^\s]+\)$/u.test(saved.blocks.at(-1) ?? '')
   )
-    page.pop();
+    saved.blocks.pop();
   return (
-    page.length === feed.length && page.every((p, index) => p === feed[index])
+    next.blocks.some((p) => p.trim()) &&
+    saved.blocks.length === next.blocks.length &&
+    saved.blocks.every((p, index) => p === next.blocks[index])
   );
 }
 
@@ -302,12 +333,18 @@ export async function importSourceConnectorDocuments(
     snapshotId: string;
     outcome: 'created' | 'existing';
   }[] = [];
+  const gitDirectory = input.connectorId === 'builtin.github-directory.v1';
   for (const [documentIndex, document] of input.result.documents.entries()) {
     const rawSourceBytes = document.rawSourceBytes ?? document.sourceUtf8;
     const projectionSha256 = digest(document.sourceUtf8);
     const rawSha256 = digest(rawSourceBytes);
+    // A Git file keeps its path across commits. Its pinned URI belongs to
+    // immutable evidence, so each changed revision needs its own resource.
+    const resourceKey = gitDirectory
+      ? document.canonicalUri
+      : document.externalId;
     const documentIdentity = digestText(
-      `${input.connectorId}\u0000${document.externalId}`,
+      `${input.connectorId}\u0000${resourceKey}`,
     );
     const legacyContentIdentity = digestText(
       `${rawSha256}\u0000${projectionSha256}`,
@@ -328,6 +365,7 @@ export async function importSourceConnectorDocuments(
       resourceId,
       `struinfo:source-connector-snapshot:v1:${legacyContentIdentity}`,
     );
+    let revisionOf: Reception['revisionOf'];
     let previous =
       (await dependencies.evidenceRead?.loadSnapshot(
         input.workspaceId,
@@ -341,29 +379,34 @@ export async function importSourceConnectorDocuments(
       !previous &&
       !input.isPrivate &&
       dependencies.evidenceRead &&
-      dependencies.latestHistorySnapshot &&
-      (input.connectorId === 'builtin.rss-atom.v1' ||
+      dependencies.latestSourceSnapshot &&
+      (input.liveNews ||
+        gitDirectory ||
+        input.connectorId === 'builtin.rss-atom.v1' ||
         input.connectorId === 'builtin.web.v1')
     ) {
-      const id = await dependencies.latestHistorySnapshot(
+      const last = await dependencies.latestSourceSnapshot(
         input.subscriptionId,
         document.canonicalUri,
+        gitDirectory,
       );
-      const saved = id
-        ? await dependencies.evidenceRead.loadSnapshot(input.workspaceId, id)
+      const saved = last
+        ? await dependencies.evidenceRead.loadSnapshot(
+            input.workspaceId,
+            last.snapshotId,
+          )
         : undefined;
       if (saved && !saved.isPrivate) {
-        const original = (
-          await materializeEvidenceSnapshot(saved, dependencies.blobStore)
-        ).structures[0]?.normalizedText;
-        const incoming = new TextDecoder().decode(document.sourceUtf8).trim();
-        if (
-          original &&
-          (original.trim() === incoming ||
-            (input.connectorId === 'builtin.rss-atom.v1' &&
-              containsFeedBody(original, incoming)))
-        )
-          previous = saved;
+        if (gitDirectory) {
+          if (saved.rawSha256 === rawSha256) previous = saved;
+        } else {
+          const original = (
+            await materializeEvidenceSnapshot(saved, dependencies.blobStore)
+          ).structures[0]?.normalizedText;
+          const incoming = new TextDecoder().decode(document.sourceUtf8).trim();
+          if (original && sameArticleBody(original, incoming)) previous = saved;
+        }
+        if (!previous) revisionOf = last?.revisionOf;
       }
     }
     if (previous) {
@@ -383,7 +426,7 @@ export async function importSourceConnectorDocuments(
       {
         blobStore: dependencies.blobStore,
         evidenceRepository:
-          dependencies.evidenceForDocument?.(document) ??
+          dependencies.evidenceForDocument?.(document, revisionOf) ??
           dependencies.evidenceRepository,
       },
       Object.freeze({
@@ -396,7 +439,7 @@ export async function importSourceConnectorDocuments(
           sourceKey: sourceKey(
             input.sourceAlias,
             input.subscriptionId,
-            document.externalId,
+            resourceKey,
           ),
           canonicalUri: document.canonicalUri,
           ...(input.isPrivate ? {isPrivate: true as const} : {}),

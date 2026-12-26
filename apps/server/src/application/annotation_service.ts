@@ -6,6 +6,7 @@ import {
   annotationVocabularySchema,
   structuredAnnotationsSchema,
   EMPTY_ANNOTATION_VOCABULARY,
+  withDefaultAnnotationDimensions,
   validateAnnotationEvidence,
   unifyAnnotationTerms,
 } from '../modules/entries/structured_annotations.js';
@@ -22,9 +23,18 @@ import type {ExecutionAuthority} from './execution_authority.js';
 import {OperationError} from './operation_error.js';
 
 export const annotationCommandSchemas = {
-  annotation_vocabulary: z
-    .object({view: z.literal('filters').optional()})
-    .strict(),
+  annotation_vocabulary: z.union([
+    z.object({view: z.enum(['filters', 'dimensions']).optional()}).strict(),
+    z
+      .object({
+        view: z.literal('options'),
+        dimensionId: z.string().max(160).optional(),
+        q: z.string().trim().max(120).optional(),
+        selected: z.string().max(180).optional(),
+        offset: z.number().int().min(0).default(0),
+      })
+      .strict(),
+  ]),
   entry_annotations_read: z
     .object({entryId: z.uuid(), includePrivate: z.boolean().default(false)})
     .strict(),
@@ -68,17 +78,51 @@ export class AnnotationService {
     const parsed = schema.safeParse(input);
     if (!parsed.success)
       throw new OperationError('invalid_input', 'annotation_invalid');
+    authority.require('documents.read');
+    const filter =
+      name === 'annotation_vocabulary'
+        ? annotationCommandSchemas.annotation_vocabulary.parse(input)
+        : undefined;
+    if (filter?.view === 'dimensions') {
+      const {revision, dimensions} = withDefaultAnnotationDimensions(
+        (await this.deps.preferences.load(this.deps.workspaceId))
+          .annotationVocabulary ?? EMPTY_ANNOTATION_VOCABULARY,
+      );
+      return {vocabulary: {revision, dimensions}};
+    }
     const vocabulary = await loadAnnotationVocabulary(
       this.deps.workspaceId,
       this.deps.preferences,
       this.deps.entries,
-      name === 'annotation_vocabulary' &&
-        'view' in parsed.data &&
-        parsed.data.view === 'filters'
+      filter?.view === 'filters' || filter?.view === 'options'
         ? 'filters'
         : 'dictionary',
     );
-    authority.require('documents.read');
+    if (filter?.view === 'options') {
+      const q = filter.q?.toLowerCase() ?? '';
+      const used = new Set(vocabulary.terms.map((t) => t.dimensionId));
+      const matches = vocabulary.terms.filter(
+        (t) =>
+          (!filter.dimensionId || t.dimensionId === filter.dimensionId) &&
+          (!q || t.label.toLowerCase().includes(q)),
+      );
+      const items = matches.slice(filter.offset, filter.offset + 60);
+      const selected =
+        filter.selected &&
+        vocabulary.terms.find(
+          (t) =>
+            t.id === filter.selected &&
+            (!filter.dimensionId || t.dimensionId === filter.dimensionId),
+        );
+      if (selected && !items.includes(selected)) items.unshift(selected);
+      return {
+        dimensions: vocabulary.dimensions.filter(
+          (d) => d.enabled || used.has(d.id),
+        ),
+        terms: items.map(({id, label}) => ({id, label})),
+        total: matches.length,
+      };
+    }
     if (name === 'annotation_vocabulary') return {vocabulary};
     if (name === 'annotation_vocabulary_save') {
       if (authority.identity.kind !== 'owner')

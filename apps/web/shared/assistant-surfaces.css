@@ -104,6 +104,10 @@
 .report-preview h3{font-size:20px;line-height:1.65;margin-bottom:14px;font-weight:600;text-wrap:pretty}
 .report-preview section>p{font-family:var(--serif);font-size:18px;line-height:1.95}
 .report-preview .citation-link{margin-top:12px}
+.report-contents{margin-block:16px}
+.report-contents summary{cursor:pointer;color:var(--muted)}
+.report-contents button{display:block;text-align:left;white-space:normal;margin-top:6px}
+.report-preview .report-archive-text{white-space:pre-wrap;overflow-wrap:anywhere}
 .start-state{padding:20px 2px}
 .start-state h3{font-size:20px;font-weight:500;margin:0 0 10px}
 .start-prompts{display:grid;gap:8px;margin-top:24px}

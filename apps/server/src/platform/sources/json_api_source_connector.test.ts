@@ -12,6 +12,74 @@ const SUBSCRIPTION_ID = '22222222-2222-4222-8222-222222222222';
 const ENDPOINT = 'https://api.example.invalid/entries';
 
 describe('JsonApiSourceConnector', () => {
+  it('uses a filtered news page as a checkpoint across a burst, without treating previews as full text', async () => {
+    const preview = {id: 1, title: 'Restricted', paid: 1, body: ''};
+    let page = [preview];
+    const feed = connectorWith((input) =>
+      Promise.resolve(
+        jsonResponse(
+          JSON.stringify(
+            new URL(requestUrl(input)).searchParams.has('before')
+              ? [preview]
+              : page,
+          ),
+        ),
+      ),
+    );
+    const read = (cursor?: string) =>
+      feed.read({
+        ...request(cursor, {
+          ...pollingConfiguration(),
+          paidContentPath: 'paid',
+        }),
+        liveNews: true,
+      });
+    const first = await read();
+    expect(first.status).toBe('unchanged');
+    page = [5, 4, 3, 2].map((id) => ({
+      id,
+      title: 'New',
+      paid: 0,
+      body: 'Event',
+    }));
+    const burst = await read(first.cursor);
+    expect(burst.hasMore).toBe(true);
+    const done = await read(burst.cursor);
+    expect(done.status).toBe('unchanged');
+    expect(done.hasMore).toBeUndefined();
+    page = [{...preview, paid: 0, body: 'Now available'}, ...page.slice(0, 2)];
+    const full = await read(done.cursor);
+    expect(full.status === 'changed' && full.documents).toMatchObject([
+      {externalId: '1'},
+    ]);
+  });
+  it('skips empty and paid flashes without dropping the rest of the page', async () => {
+    const rows = [
+      {id: 1, title: 'Empty', body: '<p> </p>'},
+      {id: 2, title: 'Preview', body: 'Restricted', paid: 'true'},
+      {id: 3, title: 'Only an image', body: null},
+      {id: 4, title: '', body: 'Full event'},
+    ];
+    const feed = connectorWith(() =>
+      Promise.resolve(jsonResponse(JSON.stringify(rows))),
+    );
+    const input = request(undefined, {
+      ...pollingConfiguration(),
+      canonicalUriTemplate: 'https://example.invalid/{id}',
+      paidContentPath: 'paid',
+      bodyFormat: 'html',
+    });
+    await expect(feed.read(input)).rejects.toMatchObject({
+      code: 'connector_result_invalid',
+    });
+    const first = await feed.read({...input, liveNews: true});
+    expect(first.status === 'changed' && first.documents).toMatchObject([
+      {externalId: '4'},
+    ]);
+    await expect(
+      feed.read({...input, liveNews: true, previousCursor: first.cursor}),
+    ).resolves.toMatchObject({status: 'unchanged'});
+  });
   it('resumes a burst at stable record boundaries, including arrivals while catching up', async () => {
     let latest = 3;
     let fail = false;

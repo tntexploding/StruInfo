@@ -6,9 +6,12 @@ import {
   publicSynthesisEvidence,
   providerEvidence,
 } from '../modules/entries/information_entry_query_synthesis.js';
-import type {
-  InformationEntryQuerySynthesisProviderPort,
-  InformationEntryQuerySynthesisProviderEvidence,
+import {isAiDispatchWait} from '../modules/processing/ai_price_policy.js';
+import {
+  AiQuerySynthesisProviderError,
+  InformationEntryQuerySynthesisServiceError,
+  type InformationEntryQuerySynthesisProviderPort,
+  type InformationEntryQuerySynthesisProviderEvidence,
 } from '../modules/entries/information_entry_query_synthesis_contract.js';
 import {decodeEntrySearchBody} from '../modules/entries/information_entry_search_request.js';
 import {deriveProcessingRunId} from '../modules/processing/processing_identity.js';
@@ -23,6 +26,11 @@ import {
 import type {ExecutionAuthority} from './execution_authority.js';
 import {OperationError} from './operation_error.js';
 import type {AiWorkQueue} from './ai_work_queue.js';
+
+// The database UI can opt in. Assistant and MCP tools keep the regular schema.
+const databaseAnswer = researchCommandSchemas.research_answer.extend({
+  ignorePriceWindow: z.boolean().optional(),
+});
 
 export class ResearchService {
   private readonly sessions = new Map<
@@ -51,6 +59,8 @@ export class ResearchService {
       answer?: InformationEntryQuerySynthesisProviderPort;
       queue: AiWorkQueue;
       checkAllowed: () => Promise<void>;
+      withImmediateAnswer?: <T>(run: () => Promise<T>) => Promise<T>;
+      checkAnswerBudget?: () => Promise<void>;
       visibleEntryIds: (ids: readonly string[]) => Promise<ReadonlySet<string>>;
       capture: (
         authority: ExecutionAuthority,
@@ -203,21 +213,23 @@ export class ResearchService {
       web.search(query, settings.resultLimit),
     );
     const warnings: string[] = [];
-    let fetched = 0;
     if (settings.fetchMissing) {
-      for (const [i, row] of results.entries()) {
-        if (row.contentKind === 'body') continue;
-        if (fetched >= 2) break;
-        fetched++;
-        try {
-          results[i] = {
-            ...row,
-            ...(await this.call('fetch', () => web.fetch(row.url))),
-          };
-        } catch {
-          warnings.push('部分网页正文未能获取，保留摘要。');
-        }
-      }
+      const missing = [...results.entries()]
+        .filter(([, row]) => row.contentKind !== 'body')
+        .slice(0, 2);
+      await Promise.all(
+        missing.map(async ([i, row]) => {
+          try {
+            results[i] = {
+              ...row,
+              ...(await this.call('fetch', () => web.fetch(row.url))),
+            };
+          } catch {
+            if (!warnings.length)
+              warnings.push('部分网页正文未能获取，保留摘要。');
+          }
+        }),
+      );
     }
     return {sessionId: randomUUID(), results, warnings};
   }
@@ -243,7 +255,10 @@ export class ResearchService {
   }
   async answer(a: ExecutionAuthority, input: unknown): Promise<unknown> {
     this.authorize(a, true);
-    const q = researchCommandSchemas.research_answer.parse(input);
+    const q: z.infer<typeof databaseAnswer> =
+      a.identity.kind === 'owner'
+        ? databaseAnswer.parse(input)
+        : researchCommandSchemas.research_answer.parse(input);
     const query = decodeEntrySearchBody(q.query);
     if (!query) throw new OperationError('invalid_input', 'invalid_query');
     if (query.includePrivate || query.onlyPrivate)
@@ -257,7 +272,25 @@ export class ResearchService {
         throw new OperationError('conflict', 'idempotency_conflict');
       return this.visibleAnswer(await previous.promise);
     }
-    const promise = this.performAnswer(a, q, query);
+    const perform = () => this.performAnswer(a, q, query);
+    const result =
+      q.ignorePriceWindow && this.deps.withImmediateAnswer
+        ? this.deps.withImmediateAnswer(perform)
+        : perform();
+    const promise = result.catch((error: unknown) => {
+      if (
+        error instanceof AiQuerySynthesisProviderError ||
+        error instanceof InformationEntryQuerySynthesisServiceError ||
+        isAiDispatchWait(error)
+      )
+        throw new OperationError(
+          'rejected',
+          error.code === 'ai_batch_budget_paused'
+            ? 'answer_budget_insufficient'
+            : error.code,
+        );
+      throw error;
+    });
     this.answers.set(key, {
       input: encoded,
       expires: this.now().getTime() + 1800000,
@@ -310,6 +343,8 @@ export class ResearchService {
       if (status.requests >= status.settings.dailyRequests)
         throw new OperationError('rejected', 'web_daily_limit');
     }
+    // Check the answer allowance before either retrieval can incur a charge.
+    await this.deps.checkAnswerBudget?.();
     const [local, web] = await Promise.all([
       q.mode === 'web'
         ? undefined

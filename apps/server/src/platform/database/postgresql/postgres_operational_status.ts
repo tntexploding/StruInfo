@@ -1,6 +1,7 @@
 import {INFORMATION_ENTRY_TERM_TOKENIZER_VERSION} from '../../../modules/entries/information_entry_search_index_contract.js';
 import type {M2P5cDatabaseObservation} from '../../../operations/m2_p5c_operational_status.js';
 import type {PostgresPoolBoundary} from './postgres_pool.js';
+import {PROPOSAL_FROM_SQL} from './postgres_processing_run_repository.js';
 import {runPostgresTransaction} from './postgres_transaction.js';
 import {PostgresAdapterError} from './postgres_values.js';
 
@@ -37,8 +38,10 @@ export const READ_POSTGRES_OPERATIONAL_STATUS_SQL = [
   "  (SELECT count(*)::text FROM struinfo.processing_run WHERE workspace_id = $1 AND status = 'failed') AS failed_processing_run_count,",
   "  (SELECT count(*)::text FROM struinfo.processing_run WHERE workspace_id = $1 AND status = 'running' AND updated_at < CURRENT_TIMESTAMP - ($2::integer * INTERVAL '1 minute')) AS stale_running_processing_run_count,",
   "  (SELECT count(*)::text FROM struinfo.processing_agent_task WHERE workspace_id = $1 AND state_text::jsonb->>'workflow' = 'confirmed-content-v1' AND state_text::jsonb->>'status' = 'failed') AS failed_document_task_count,",
-  "  (SELECT count(*)::text FROM struinfo.processing_proposal WHERE workspace_id = $1 AND status = 'pending_review') AS pending_proposal_count,",
-  "  (SELECT count(*)::text FROM struinfo.processing_document_intake WHERE workspace_id = $1 AND state_text::jsonb->>'receipt' = 'pending') AS pending_intake_review_count",
+  '  (SELECT count(*)::text',
+  PROPOSAL_FROM_SQL,
+  "   WHERE workspace_id = $1 AND status = 'pending_review' AND replaced_at IS NULL) AS pending_proposal_count,",
+  "  (SELECT count(*)::text FROM struinfo.processing_document_intake WHERE workspace_id = $1 AND state_text::jsonb->>'receipt' = 'pending' AND NOT state_text::jsonb ? 'mergedInto') AS pending_intake_review_count",
 ].join('\n');
 
 interface OperationalStatusRow extends Readonly<Record<string, unknown>> {

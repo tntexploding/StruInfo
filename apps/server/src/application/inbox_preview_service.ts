@@ -132,6 +132,43 @@ export class InboxPreviewService {
       ? {kind: 'subscription', subscriptionId: matches[0].subscriptionId}
       : undefined;
   }
+  public async receipts(
+    sourceId: string,
+    includePrivate: boolean,
+    after?: string,
+  ) {
+    if (!this.deps.repository.sourceReceipts)
+      throw new OperationError('rejected', 'intake_unavailable');
+    const sources = (await this.deps.sources()).filter(
+      (s) => includePrivate || !s.isPrivate,
+    );
+    const source = sources.find((s) => s.subscriptionId === sourceId);
+    if (sourceId !== 'manual' && !source)
+      throw new OperationError('not_found', 'source_subscription_not_found');
+    // Apply the same unique alias rule as origins for older captures without provenance.
+    const git = source?.kind === 'github_markdown';
+    const key =
+      source?.sourceAlias &&
+      (git
+        ? source.sourceAlias
+        : normalizeSourceConnectorAlias(source.sourceAlias));
+    const unique =
+      key &&
+      sources.filter(
+        (s) =>
+          s.sourceAlias &&
+          (git
+            ? s.kind === 'github_markdown' && s.sourceAlias === key
+            : s.kind !== 'github_markdown' &&
+              normalizeSourceConnectorAlias(s.sourceAlias) === key),
+      ).length === 1;
+    return this.deps.repository.sourceReceipts(
+      sourceId,
+      includePrivate,
+      unique && key ? {key, git} : undefined,
+      after,
+    );
+  }
   public async origins(snapshotIds: readonly string[], includePrivate = false) {
     const sources = (await this.deps.sources()).filter(
       (source) => includePrivate || !source.isPrivate,

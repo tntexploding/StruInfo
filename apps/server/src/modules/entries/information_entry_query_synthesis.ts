@@ -28,6 +28,7 @@ export interface InformationEntryQuerySynthesisServiceDependencies {
   readonly entries: InformationEntryRepositoryPort;
   readonly associations: InformationEntryAssociationRepositoryPort;
   readonly provider: InformationEntryQuerySynthesisProviderPort;
+  readonly checkAnswerBudget?: () => Promise<void>;
   readonly retrieval?: InformationEntryRetrievalServicePort;
 }
 
@@ -49,6 +50,7 @@ export class InformationEntryQuerySynthesisService implements InformationEntryQu
   public async synthesize(
     request: Readonly<InformationEntryQuerySynthesisRequest>,
   ): Promise<Readonly<InformationEntryQuerySynthesisResult>> {
+    await this.#dependencies.checkAnswerBudget?.();
     const {querySha256, evidence} = await this.retrieve(request);
     if (!evidence.length)
       throw new InformationEntryQuerySynthesisServiceError(
@@ -62,7 +64,11 @@ export class InformationEntryQuerySynthesisService implements InformationEntryQu
       );
     } catch (error) {
       if (error instanceof AiQuerySynthesisProviderError) {
-        throw new InformationEntryQuerySynthesisServiceError(error.code);
+        throw new InformationEntryQuerySynthesisServiceError(
+          error.code === 'ai_batch_budget_paused'
+            ? 'answer_budget_insufficient'
+            : error.code,
+        );
       }
       throw error;
     }

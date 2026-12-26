@@ -73,7 +73,6 @@ export class DocumentPublicationService {
     if (authority.workspaceId !== this.workspaceId)
       throw new OperationError('forbidden', 'workspace_mismatch');
     authority.require('documents.read');
-    await this.intake.publicSnapshot(snapshotId);
     const record = await this.intake.record(snapshotId);
     const confirmed = await this.publications.read(
       record?.snapshotId ?? snapshotId,

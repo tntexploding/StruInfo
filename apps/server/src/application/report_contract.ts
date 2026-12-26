@@ -30,6 +30,31 @@ export const reportRequestSchema = z
   })
   .strict();
 export type ReportRequest = z.infer<typeof reportRequestSchema>;
+export const historyQuerySchema = z
+  .object({
+    limit: z.number().int().min(1).max(100).optional(),
+    after: z
+      .object({
+        at: z.iso.datetime(),
+        id: z.uuid(),
+        priority: z.number().int().min(0).max(3).optional(),
+      })
+      .strict()
+      .optional(),
+    text: z.string().trim().max(200).optional(),
+    unreadOnly: z.boolean().optional(),
+  })
+  .strict();
+export const reportListSchema = historyQuerySchema.extend({
+  view: z.enum(['all', 'published']).optional(),
+  prioritizeActive: z.boolean().optional(),
+  kind: reportRequestSchema.shape.kind.optional(),
+  month: z
+    .string()
+    .regex(/^\d{4}-(0[1-9]|1[0-2])$/u)
+    .optional(),
+});
+export type ReportListQuery = z.infer<typeof reportListSchema>;
 export const reportSourceSchema = z
   .object({
     handle: z.number().int().min(1).max(512),
@@ -142,7 +167,10 @@ export interface ReportRecord {
 }
 export interface ReportRepository {
   read(reportId: string): Promise<ReportRecord | undefined>;
-  list(prioritizeActive?: boolean): Promise<readonly ReportRecord[]>;
+  list(
+    prioritizeActive?: boolean,
+    query?: ReportListQuery,
+  ): Promise<readonly (ReportRecord & {priority?: number})[]>;
   listPriceDeferred?(): Promise<readonly ReportRecord[]>;
   save(
     reportId: string,

@@ -9,6 +9,7 @@ import './pages/sources/page.css';
 import './pages/reading/page.css';
 import './pages/database/page.css';
 import './pages/settings/page.css';
+import {request} from './runtime/api.js';
 import {mountShell, selectPage} from './shell/shell.js';
 import {pageContext, routeParams} from './runtime/route.js';
 import {
@@ -56,8 +57,9 @@ const routes = {
     load: () => import('./pages/settings/page.js'),
   },
 };
-void initializeEnvironment();
-mountShell();
+const workspace = request('workspace');
+void initializeEnvironment(workspace);
+mountShell(workspace);
 const host = document.querySelector('#page-host');
 let active,
   sequence = 0,
@@ -83,7 +85,7 @@ async function renderRoute() {
   activeHash = location.hash;
   document.title = route.title + ' · StruInfo';
   selectPage(id, route.title);
-  if (active?.id === id) {
+  if (active?.id === id && active.initialized) {
     active.onRoute?.(routeParams());
     return;
   }
@@ -100,7 +102,8 @@ async function renderRoute() {
   host.replaceChildren(page.root);
   applyAppearance(localAppearance);
   page.activate();
-  host.focus({preventScroll: true});
+  if (window.parent === window || navigator.userActivation.hasBeenActive)
+    host.focus({preventScroll: true});
   try {
     if (!page.initialized) {
       const module = await route.load();

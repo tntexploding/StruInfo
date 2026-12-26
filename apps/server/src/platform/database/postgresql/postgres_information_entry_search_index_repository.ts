@@ -223,10 +223,11 @@ export class PostgresInformationEntrySearchIndexRepository implements Informatio
     entries: readonly CurrentInformationEntry[],
     provider: string,
     model: string,
+    signal?: AbortSignal,
   ) {
     // Serialize cache fills only. Recheck revision stamps after a concurrent cold start.
     const result = this.loading.then(() =>
-      this.readVectors(workspaceId, entries, provider, model),
+      this.readVectors(workspaceId, entries, provider, model, signal),
     );
     this.loading = result.then(
       () => undefined,
@@ -239,7 +240,9 @@ export class PostgresInformationEntrySearchIndexRepository implements Informatio
     entries: readonly CurrentInformationEntry[],
     provider: string,
     model: string,
+    signal?: AbortSignal,
   ) {
+    signal?.throwIfAborted();
     const revisions = new Map(
       entries.filter((e) => !e.value.isPrivate).map((e) => [e.entryId, e]),
     );
@@ -303,6 +306,7 @@ export class PostgresInformationEntrySearchIndexRepository implements Informatio
           if (!live.has(id)) this.vectors.delete(id);
         const ids = [...missing.keys()];
         for (let i = 0; i < ids.length; i += 256) {
+          signal?.throwIfAborted();
           const blocks = await client.query<Row>(
             `SELECT entry_id,encode(packed_chunks,'base64') AS packed_chunks
           FROM struinfo.information_entry_search_projection WHERE workspace_id=$1 AND entry_id=ANY($2::uuid[])`,

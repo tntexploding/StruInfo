@@ -3,6 +3,7 @@ import {describe, expect, it} from 'vitest';
 import type {CurrentInformationEntry} from './information_entry_contract.js';
 import {
   buildInformationEntryAssociationProjection,
+  RestructureAssociationIndex,
   INFORMATION_ENTRY_ASSOCIATION_POLICY,
   listInformationEntryAssociations,
   prepareInformationEntryAssociationReadIndex,
@@ -151,7 +152,158 @@ describe('Information Entry associations', () => {
       },
     ]);
   });
+  it('repairs reverse ranks and fills gaps without rewriting an unrelated pair', async () => {
+    const old = entry(ENTRY_A, 'alpha beta', []);
+    const successor = entry(ENTRY_A, 'gamma', [], 2);
+    const peers = [
+      entry(ENTRY_B, 'alpha beta', []),
+      entry(ENTRY_C, 'alpha', []),
+      entry(id(4), 'gamma', []),
+      entry(id(5), 'gamma', []),
+      entry(id(6), 'independent', []),
+      entry(id(7), 'independent', []),
+    ];
+    const result = await compareRefresh([old], [successor], peers, 1);
+    expect(result.projections.some((p) => p.entryLowId === id(6))).toBe(false);
+    expect(result.changedProjectionPairs).toContainEqual({
+      entryLowId: id(4),
+      entryHighId: id(5),
+    });
+  });
+
+  it('matches a full build in both directions across the common-term cutoff', async () => {
+    const peers = Array.from({length: 64}, (_, i) =>
+      entry(id(i + 1), 'shared', []),
+    );
+    const extra = entry(id(65), 'shared', []);
+    const removed = await compareRefresh([], [extra], peers, 2);
+    expect(removed.changedProjectionPairs.length).toBeGreaterThan(0);
+    expect(removed.projections).toHaveLength(0);
+    const restored = await compareRefresh([extra], [], peers, 2);
+    expect(restored.projections.length).toBeGreaterThan(0);
+  });
+
+  it('refreshes the cached index by revision and drops private entries on scope changes', async () => {
+    const original = entry(ENTRY_A, 'article', []);
+    const peer = entry(ENTRY_B, 'article', []);
+    const hidden = {...peer, value: {...peer.value, isPrivate: true}};
+    let current = [original, hidden];
+    const fetched: string[] = [];
+    const repository = {
+      ...reader(current),
+      loadAssociationEntryRevisions: (_w: string, includePrivate: boolean) =>
+        Promise.resolve(
+          current.filter((e) => includePrivate || !e.value.isPrivate),
+        ),
+      loadCurrentEntriesByIds: (
+        _w: string,
+        _p: boolean,
+        ids: readonly string[],
+      ) => {
+        fetched.push(...ids);
+        return Promise.resolve(current.filter((e) => ids.includes(e.entryId)));
+      },
+    };
+    const index = new RestructureAssociationIndex();
+    const first = entry(ENTRY_A, 'article next', [], 2);
+    const next = entry(ENTRY_A, 'article next step', [], 3);
+    expect(
+      (
+        await index.plan(
+          repository,
+          WORKSPACE_ID,
+          true,
+          [original],
+          [first],
+          INFORMATION_ENTRY_ASSOCIATION_POLICY,
+        )
+      ).projections,
+    ).toHaveLength(1);
+    current = [first, hidden];
+    expect(
+      (
+        await index.plan(
+          repository,
+          WORKSPACE_ID,
+          false,
+          [first],
+          [next],
+          INFORMATION_ENTRY_ASSOCIATION_POLICY,
+        )
+      ).projections,
+    ).toHaveLength(0);
+    expect(fetched).toEqual([ENTRY_A, ENTRY_B, ENTRY_A]);
+    current = [first, peer];
+    expect(
+      (
+        await index.plan(
+          repository,
+          WORKSPACE_ID,
+          false,
+          [first],
+          [next],
+          INFORMATION_ENTRY_ASSOCIATION_POLICY,
+        )
+      ).projections,
+    ).toHaveLength(1);
+    expect(fetched).toEqual([ENTRY_A, ENTRY_B, ENTRY_A, ENTRY_A, ENTRY_B]);
+  });
 });
+
+function id(number: number) {
+  return '20000000-0000-4000-8000-' + String(number).padStart(12, '0');
+}
+
+function reader(current: readonly CurrentInformationEntry[]) {
+  return {
+    loadCurrentEntries: () => Promise.resolve(current),
+    materializeEntries: () =>
+      Promise.resolve({
+        outcome: 'existing' as const,
+        createdCount: 0,
+      }),
+    reviseEntry: () => Promise.resolve('not_found' as const),
+  };
+}
+
+async function compareRefresh(
+  previous: CurrentInformationEntry[],
+  next: CurrentInformationEntry[],
+  other: CurrentInformationEntry[],
+  candidateLimit: number,
+) {
+  const policy = {...INFORMATION_ENTRY_ASSOCIATION_POLICY, candidateLimit};
+  const entries = [...other, ...previous];
+  const delta = await new RestructureAssociationIndex().plan(
+    reader(entries),
+    WORKSPACE_ID,
+    false,
+    previous,
+    next,
+    policy,
+  );
+  const changed = new Set([...previous, ...next].map((e) => e.entryId));
+  const key = (p: {entryLowId: string; entryHighId: string}) =>
+    p.entryLowId + ':' + p.entryHighId;
+  const replaced = new Set(delta.changedProjectionPairs.map(key));
+  const kept = buildInformationEntryAssociationProjection(
+    entries,
+    policy,
+  ).filter(
+    (p) =>
+      !changed.has(p.entryLowId) &&
+      !changed.has(p.entryHighId) &&
+      !replaced.has(key(p)),
+  );
+  expect(
+    [...kept, ...delta.projections].sort((a, b) =>
+      key(a).localeCompare(key(b)),
+    ),
+  ).toEqual(
+    buildInformationEntryAssociationProjection([...other, ...next], policy),
+  );
+  return delta;
+}
 
 function entry(
   entryId: string,

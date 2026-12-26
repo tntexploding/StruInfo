@@ -1,3 +1,4 @@
+import {setImmediate as yieldToIO} from 'node:timers/promises';
 import {randomUUID} from 'node:crypto';
 import {
   publicationContentSchema,
@@ -9,12 +10,14 @@ import {
 import {
   intakeRecordValueSchema,
   isNewsReceipt,
+  mergeArticleReceipts,
 } from '../../../application/document_intake_contract.js';
 import type {PostgresPoolBoundary} from './postgres_pool.js';
 import {runPostgresTransaction} from './postgres_transaction.js';
 import {acquireWorkspaceWriteLock} from './workspace_write_lock.js';
 import {loadCurrentInformationEntriesByIds} from './postgres_information_entry_repository.js';
 import {PostgresAdapterError, optionalText} from './postgres_values.js';
+import {samePinnedFileSql} from './postgres_document_intake_repository.js';
 
 type Row = Readonly<Record<string, unknown>>;
 const publicationFrom = `FROM struinfo.document_publication_pointer p
@@ -57,7 +60,8 @@ export class PostgresDocumentPublicationRepository implements DocumentPublicatio
           : undefined;
         if (
           previous &&
-          (isNewsReceipt(previous) ||
+          (previous.mergedInto ||
+            isNewsReceipt(previous) ||
             previous.decision !== 'admitted' ||
             (previous.receipt && previous.receipt !== 'accepted'))
         )
@@ -68,11 +72,13 @@ export class PostgresDocumentPublicationRepository implements DocumentPublicatio
             : (previous?.preparedSnapshotId ?? input.documentId);
         if (selectedSnapshot !== input.snapshotId)
           return {status: 'stale' as const};
+        const revision = previous?.reception?.revisionOf;
+        const documentId = revision?.documentId ?? input.documentId;
         const privateSources = await client.query(
           `SELECT s.snapshot_id FROM struinfo.snapshot s
         JOIN struinfo.resource r USING (workspace_id,resource_id)
         WHERE s.workspace_id=$1 AND s.snapshot_id=ANY($2::uuid[]) AND r.is_private`,
-          [this.workspaceId, [input.documentId, input.snapshotId]],
+          [this.workspaceId, [documentId, input.documentId, input.snapshotId]],
         );
         if (privateSources.rows.length)
           return {status: 'not_admitted' as const};
@@ -108,7 +114,7 @@ export class PostgresDocumentPublicationRepository implements DocumentPublicatio
         if (!first) return {status: 'stale' as const};
         const content = publicationContentSchema.parse({
           schemaVersion: 1,
-          documentId: input.documentId,
+          documentId,
           snapshotId: input.snapshotId,
           source: {
             resourceId: first.resourceId,
@@ -126,9 +132,11 @@ export class PostgresDocumentPublicationRepository implements DocumentPublicatio
         const old = (
           await client.query(
             `${selectPublication} WHERE p.workspace_id=$1 AND p.document_id=$2`,
-            [this.workspaceId, input.documentId],
+            [this.workspaceId, documentId],
           )
         ).rows[0];
+        if (revision && old?.publication_id !== revision.publicationId)
+          return {status: 'stale' as const};
         // Reconfirming identical content never creates another background job.
         const same =
           old &&
@@ -148,7 +156,56 @@ export class PostgresDocumentPublicationRepository implements DocumentPublicatio
             : {}),
           publication: {...confirmation, confirmedAt},
         };
-        if (!current) {
+        if (revision) {
+          const parent = (
+            await client.query(
+              `SELECT i.state_text FROM struinfo.processing_document_intake i
+             JOIN struinfo.snapshot s USING(workspace_id,snapshot_id)
+             JOIN struinfo.resource r USING(workspace_id,resource_id)
+             WHERE i.workspace_id=$1 AND i.snapshot_id=$2 AND EXISTS (
+               SELECT 1 FROM struinfo.snapshot s2
+               JOIN struinfo.resource r2 USING(workspace_id,resource_id)
+               WHERE s2.workspace_id=$1 AND s2.snapshot_id=$3
+               AND (r.canonical_uri=r2.canonical_uri OR ${samePinnedFileSql('r2.canonical_uri')}))
+             FOR UPDATE OF i`,
+              [this.workspaceId, documentId, input.documentId],
+            )
+          ).rows[0];
+          if (!parent) return {status: 'stale' as const};
+          const merged = mergeArticleReceipts(
+            {
+              snapshotId: documentId,
+              value: intakeRecordValueSchema.parse(
+                JSON.parse(String(parent.state_text)),
+              ),
+            },
+            {snapshotId: input.documentId, value: state},
+            'revision',
+          );
+          if (merged?.active.preparedSnapshotId !== input.snapshotId)
+            return {status: 'stale' as const};
+          await client.query(
+            `UPDATE struinfo.processing_document_intake SET state_text=$3,
+              prepared_snapshot_id=$4, current_version=current_version+1, updated_at=CURRENT_TIMESTAMP
+             WHERE workspace_id=$1 AND snapshot_id=$2`,
+            [
+              this.workspaceId,
+              documentId,
+              JSON.stringify(merged.active),
+              input.snapshotId,
+            ],
+          );
+          await client.query(
+            `UPDATE struinfo.processing_document_intake SET state_text=$3,
+              current_version=current_version+1, updated_at=CURRENT_TIMESTAMP
+             WHERE workspace_id=$1 AND snapshot_id=$2`,
+            [
+              this.workspaceId,
+              input.documentId,
+              JSON.stringify(merged.archived),
+            ],
+          );
+        } else if (!current) {
           await client.query(
             `INSERT INTO struinfo.processing_document_intake
           (workspace_id,snapshot_id,prepared_snapshot_id,state_text) VALUES ($1,$2,$3,$4)`,
@@ -173,7 +230,7 @@ export class PostgresDocumentPublicationRepository implements DocumentPublicatio
             [
               this.workspaceId,
               publicationId,
-              input.documentId,
+              documentId,
               input.snapshotId,
               JSON.stringify(content),
               confirmedAt,
@@ -198,13 +255,13 @@ export class PostgresDocumentPublicationRepository implements DocumentPublicatio
           await client.query(
             `INSERT INTO struinfo.document_publication_pointer (workspace_id,document_id,publication_id) VALUES ($1,$2,$3)
           ON CONFLICT (workspace_id,document_id) DO UPDATE SET publication_id=EXCLUDED.publication_id`,
-            [this.workspaceId, input.documentId, publicationId],
+            [this.workspaceId, documentId, publicationId],
           );
         }
         const row = (
           await client.query(
             `${selectPublication} WHERE p.workspace_id=$1 AND p.document_id=$2`,
-            [this.workspaceId, input.documentId],
+            [this.workspaceId, documentId],
           )
         ).rows[0];
         if (!row) throw new PostgresAdapterError();
@@ -270,7 +327,11 @@ export class PostgresDocumentPublicationRepository implements DocumentPublicatio
     workspaceId: string,
     includePrivate: boolean,
     entryIds?: readonly string[],
-    match?: {literals: readonly string[]; subscriptionId?: string},
+    match?: {
+      literals: readonly string[];
+      subscriptionId?: string;
+      confirmedSince?: string;
+    },
   ) {
     if (workspaceId !== this.workspaceId) return {entries: []};
     if (entryIds?.length === 0 && !match) return {entries: []};
@@ -305,12 +366,17 @@ export class PostgresDocumentPublicationRepository implements DocumentPublicatio
         "AND i.state_text::jsonb#>>'{captureOrigin,subscriptionId}'=$" +
         String(params.length);
     }
+    if (match?.confirmedSince) {
+      params.push(match.confirmedSince);
+      source +=
+        ' AND v.confirmed_at >= $' + String(params.length) + '::timestamptz';
+    }
     return runPostgresTransaction(
       this.pool,
       'repeatable_read_only',
       async (client) => {
         const rows = await client.query(
-          `SELECT v.publication_id, CASE WHEN v.publication_id=ANY($3::uuid[]) THEN NULL ELSE v.content_text END AS content_text,
+          `SELECT v.publication_id, v.confirmed_at, CASE WHEN v.publication_id=ANY($3::uuid[]) THEN NULL ELSE v.content_text END AS content_text,
             i.state_text::jsonb#>>'{captureOrigin,subscriptionId}' AS subscription_id, (r.is_private OR original_source.is_private) AS source_private,
             ARRAY(SELECT e.entry_id::text FROM struinfo.information_entry e
               WHERE e.workspace_id=v.workspace_id AND e.snapshot_id=v.snapshot_id AND e.is_private) AS private_entry_ids
@@ -330,7 +396,13 @@ export class PostgresDocumentPublicationRepository implements DocumentPublicatio
           params,
         );
         const wanted = entryIds && !match ? new Set(entryIds) : undefined;
-        const entries = rows.rows.flatMap((r) => {
+        const entries = [];
+        let until = performance.now() + 12;
+        for (const r of rows.rows) {
+          if (performance.now() >= until) {
+            await yieldToIO();
+            until = performance.now() + 12;
+          }
           const id = String(r.publication_id);
           const items =
             cached.get(id) ??
@@ -346,24 +418,25 @@ export class PostgresDocumentPublicationRepository implements DocumentPublicatio
             }
           }
           cached.delete(id);
-          return items.flatMap((entry) => {
-            if (wanted && !wanted.has(entry.entryId)) return [];
+          for (const entry of items) {
+            if (wanted && !wanted.has(entry.entryId)) continue;
             const hidden =
               r.source_private === true ||
               privateIds.includes(entry.entryId) ||
               entry.value.isPrivate;
-            if (hidden && !includePrivate) return [];
-            return [
-              {
-                ...entry,
-                ...(typeof r.subscription_id === 'string'
-                  ? {subscriptionId: r.subscription_id}
-                  : {}),
-                ...(hidden ? {value: {...entry.value, isPrivate: true}} : {}),
-              },
-            ];
-          });
-        });
+            if (hidden && !includePrivate) continue;
+            entries.push({
+              ...entry,
+              ...(match?.confirmedSince
+                ? {capturedAt: iso(r.confirmed_at)}
+                : {}),
+              ...(typeof r.subscription_id === 'string'
+                ? {subscriptionId: r.subscription_id}
+                : {}),
+              ...(hidden ? {value: {...entry.value, isPrivate: true}} : {}),
+            });
+          }
+        }
         if (!subset && !source && !includePrivate)
           for (const id of cached.keys()) this.published.delete(id);
         return {entries};

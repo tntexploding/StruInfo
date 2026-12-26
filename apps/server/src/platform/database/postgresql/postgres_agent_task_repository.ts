@@ -39,14 +39,26 @@ export class PostgresAgentTaskRepository implements AgentTaskRepository {
     snapshotIds?: readonly string[],
     prioritizeActive = false,
   ) {
+    const filter =
+      snapshotIds === undefined
+        ? ''
+        : " AND request_text::jsonb->>'snapshotId'=ANY($2::text[])";
+    // Resolve replaced tasks before the limit, parsing each saved state only once.
     const result = await this.pool.query(
-      'SELECT * FROM struinfo.processing_agent_task WHERE workspace_id=$1' +
-        (snapshotIds === undefined
-          ? ''
-          : " AND request_text::jsonb->>'snapshotId'=ANY($2::text[])") +
-        (prioritizeActive
-          ? " ORDER BY CASE state_text::jsonb->>'status' WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'paused' THEN 2 WHEN 'failed' THEN 3 ELSE 4 END,updated_at DESC,task_id DESC LIMIT 100"
-          : ' ORDER BY created_at DESC,task_id DESC LIMIT 100'),
+      prioritizeActive
+        ? `WITH ranked AS MATERIALIZED (
+           SELECT task_id,created_at,updated_at,state_text::jsonb->>'status' AS status,
+           request_text::jsonb->>'snapshotId' AS snapshot,request_text::jsonb->>'kind' AS kind, coalesce(request_text::jsonb->>'reprocess','') AS mode
+           FROM struinfo.processing_agent_task WHERE workspace_id=$1${filter}
+          ), done AS (
+           SELECT snapshot, mode,max(created_at) AS at FROM ranked
+           JOIN struinfo.document_publication_pointer p ON p.workspace_id=$1 AND p.document_id::text=snapshot
+           WHERE kind='document' AND status='succeeded' GROUP BY snapshot,mode
+          )
+          SELECT t.* FROM ranked a JOIN struinfo.processing_agent_task t ON t.workspace_id=$1 AND t.task_id=a.task_id
+          LEFT JOIN done d ON a.kind='document' AND a.status IN ('failed','paused') AND a.snapshot=d.snapshot AND a.mode=d.mode AND a.created_at<d.at
+          WHERE d.at IS NULL ORDER BY CASE a.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'paused' THEN 2 WHEN 'failed' THEN 3 ELSE 4 END,a.updated_at DESC,a.task_id DESC LIMIT 100`
+        : `SELECT * FROM struinfo.processing_agent_task WHERE workspace_id=$1${filter} ORDER BY created_at DESC,task_id DESC LIMIT 100`,
       snapshotIds === undefined ? [workspaceId] : [workspaceId, snapshotIds],
     );
     return result.rows.map(decode);

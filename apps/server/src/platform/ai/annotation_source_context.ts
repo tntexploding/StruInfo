@@ -1,4 +1,5 @@
 import {fromMarkdown} from 'mdast-util-from-markdown';
+import {quoteCredit} from '../../modules/processing/editorial_links.js';
 
 interface VisibleNode {
   type: string;
@@ -30,6 +31,69 @@ export function visibleAnnotationText(markdown: string) {
 }
 
 const wordCharacter = /[\p{Script=Latin}\p{N}\p{M}_]/u;
+
+function namedIntroduction(line: string) {
+  const credit = quoteCredit(line);
+  if (credit) return credit;
+  const match = /^(\p{Lu}[\p{Ll}’'-]+(?: \p{Lu}[\p{Ll}’'-]+){1,3}) (.+)$/u.exec(
+    line.replace(/^\[([^\]\n]+)\]\(https?:\/\/[^\s)]+\)(?= )/u, '$1'),
+  );
+  const rest = match?.[2];
+  if (!rest) return;
+  if (
+    /^(?:wrote|writes|said|says|asks|notes|observes|explains|argues):$/u.test(
+      rest,
+    )
+  )
+    return match[1];
+  // A linked introduction can end at the link, without a colon.
+  const linked =
+    /^(?:(says|asks|writes|notes|has) )?\[([^\]\n]+)\]\(https?:\/\/[^\s)]+\)([.:]?|\. These include:)$/u.exec(
+      rest,
+    );
+  const caption = linked?.[2];
+  if (
+    !caption ||
+    /\b\p{Lu}\p{Ll}+ \p{Lu}\p{Ll}+\b[\s,:]+(?:says|asks|wrote|writes|replies|argues)\b/u.test(
+      caption,
+    )
+  )
+    return;
+  if (linked[1] === 'has')
+    return linked[3] === '. These include:' ? match[1] : undefined;
+  if (
+    linked[1] ||
+    /^(?:looks at|writes about|discusses|explains|argues)\s/u.test(caption)
+  )
+    return match[1];
+}
+
+/** Pair top-level Markdown siblings only. Never carry a name across a heading,
+ * a code sample, a second quotation or a gap in the reading range. */
+export function quoteIntroductions(body: string) {
+  const leads = new Map<number, {text: string; speaker?: string}>();
+  if (!/^ {0,3}>/mu.test(body)) return leads;
+  const {children} = fromMarkdown(body);
+  for (const [i, block] of children.entries()) {
+    const lead = children[i - 1];
+    const start = block.position?.start.offset;
+    if (
+      block.type !== 'blockquote' ||
+      start === undefined ||
+      lead?.type !== 'paragraph' ||
+      !lead.position
+    )
+      continue;
+    const text = body.slice(
+      lead.position.start.offset,
+      lead.position.end.offset,
+    );
+    const speaker = namedIntroduction(text);
+    if (speaker || /[:：?？]\s*$/u.test(visibleAnnotationText(text).exact))
+      leads.set(start, {text, ...(speaker ? {speaker} : {})});
+  }
+  return leads;
+}
 
 /** Remove only the names in a labelled inventory. Keep any explanation that follows. */
 export function annotationProse(

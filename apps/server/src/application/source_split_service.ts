@@ -29,10 +29,7 @@ import {
   materializeEvidenceSnapshot,
   type EvidenceReadRepositoryPort,
 } from '../modules/evidence/index.js';
-import {
-  prepareManualSplitInformationEntries,
-  type InformationEntryEmptySnapshotRepositoryPort,
-} from '../modules/entries/index.js';
+import {type InformationEntryEmptySnapshotRepositoryPort} from '../modules/entries/index.js';
 import {
   patchReviewPreferences,
   updateReviewPreferences,
@@ -43,11 +40,78 @@ import {
   intakeSnapshotIds,
   intakeTargetSnapshot,
   type DocumentIntakeRepository,
+  type IntakeRecord,
   type IntakeRecordValue,
 } from './document_intake_contract.js';
 import {ExecutionAuthority} from './execution_authority.js';
 import {OperationError, requireOperationValue} from './operation_error.js';
 import {withSourceProcessing} from './source_processing_scope.js';
+import {hasSectionReview, reviewedSections} from './intake_sections.js';
+import {collectionBodyRanges} from '../modules/processing/publication_context.js';
+import {
+  generatedEntryTitle,
+  prepareRangeEntries,
+} from '../modules/entries/information_entry.js';
+
+// A partial selection cannot serve as a template for the whole original.
+function unsuitableSample(value: IntakeRecordValue | undefined) {
+  return (
+    !value ||
+    value.receipt === 'rejected' ||
+    value.decision === 'blocked' ||
+    value.assessment?.completeness === 'summary' ||
+    (value.origin === 'model' && hasSectionReview(value.assessment))
+  );
+}
+
+// A partial approval refers to the exact body reviewed by the model.
+// Manual receipt decisions supersede any previous classification.
+function sectionPlan(
+  text: string,
+  record: IntakeRecord | undefined,
+  snapshotId: string,
+) {
+  const value = record?.value;
+  if (
+    !record ||
+    value?.origin !== 'model' ||
+    !value.assessment ||
+    !hasSectionReview(value.assessment) ||
+    value.decision !== 'admitted' ||
+    intakeTargetSnapshot(record) !== snapshotId
+  )
+    return;
+  const selection =
+    value.policy && reviewedSections(text, value.assessment, value.policy);
+  if (!selection || selection.mode === 'hold')
+    throw new OperationError('conflict', 'recipe_receipt_not_accepted');
+  if (selection.mode === 'full') return;
+  const ranges = collectionBodyRanges(text);
+  let end = 0;
+  let kept = 0;
+  const groups = selection.parts.map((part) => {
+    const start = end;
+    end += Array.from(text.slice(part.start, part.end)).length;
+    const column = part.keep ? ranges?.[kept++] : undefined;
+    if (part.keep && ranges && (column?.start !== start || column.end !== end))
+      throw new OperationError('rejected', 'recipe_boundary_mismatch');
+    return {
+      start,
+      end,
+      title: generatedEntryTitle(column?.title ?? part.title),
+      keep: part.keep,
+    };
+  });
+  if (ranges && kept !== ranges.length)
+    throw new OperationError('rejected', 'recipe_boundary_mismatch');
+  return {
+    outcome: 'ready' as const,
+    reason: 'intake_sections',
+    groups,
+    characters: end,
+    completeCoverage: end === Array.from(text).length,
+  };
+}
 
 const documentInput = {
   snapshotId: z.uuid(),
@@ -214,6 +278,69 @@ interface Dependencies {
 }
 
 type CalibrationRun = NonNullable<SourceSplitCatalog['maintenance']>[number];
+type Observations = NonNullable<SourceSplitCatalog['observations']>;
+
+/** Retain the original observations. Only use current evidence for alerts and repairs. */
+function currentObservations(
+  catalog: SourceSplitCatalog,
+  sourceId: string,
+  recipes: SourceSplitRecipe[],
+  reviewWindow: number,
+  visible?: ReadonlySet<string>,
+) {
+  const active = new Map(
+    recipes
+      .filter((r) => r.status === 'enabled')
+      .map((r) => [r.recipeId, r.revision]),
+  );
+  const rows = (catalog.observations ?? []).filter(
+    (o) =>
+      o.sourceId === sourceId &&
+      (!visible || visible.has(o.snapshotId)) &&
+      (!o.recipeId ||
+        (o.recipeRevision !== undefined &&
+          active.get(o.recipeId) === o.recipeRevision)),
+  );
+  const matched = new Map<string, string>();
+  const recent = new Map<string, Map<string, Observations[number]>>();
+  for (const row of rows) {
+    // A document can change format after a parser update.
+    if (
+      row.recipeId &&
+      row.reason === 'recipe_ready' &&
+      !row.low &&
+      (!row.quality || row.quality === 'good') &&
+      row.checkedAt > (matched.get(row.snapshotId) ?? '')
+    )
+      matched.set(row.snapshotId, row.checkedAt);
+    const group =
+      recent.get(row.format) ?? new Map<string, Observations[number]>();
+    if (row.checkedAt > (group.get(row.snapshotId)?.checkedAt ?? ''))
+      group.set(row.snapshotId, row);
+    recent.set(row.format, group);
+  }
+  // Once another recipe has covered a full clean window of this format,
+  // obsolete low scores must not keep triggering repairs on the old recipe.
+  const recovered = new Map<string, string>();
+  for (const [format, group] of recent) {
+    if (group.size < reviewWindow) continue;
+    let consecutive = 0;
+    for (const row of [...group.values()].sort((a, b) =>
+      a.checkedAt.localeCompare(b.checkedAt),
+    )) {
+      consecutive =
+        matched.get(row.snapshotId) === row.checkedAt ? consecutive + 1 : 0;
+      if (consecutive >= reviewWindow) recovered.set(format, row.checkedAt);
+    }
+  }
+  return rows.filter(
+    (o) =>
+      (!o.low && o.reason !== 'recipe_not_configured') ||
+      (o.quality !== undefined && o.quality !== 'good') ||
+      ((matched.get(o.snapshotId) ?? '') <= o.checkedAt &&
+        (recovered.get(o.format) ?? '') <= o.checkedAt),
+  );
+}
 
 /** One recipe service for owner controls, delegated previews and native tasks. */
 export class SourceSplitService {
@@ -314,8 +441,17 @@ export class SourceSplitService {
       const preferences = await this.deps.preferences.load(
         this.deps.workspaceId,
       );
-      const observed = new Set(
-        preferences.sourceSplitRecipes?.observations?.map((o) => o.sourceId),
+      const catalog =
+        preferences.sourceSplitRecipes ?? EMPTY_SOURCE_SPLIT_CATALOG;
+      const observations = catalog.observations ?? [];
+      if (!observations.length) return {sources: []};
+      const observed = new Set(observations.map((o) => o.sourceId));
+      const visible = await this.visibleIds(
+        [
+          ...observations.map((o) => o.snapshotId),
+          ...catalog.recipes.flatMap((r) => r.trials.map((t) => t.snapshotId)),
+        ],
+        request.includePrivate,
       );
       const sources = [];
       for (const source of preferences.sourceSubscriptions?.subscriptions ??
@@ -332,7 +468,7 @@ export class SourceSplitService {
             sourceId: source.subscriptionId,
             includePrivate: request.includePrivate,
           },
-          true,
+          {preferences, visible},
         );
         if ('feedback' in out)
           for (const feedback of out.feedback) {
@@ -357,17 +493,10 @@ export class SourceSplitService {
         this.inScope(r, request.snapshotId, context.sourceId),
       );
       // Trial evidence obeys the same explicit privacy scope as document reads.
-      const visible = new Set<string>();
-      for (const id of new Set(
+      const visible = await this.visibleIds(
         recipes.flatMap((r) => r.trials.map((t) => t.snapshotId)),
-      )) {
-        const snapshot = await this.deps.evidence.loadSnapshot(
-          this.deps.workspaceId,
-          id,
-        );
-        if (snapshot && (!snapshot.isPrivate || request.includePrivate))
-          visible.add(id);
-      }
+        request.includePrivate,
+      );
       return {
         revision: catalog.revision,
         sourceId: context.sourceId ?? null,
@@ -610,13 +739,37 @@ export class SourceSplitService {
     }
     throw new OperationError('invalid_input', 'split_recipe_invalid');
   }
+  private async visibleIds(ids: string[], includePrivate: boolean) {
+    const {evidence, workspaceId} = this.deps;
+    if (!ids.length) return new Set<string>();
+    const wanted = new Set(ids);
+    if (evidence.visibleSnapshotIds)
+      return evidence.visibleSnapshotIds(
+        workspaceId,
+        [...wanted],
+        includePrivate,
+      );
+    return new Set(
+      (await evidence.listSnapshots(workspaceId))
+        .filter(
+          (s) => wanted.has(s.snapshotId) && (!s.isPrivate || includePrivate),
+        )
+        .map((s) => s.snapshotId),
+    );
+  }
+
   private async sourceCommand(
     authority: ExecutionAuthority,
     request: Extract<z.infer<typeof commandSchema>, {sourceId: string}>,
-    summaryOnly = false,
+    summary?: {
+      preferences: Awaited<ReturnType<ReviewPreferencesStore['load']>>;
+      visible: ReadonlySet<string>;
+    },
     automatic?: {run: CalibrationRun; beforeCall: () => Promise<void>},
   ) {
-    const preferences = await this.deps.preferences.load(this.deps.workspaceId);
+    const preferences =
+      summary?.preferences ??
+      (await this.deps.preferences.load(this.deps.workspaceId));
     const source = preferences.sourceSubscriptions?.subscriptions.find(
       (s) => s.subscriptionId === request.sourceId,
     );
@@ -669,21 +822,17 @@ export class SourceSplitService {
       ).result;
     }
     if (request.operation === 'split_source_read') {
-      const visible = new Set<string>();
-      const ids = new Set([
-        ...recipes.flatMap((r) => r.trials.map((t) => t.snapshotId)),
-        ...(catalog.observations ?? [])
-          .filter((o) => o.sourceId === source.subscriptionId)
-          .map((o) => o.snapshotId),
-      ]);
-      for (const id of ids) {
-        const snapshot = await this.deps.evidence.loadSnapshot(
-          this.deps.workspaceId,
-          id,
-        );
-        if (snapshot && (!snapshot.isPrivate || request.includePrivate))
-          visible.add(id);
-      }
+      const visible =
+        summary?.visible ??
+        (await this.visibleIds(
+          [
+            ...recipes.flatMap((r) => r.trials.map((t) => t.snapshotId)),
+            ...(catalog.observations ?? [])
+              .filter((o) => o.sourceId === source.subscriptionId)
+              .map((o) => o.snapshotId),
+          ],
+          request.includePrivate,
+        ));
       const buckets = new Map<
         string,
         NonNullable<SourceSplitCatalog['observations']>
@@ -706,47 +855,17 @@ export class SourceSplitService {
           }
         }
       }
-      const matched = new Map<string, string>();
-      const active = new Map(
-        recipes
-          .filter((r) => r.status === 'enabled')
-          .map((r) => [r.recipeId, r.revision]),
-      );
-      for (const row of catalog.observations ?? []) {
+      for (const observation of currentObservations(
+        catalog,
+        source.subscriptionId,
+        recipes,
+        policy.reviewWindow,
+        visible,
+      )) {
         if (
-          row.sourceId === source.subscriptionId &&
-          !row.low &&
-          row.recipeId &&
-          active.get(row.recipeId) === row.recipeRevision
-        ) {
-          const key = row.snapshotId + ':' + row.format;
-          if (row.checkedAt > (matched.get(key) ?? ''))
-            matched.set(key, row.checkedAt);
-        }
-      }
-      for (const observation of catalog.observations ?? []) {
-        if (
-          observation.sourceId !== source.subscriptionId ||
-          !visible.has(observation.snapshotId) ||
-          (observation.reason === 'recipe_not_configured' &&
-            !observation.quality &&
-            (coveredAt.get(observation.format) ?? '') >=
-              observation.checkedAt) ||
-          ((observation.low ||
-            observation.reason === 'recipe_not_configured') &&
-            (!observation.quality || observation.quality === 'good') &&
-            (matched.get(observation.snapshotId + ':' + observation.format) ??
-              '') > observation.checkedAt)
-        )
-          continue;
-        if (
-          observation.recipeId &&
-          !recipes.some(
-            (r) =>
-              r.recipeId === observation.recipeId &&
-              r.revision === observation.recipeRevision &&
-              r.status === 'enabled',
-          )
+          observation.reason === 'recipe_not_configured' &&
+          !observation.quality &&
+          (coveredAt.get(observation.format) ?? '') >= observation.checkedAt
         )
           continue;
         const key = `${observation.recipeId ?? 'unmatched'}:${observation.format}`;
@@ -788,7 +907,7 @@ export class SourceSplitService {
         };
       });
       const recent = [];
-      if (!summaryOnly) {
+      if (!summary) {
         for (const observation of [...buckets.values()]
           .flat()
           .sort((a, b) => b.checkedAt.localeCompare(a.checkedAt))
@@ -860,11 +979,15 @@ export class SourceSplitService {
       const group = sampled.groups.find((g) => g.format === request.format);
       const observed = observations.filter((o) =>
         request.ruleOnly
-          ? !o.low && (!o.quality || o.quality === 'good')
+          ? !o.quality || o.quality === 'good'
           : o.reason === 'recipe_not_configured' ||
             o.low ||
             (o.quality && o.quality !== 'good'),
       );
+      // A low match against the old rule can still be a confirmed example
+      // for a new rule. verifiedRule checks every boundary and title.
+      if (request.ruleOnly)
+        observed.sort((a, b) => Number(a.low) - Number(b.low));
       // Use observed failures first; keep a separate document outside the model request.
       const pool = [
         ...new Set([
@@ -884,11 +1007,7 @@ export class SourceSplitService {
       const material = await this.material(id, false);
       if (material.sourceId !== source.subscriptionId)
         throw new OperationError('invalid_input', 'recipe_source_mismatch');
-      if (
-        material.record?.value.receipt === 'rejected' ||
-        material.record?.value.decision === 'blocked' ||
-        material.record?.value.assessment?.completeness === 'summary'
-      )
+      if (unsuitableSample(material.record?.value))
         throw new OperationError('rejected', 'recipe_sample_unavailable');
       materials.push({
         snapshotId: id,
@@ -1018,9 +1137,7 @@ export class SourceSplitService {
           const sample = await this.material(id, false);
           if (
             sample.sourceId !== source.subscriptionId ||
-            sample.record?.value.receipt === 'rejected' ||
-            sample.record?.value.decision === 'blocked' ||
-            sample.record?.value.assessment?.completeness === 'summary' ||
+            unsuitableSample(sample.record?.value) ||
             (await this.deps.workingCopyPending(id))
           ) {
             compatible = false;
@@ -1309,11 +1426,15 @@ export class SourceSplitService {
       return (
         plan.completeCoverage &&
         plan.groups.length === s.rows.length &&
-        plan.groups.every(
-          (g, i) =>
-            points.slice(g.start, g.end).join('') === s.rows[i]?.value.body &&
-            g.title === s.rows[i].value.titlePath,
-        )
+        plan.groups.every((g, i) => {
+          const row = s.rows[i]?.value;
+          if (g.title !== row?.titlePath) return false;
+          const body = points.slice(g.start, g.end).join('');
+          // Earlier publications omitted the final line break. Keep internal cuts exact.
+          return g.end === points.length
+            ? body.replace(/\r?\n$/u, '') === row.body.replace(/\r?\n$/u, '')
+            : body === row.body;
+        })
       );
     };
     const templates = ['whole', 'numbered', 'directory', 'headings'] as const;
@@ -1343,9 +1464,7 @@ export class SourceSplitService {
       (r) =>
         r.value.captureOrigin?.kind === 'subscription' &&
         r.value.captureOrigin.subscriptionId === sourceId &&
-        r.value.receipt !== 'rejected' &&
-        r.value.decision !== 'blocked' &&
-        r.value.assessment?.completeness !== 'summary',
+        !unsuitableSample(r.value),
     );
     const snapshots = [];
     for (const record of records) {
@@ -1430,29 +1549,42 @@ export class SourceSplitService {
       preferences.sourceSplitRecipes ?? EMPTY_SOURCE_SPLIT_CATALOG;
     const format = decision.format;
     const recipes = catalog.recipes.filter(
-      (r) =>
-        r.scope.kind === 'source' &&
-        r.scope.sourceId === sourceId &&
-        (r.match?.format === format ||
-          r.trials.some((t) => t.format === format)),
+      (r) => r.scope.kind === 'source' && r.scope.sourceId === sourceId,
     );
-    const active = recipes.filter((r) => r.status === 'enabled');
-    const previous = active.find((r) => r.recipeId === decision.recipeId);
+    // Legacy rules may have no stored format. The winning recipe ID still
+    // identifies them. Never replace an inactive or superseded version.
+    const previous = recipes.find(
+      (r) => r.status === 'enabled' && r.recipeId === decision.recipeId,
+    );
     if (
-      (active.length && !previous) ||
-      (!previous &&
-        (decision.recipeId || recipes.some((r) => r.status !== 'replaced')))
+      decision.recipeId
+        ? !previous
+        : decision.reason !== 'recipe_not_configured' ||
+          recipes.some(
+            (r) =>
+              r.status !== 'replaced' &&
+              r.status !== 'paused' &&
+              (r.match?.format === format ||
+                r.trials.some(
+                  (t) => t.format === format && t.expected === 'ready',
+                )),
+          )
     )
       return;
-    const rows = (catalog.observations ?? [])
+    const rows = currentObservations(
+      catalog,
+      sourceId,
+      recipes,
+      policy.reviewWindow,
+    )
       .filter(
         (o) =>
-          o.sourceId === sourceId &&
           o.format === format &&
           o.recipeId === previous?.recipeId &&
           o.recipeRevision === previous?.revision,
       )
       .slice(-Math.max(policy.reviewWindow, policy.samplesPerFormat));
+    if (!rows.some((o) => o.snapshotId === snapshotId)) return;
     const flagged = (o: (typeof rows)[number]) =>
       o.low || Boolean(o.quality && o.quality !== 'good');
     const window = rows.slice(-policy.reviewWindow);
@@ -1488,13 +1620,7 @@ export class SourceSplitService {
       )
         continue;
       const doc = (await this.deps.intake.read(row.snapshotId))?.value;
-      if (
-        !doc ||
-        doc.decision === 'blocked' ||
-        doc.receipt === 'rejected' ||
-        doc.assessment?.completeness === 'summary'
-      )
-        continue;
+      if (!doc || unsuitableSample(doc)) continue;
       if (
         doc.publication?.draft ||
         (await this.deps.workingCopyPending(row.snapshotId))
@@ -1596,7 +1722,7 @@ export class SourceSplitService {
           ...(previous ? {recipeId: previous.recipeId} : {}),
           ruleOnly: action === 'verify_rule',
         },
-        false,
+        undefined,
         {run, beforeCall},
       );
     } catch (error) {
@@ -1725,13 +1851,28 @@ export class SourceSplitService {
     frozen: FrozenSourceSplit,
   ): Promise<SourceSplitDecision> {
     const {text, sourceId, record} = await this.material(snapshotId, false);
-    const decision = chooseSourceSplit(text, {
-      ...frozen,
-      recipes: frozen.recipes.filter(
-        (r) => r.scope.kind !== 'document' || r.scope.snapshotId === snapshotId,
-      ),
-    });
-    if (sourceId && record?.value.assessment?.completeness !== 'summary') {
+    if (sectionPlan(text, record, snapshotId)) {
+      return {outcome: 'rule', reason: 'intake_sections'};
+    }
+    const decision = chooseSourceSplit(
+      text,
+      {
+        ...frozen,
+        recipes: frozen.recipes.filter(
+          (r) =>
+            r.scope.kind !== 'document' || r.scope.snapshotId === snapshotId,
+        ),
+      },
+      record?.value.origin === 'model' &&
+        intakeTargetSnapshot(record) === snapshotId
+        ? record.value.assessment?.structure
+        : undefined,
+    );
+    if (
+      decision.format &&
+      sourceId &&
+      record?.value.assessment?.completeness !== 'summary'
+    ) {
       await this.recordDecision(snapshotId, sourceId, frozen, decision);
     }
     return decision;
@@ -1753,6 +1894,19 @@ export class SourceSplitService {
     titles?: readonly string[],
     sourceText?: string,
   ) {
+    if (decision.reason === 'intake_sections') {
+      const {rows} = await this.prepare(snapshotId, 'intake_sections');
+      if (
+        rows.length !== bodies.length ||
+        rows.some(
+          (row, i) =>
+            row.value.body !== bodies[i] ||
+            (titles && row.value.titlePath !== titles[i]),
+        )
+      )
+        throw new OperationError('rejected', 'recipe_boundary_mismatch');
+      return;
+    }
     if (
       frozen.recipes.some(
         (r) => r.recipeId === decision.recipeId && r.scope.kind === 'document',
@@ -1762,7 +1916,7 @@ export class SourceSplitService {
     const text = sourceText ?? (await this.material(snapshotId, false)).text;
     if (!splitBoundaryIssue(text, bodies, titles)) return;
     const {sourceId} = await this.context(snapshotId);
-    if (sourceId)
+    if (sourceId && decision.format)
       await this.recordDecision(
         snapshotId,
         sourceId,
@@ -1774,13 +1928,22 @@ export class SourceSplitService {
   }
   public async prepare(
     snapshotId: string,
-    recipe: SourceSplitDefinition,
+    recipe: SourceSplitDefinition | 'intake_sections',
     includePrivate = false,
   ) {
-    if (recipe.execution === 'ai')
+    if (recipe !== 'intake_sections' && recipe.execution === 'ai')
       throw new OperationError('rejected', 'recipe_ai_required');
-    const {snapshot, text} = await this.material(snapshotId, includePrivate);
-    const {plan} = evaluateSourceSplit(text, recipe);
+    const {snapshot, text, record} = await this.material(
+      snapshotId,
+      includePrivate,
+    );
+    const partial = sectionPlan(text, record, snapshotId);
+    if ((recipe === 'intake_sections') !== !!partial)
+      throw new OperationError('conflict', 'recipe_receipt_not_accepted');
+    const plan =
+      recipe === 'intake_sections'
+        ? requireOperationValue(partial)
+        : evaluateSourceSplit(text, recipe).plan;
     if (plan.outcome !== 'ready')
       throw new OperationError('rejected', plan.reason);
     const whole = snapshot.structures[0]?.fragments.find(
@@ -1788,7 +1951,7 @@ export class SourceSplitService {
     );
     if (!whole)
       throw new OperationError('rejected', 'recipe_source_unavailable');
-    const prepared = prepareManualSplitInformationEntries(
+    const prepared = prepareRangeEntries(
       snapshot,
       plan.groups.map((g) => ({
         titlePath: g.title,
@@ -1800,10 +1963,14 @@ export class SourceSplitService {
           },
         ],
       })),
+      recipe !== 'intake_sections' && recipe.scope.kind === 'source'
+        ? 'source'
+        : 'manual',
     );
     if (!prepared)
       throw new OperationError('rejected', 'recipe_coverage_invalid');
     if (
+      recipe !== 'intake_sections' &&
       recipe.scope.kind === 'source' &&
       splitBoundaryIssue(
         text,
@@ -1812,10 +1979,16 @@ export class SourceSplitService {
       )
     )
       throw new OperationError('rejected', 'recipe_boundary_mismatch');
-    const rows = prepared.map((row) => ({
+    // Validate complete original coverage first, then materialize only the
+    // accepted rows. The source ranges retain their original offsets.
+    const selected = partial
+      ? prepared.filter((_, i) => partial.groups[i]?.keep)
+      : prepared;
+    const rows = selected.map((row, documentOrder) => ({
       ...row,
       value: {
         ...row.value,
+        documentOrder,
         splitRuleVersion: SOURCE_RECIPE_SPLIT_VERSION,
         chunkMode:
           plan.groups.length === 1 ? ('whole' as const) : ('split' as const),
@@ -1825,7 +1998,7 @@ export class SourceSplitService {
   }
   public async apply(
     snapshotId: string,
-    recipe: SourceSplitDefinition,
+    recipe: SourceSplitDefinition | 'intake_sections',
     includePrivate = false,
     recover = true,
     check?: (

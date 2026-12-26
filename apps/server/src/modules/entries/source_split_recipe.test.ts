@@ -44,6 +44,263 @@ const definition = (settings = collection): SourceSplitDefinition => ({
 });
 
 describe('source-bound split templates', () => {
+  it('does not split tutorial steps just because the heading template scores 100', () => {
+    const text =
+      '# Setup\n\n## 1 - Download\n\nFetch the latest build from the project.\n\n## 2 - Install\n\nRun the installer from the previous step.';
+    const match = learnSourceStructure([text]);
+    const multiple = {...definition(), match};
+    const single = {...definition(whole), match};
+    const frozen: FrozenSourceSplit = {
+      engine: SOURCE_SPLIT_ENGINE,
+      catalogRevision: 1,
+      recipes: [multiple],
+    };
+    expect(chooseSourceSplit(text, frozen)).toMatchObject({
+      outcome: 'rule',
+      score: 100,
+    });
+    expect(chooseSourceSplit(text, frozen, 'article')).toMatchObject({
+      outcome: 'ai',
+      reason: 'recipe_structure_conflict',
+    });
+    expect(
+      chooseSourceSplit(
+        text,
+        {...frozen, recipes: [multiple, single]},
+        'article',
+      ),
+    ).toMatchObject({outcome: 'rule', recipeId: single.recipeId});
+    expect(
+      inspectSourceStructure('# Dates\n\n2024 - 2025\n\n2025 - 2026')
+        .sectionCount,
+    ).toBeLessThan(2);
+  });
+  it('keeps repeated tables of short linked announcements as one directory', () => {
+    const table = (day: string) =>
+      '### ' +
+      day +
+      '\n\nNew releases.\n\n| Item | Summary |\n| [One](https://example.invalid/' +
+      day +
+      '/1) | First release. |\n| [Two](https://example.invalid/' +
+      day +
+      '/2) | Second release. |';
+    const a = '# Launches\n\n' + table('Monday') + '\n\n',
+      b = table('Tuesday');
+    expect(inspectSourceStructure(a + b).format).toBe(
+      'whole:0/reference-index',
+    );
+    expect(splitBoundaryIssue(a + b, [a + b])).toBe(false);
+    expect(splitBoundaryIssue(a + b, [a, b])).toBe(true);
+    expect(
+      inspectSourceStructure(a + b + '\n\nTwo pages of notes follow.').format,
+    ).not.toContain('reference-index');
+  });
+  it('filters out a whole-article match for numbered weekly columns with intervening sponsorship', () => {
+    const issue = [
+      '# The Roundup by Example - Example Newsletter',
+      '## Sample (Sponsored)',
+      'Ad text.',
+      '## 1 - Storage',
+      'The drive uses multiple independent copies.',
+      '## Training (Sponsored)',
+      'Sign up.',
+      '## 2 – Radio',
+      'The antenna has two separate channels.',
+      '## 3 — Lighting',
+      'The lamp has a power-saving mode.',
+      '## 4 - Chemistry',
+      'The samples react at a lower temperature.',
+    ].join('\n\n');
+    const article = issue
+      .replace('The Roundup by Example - Example Newsletter', 'Perform a test')
+      .replaceAll(/\d [-–—] /gu, '');
+    const plain = {
+      ...definition(whole),
+      match: learnSourceStructure([article]),
+    };
+    const multi = {
+      ...definition({...whole, template: 'headings', minimumEntries: 2}),
+      match: learnSourceStructure([issue]),
+    };
+    const frozen: FrozenSourceSplit = {
+      engine: SOURCE_SPLIT_ENGINE,
+      catalogRevision: 1,
+      recipes: [plain, multi],
+    };
+    expect(chooseSourceSplit(issue, frozen, 'collection')).toMatchObject({
+      outcome: 'rule',
+      format: 'headings:2/issue',
+      recipeId: multi.recipeId,
+      score: 100,
+    });
+    expect(evaluateSourceSplit(issue, plain).score).toBe(0);
+    const groups = evaluateSourceSplit(issue, multi).plan.groups;
+    expect(groups.map((g) => g.title)).toEqual([
+      'Storage',
+      'Radio',
+      'Lighting',
+      'Chemistry',
+    ]);
+    const bodies = groups.map((g) => issue.slice(g.start, g.end));
+    expect(bodies[0]).toBe(
+      '## 1 - Storage\n\nThe drive uses multiple independent copies.\n\n',
+    );
+    expect(bodies.join('')).not.toContain('Sponsored');
+    expect(
+      splitBoundaryIssue(
+        issue,
+        bodies,
+        groups.map((g) => g.title),
+      ),
+    ).toBe(false);
+    const incomplete = [...bodies];
+    incomplete[0] = bodies[0]?.slice(0, -3) ?? '';
+    expect(splitBoundaryIssue(issue, incomplete)).toBe(true);
+    const lead =
+      'An original observation about the drive, with a measured result.';
+    const expanded = issue.replace('## Sample (Sponsored)\n\nAd text.', lead);
+    const preserved = evaluateSourceSplit(expanded, multi).plan.groups;
+    expect(expanded.slice(preserved[0]?.start, preserved[0]?.end)).toContain(
+      lead,
+    );
+    expect(splitBoundaryIssue(issue, bodies.slice(1))).toBe(true);
+    expect(chooseSourceSplit(article, frozen, 'article').recipeId).toBe(
+      plain.recipeId,
+    );
+    expect(chooseSourceSplit(article, frozen, 'collection')).toMatchObject({
+      outcome: 'ai',
+      reason: 'recipe_structure_conflict',
+    });
+    expect(chooseSourceSplit(issue, frozen, 'article').outcome).toBe('ai');
+    expect(
+      chooseSourceSplit(
+        article,
+        {
+          ...frozen,
+          recipes: [
+            {...plain, scope: {kind: 'document', snapshotId: randomUUID()}},
+          ],
+        },
+        'collection',
+      ).outcome,
+    ).toBe('rule');
+  });
+  it('checks both sides of a signed quote and keeps commentary with its quote', () => {
+    const rule = '\n\n✦ ✦ ✦\n\n';
+    const credit = '[Jane Parker:](https://example.invalid/view)';
+    const quote = credit + '\n\n> Costs fell.';
+    const before = 'A technical guide.';
+    const after = 'A new report on local transport.';
+    const text = [before, quote, after].join(rule);
+    expect(splitBoundaryIssue(text, [text])).toBe(true);
+    expect(evaluateSourceSplit(text, definition(whole)).plan.outcome).toBe(
+      'review',
+    );
+    expect(
+      splitBoundaryIssue(text, [before + rule, quote + rule + after]),
+    ).toBe(true);
+    expect(
+      splitBoundaryIssue(text, [before + rule + quote, rule + after]),
+    ).toBe(true);
+    expect(splitBoundaryIssue(text, [before, rule + quote, rule + after])).toBe(
+      false,
+    );
+    expect(splitBoundaryIssue(text, [before + rule, quote + rule, after])).toBe(
+      false,
+    );
+    for (const article of [
+      text.replace(quote, quote + '\n\nThe author discusses this observation.'),
+      text.replace(credit, 'Here is an example:'),
+      '~~~md\n' + text + '\n~~~',
+    ])
+      expect(splitBoundaryIssue(article, [article])).toBe(false);
+  });
+  it('routes an issue without a contents list separately and checks every column', () => {
+    const article =
+      '# Packet routing\n\n## Design\n\nThe packet follows the selected route.\n\n## Results\n\nThe latency remains low over the next hop.';
+    const issue = [
+      '# EP17: Packet routing - Synthetic Newsletter',
+      '## Free Live Workshop',
+      '[Register for free](https://example.invalid/register)',
+      '## Packet routing',
+      'The packet follows the selected route.',
+      '## Video',
+      '---',
+      '## A compiler',
+      'The compiler emits a compact representation.',
+      '1. Parse',
+      '2. Compile',
+      '3. Link',
+    ].join('\n\n');
+    const ordinary = {
+      ...definition(whole),
+      match: learnSourceStructure([article]),
+    };
+    const columns = {
+      ...definition({...whole, template: 'headings', minimumEntries: 2}),
+      match: learnSourceStructure([issue]),
+    };
+    const frozen: FrozenSourceSplit = {
+      engine: SOURCE_SPLIT_ENGINE,
+      catalogRevision: 1,
+      recipes: [ordinary],
+    };
+    expect(
+      scoreSourceStructure(inspectSourceStructure(issue), ordinary.match).score,
+    ).toBe(0);
+    expect(chooseSourceSplit(issue, frozen).outcome).toBe('ai');
+    const both = {...frozen, recipes: [ordinary, columns]};
+    expect(
+      chooseSourceSplit(article.replace('# Packet', '# EP18: Packet'), both)
+        .recipeId,
+    ).toBe(ordinary.recipeId);
+    expect(chooseSourceSplit(issue, both)).toMatchObject({
+      outcome: 'rule',
+      recipeId: columns.recipeId,
+    });
+    const groups = evaluateSourceSplit(issue, columns).plan.groups;
+    const titles = groups.map((g) => g.title);
+    const bodies = groups.map((g) => issue.slice(g.start, g.end));
+    expect(titles).toEqual(['Packet routing', 'A compiler']);
+    expect(bodies[0]).toBe(
+      '## Packet routing\n\nThe packet follows the selected route.\n\n',
+    );
+    expect(bodies[1]).toBe(issue.slice(issue.indexOf('## A compiler')));
+    expect(splitBoundaryIssue(issue, bodies, titles)).toBe(false);
+    expect(splitBoundaryIssue(issue, [issue])).toBe(true);
+    expect(splitBoundaryIssue(issue, bodies, [...titles].reverse())).toBe(true);
+    expect(
+      splitBoundaryIssue(issue, issue.split(/(?=## Free Live Workshop)/u)),
+    ).toBe(true);
+    expect(inspectSourceStructure(issue.replaceAll('## ', '### ')).format).toBe(
+      'headings:3/issue',
+    );
+  });
+  it('sends independent untitled blocks to AI without inventing a boundary', () => {
+    const text = [
+      'Redis stores keys. Redis supports expiration.',
+      'Kubernetes schedules pods. Kubernetes checks node capacity.',
+      'Postgres stores rows. Postgres indexes each column.',
+    ].join('\n\n');
+    const single = text.replaceAll(/Postgres|Kubernetes/gu, 'Redis');
+    const recipe = {
+      ...definition(whole),
+      match: learnSourceStructure([single]),
+    };
+    const frozen: FrozenSourceSplit = {
+      engine: SOURCE_SPLIT_ENGINE,
+      catalogRevision: 1,
+      recipes: [recipe],
+    };
+    expect(chooseSourceSplit(single, frozen).outcome).toBe('rule');
+    expect(chooseSourceSplit(text, frozen)).toMatchObject({
+      outcome: 'ai',
+      format: 'whole:0/mixed',
+    });
+    expect(
+      chooseSourceSplit(single + '\n\n~~~\n' + text + '\n~~~', frozen).outcome,
+    ).toBe('rule');
+  });
   it('distinguishes a link roundup from a continuous article with the same citations', () => {
     const a =
       '# Weekend link roundup\n\nA study of the oceans. [One](https://example.invalid/a)\n\nA second ocean measurement. [Two](https://example.invalid/b)\n\n';
@@ -96,7 +353,8 @@ describe('source-bound split templates', () => {
     expect(structure.sectionCount).toBe(2);
     expect(structure.format).toContain('/illustrated-series');
     expect(splitBoundaryIssue(text, [text])).toBe(true);
-    expect(splitBoundaryIssue(text, [a, b])).toBe(false);
+    expect(splitBoundaryIssue(text, [a, b])).toBe(true);
+    expect(splitBoundaryIssue(text, [review('I', 'Alpha'), b])).toBe(false);
     const cut = a.indexOf('[Review]');
     expect(
       splitBoundaryIssue(text, [text.slice(0, cut), text.slice(cut)]),
@@ -107,6 +365,62 @@ describe('source-bound split templates', () => {
     expect(
       inspectSourceStructure('~~~md\n' + text + '\n~~~').format,
     ).not.toContain('illustrated-series');
+  });
+
+  it('keeps the end of an indexed essay with its body when the link columns have dividers', () => {
+    const essay = [
+      '# Magazine',
+      '# Contents',
+      '- [Calibration](#calibration)\n- [Links](#links)\n- [Archive](#archive)',
+      '# Calibration ( permalink )',
+      'We tested the prototype at three different temperatures.',
+      'The final reading agreed with the calibration standard.',
+    ].join('\n\n');
+    const ending = '\n\nThe last run also confirmed the result after cooling.';
+    const extras = [
+      '---',
+      '# Links ( permalink )',
+      '![cover](https://example.invalid/image)',
+      '- Pressure [https://example.invalid/a](https://example.invalid/a)',
+      '- Speed [https://example.invalid/b](https://example.invalid/b)',
+      '---',
+      '![Archive shelf](https://example.invalid/shelf)',
+      '# Archive ( permalink )',
+      '#2yrsago First [https://example.invalid/c](https://example.invalid/c)',
+      '#1yrago Second [https://example.invalid/d](https://example.invalid/d)',
+      '---',
+      '# Colophon',
+      'Publication information.',
+    ].join('\n\n');
+    const body = essay + ending + '\n\n' + extras;
+    const rule = {
+      ...definition(whole),
+      match: learnSourceStructure([body.replaceAll('---', '')]),
+    };
+    expect(
+      chooseSourceSplit(body, {
+        engine: SOURCE_SPLIT_ENGINE,
+        catalogRevision: 1,
+        recipes: [rule],
+      }),
+    ).toMatchObject({
+      outcome: 'rule',
+      score: 100,
+      format: 'whole:1/indexed-article',
+    });
+    expect(evaluateSourceSplit(body, rule).plan.groups).toEqual([
+      {title: 'Calibration', start: 0, end: Array.from(body).length},
+    ]);
+    expect(splitBoundaryIssue(body, [essay, ending + '\n\n' + extras])).toBe(
+      true,
+    );
+    const withDiscussion = body.replace(
+      '# Archive',
+      'The archive also contradicts the original measurements.\n\n# Archive',
+    );
+    expect(inspectSourceStructure(withDiscussion).format).not.toBe(
+      'whole:1/indexed-article',
+    );
   });
 
   it('matches indexed works independently of navigation and verifies actual boundaries and titles', () => {
@@ -353,6 +667,42 @@ describe('source-bound split templates', () => {
       {title: 'Field notes', start: 0, end: Array.from(single).length},
     ]);
   });
+  it('matches a chaptered guide by its headline and preserves real issue boundaries', () => {
+    const intro = '\n\n- Lens design\n- Field tests\n\n';
+    const a = '## Lens design\n\nAn explanation of the optical path.\n\n';
+    const b = '## Field tests\n\nMeasurements from a separate experiment.';
+    const guide = '# Camera optics' + intro + a + b;
+    const ordinary = definition(whole);
+    ordinary.match = learnSourceStructure([guide]);
+    for (const suffix of [
+      ' - Sample Newsletter',
+      ' — Sample Weekly',
+      ' | 示例周刊',
+    ]) {
+      const text = guide.replace('Camera optics', 'Camera optics' + suffix);
+      expect(
+        chooseSourceSplit(text, {
+          engine: SOURCE_SPLIT_ENGINE,
+          catalogRevision: 1,
+          recipes: [ordinary],
+        }),
+      ).toMatchObject({
+        format: 'headings:2',
+        recipeId: ordinary.recipeId,
+        outcome: 'rule',
+      });
+    }
+    const first = '# Weekly optics - Sample Newsletter' + intro + a;
+    const second = '---\n\n' + b;
+    const text = first + second;
+    expect(inspectSourceStructure(text).format).toBe('headings:2/issue');
+    expect(splitBoundaryIssue(text, [a + '---\n\n', b])).toBe(false);
+    expect(splitBoundaryIssue(text, [first, second])).toBe(true);
+    expect(
+      splitBoundaryIssue(text, [first.slice(0, -9), first.slice(-9) + second]),
+    ).toBe(true);
+  });
+
   it('learns annual collections separately from reports with the same headings and links', () => {
     const body =
       '\n\n## The first result\n\nA team compared its [observations](https://example.invalid/alpha).\n\n## The second result\n\nAnother team published a [different measurement](https://example.invalid/beta).';
@@ -530,6 +880,27 @@ describe('source-bound split templates', () => {
         inspectSourceStructure('# A\n\n## Section\n\nText\n\n## Next\n\nText'),
         learned.match,
       ).score,
+    ).toBeLessThan(80);
+  });
+  it('matches older whole-text constraints without rewarding unrelated zero features', () => {
+    const structure = inspectSourceStructure(
+      'One paragraph of continuous prose.',
+    );
+    const conditions = [
+      {feature: 'headingLevel' as const, min: 0, max: 0, weight: 20},
+      {feature: 'sectionCount' as const, min: 0, max: 1, weight: 20},
+      {feature: 'numberedRatio' as const, min: 0, max: 0.1, weight: 30},
+      {feature: 'linkedRatio' as const, min: 0, max: 0.1, weight: 30},
+    ];
+    expect(scoreSourceStructure(structure, {conditions}).score).toBe(100);
+    expect(
+      scoreSourceStructure(structure, {conditions: conditions.slice(2)}).score,
+    ).toBe(0);
+    expect(
+      scoreSourceStructure(structure, {conditions, format: 'headings:2'}).score,
+    ).toBe(0);
+    expect(
+      scoreSourceStructure(inspectSourceStructure(digest), {conditions}).score,
     ).toBeLessThan(80);
   });
   it('treats coverage and unclosed code as hard failures even with a perfect structural score', () => {

@@ -1,17 +1,27 @@
 import {z} from 'zod';
-import {reportEditSchema, reportRequestSchema} from './report_contract.js';
+import {
+  reportEditSchema,
+  reportRequestSchema,
+  reportListSchema,
+} from './report_contract.js';
+import type {ReportPipeline} from './report_pipeline.js';
 import type {ReportService} from './report_service.js';
 import type {ExecutionAuthority} from './execution_authority.js';
 import {OperationError} from './operation_error.js';
 
-const selected = z.object({reportId: z.uuid()}).strict();
+const selected = z
+  .object({
+    reportId: z.uuid(),
+    publishedVersion: z.number().int().positive().optional(),
+  })
+  .strict();
 const versioned = {
   reportId: z.uuid(),
   expectedVersion: z.number().int().positive(),
 };
 export const reportReadCommandSchemas = {
   report_preview: reportRequestSchema,
-  reports_list: z.object({prioritizeActive: z.boolean().optional()}).strict(),
+  reports_list: reportListSchema,
   report_read: selected,
   report_export: selected,
 };
@@ -34,7 +44,13 @@ export class ReportCommands {
   public constructor(
     private readonly authority: ExecutionAuthority,
     private readonly reports: ReportService,
+    private readonly pipeline?: ReportPipeline,
   ) {}
+  private publications() {
+    if (!this.pipeline)
+      throw new OperationError('rejected', 'research_unavailable');
+    return this.pipeline;
+  }
   public async execute(name: string, input: unknown) {
     switch (name) {
       case 'report_preview':
@@ -42,21 +58,28 @@ export class ReportCommands {
           this.authority,
           parse(reportReadCommandSchemas.report_preview, input),
         );
-      case 'reports_list':
-        return this.reports.list(
-          this.authority,
-          parse(reportReadCommandSchemas.reports_list, input).prioritizeActive,
-        );
+      case 'reports_list': {
+        const q = parse(reportReadCommandSchemas.reports_list, input);
+        if (q.view === 'published')
+          return this.publications().publications(this.authority, q);
+        if (q.unreadOnly)
+          throw new OperationError('invalid_input', 'invalid_report_input');
+        return this.reports.list(this.authority, q.prioritizeActive, q);
+      }
       case 'report_read':
-        return this.reports.read(
-          this.authority,
-          parse(selected, input).reportId,
-        );
-      case 'report_export':
-        return this.reports.export(
-          this.authority,
-          parse(selected, input).reportId,
-        );
+      case 'report_export': {
+        const {reportId, publishedVersion} = parse(selected, input);
+        if (publishedVersion !== undefined)
+          return this.publications().publication(
+            this.authority,
+            reportId,
+            publishedVersion,
+            name === 'report_export',
+          );
+        return name === 'report_read'
+          ? this.reports.read(this.authority, reportId)
+          : this.reports.export(this.authority, reportId);
+      }
       case 'report_create': {
         const r = parse(reportOwnerCommandSchemas.report_create, input);
         return this.reports.create(this.authority, r.requestKey, r.request);

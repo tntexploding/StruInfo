@@ -113,6 +113,7 @@ export interface InformationEntrySearchIndexRepositoryPort {
     entries: readonly CurrentInformationEntry[],
     provider: string,
     model: string,
+    signal?: AbortSignal,
   ): Promise<
     ReadonlyMap<string, {digest: string; chunks: readonly SearchVector[]}>
   >;

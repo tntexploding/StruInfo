@@ -14,6 +14,7 @@ import {
   type SourceConnectorDocument,
 } from '../../modules/subscriptions/source_connector.js';
 import {plainHtml} from './history_markup.js';
+import {checkSourceAccess} from './source_access.js';
 import {
   decodePublicJsonApiUrl,
   isBlockedJsonApiAddress,
@@ -181,6 +182,7 @@ export class McpSourceConnector implements SourceConnectorPort {
             ? AbortSignal.any([signal, init.signal])
             : signal,
         });
+        await checkSourceAccess(response);
         if (!response.body) return response;
         let size = 0;
         return new Response(
@@ -279,20 +281,21 @@ export class McpSourceConnector implements SourceConnectorPort {
               ? String(rawId)
               : rawId;
           const content = readPath(row, config.bodyPath);
+          if (request.liveNews && content === null) continue;
           if (
             typeof id !== 'string' ||
             !id ||
             id.length > 500 ||
             typeof content !== 'string' ||
-            !content.trim() ||
             content.length > 100_000
           )
             throw new SourceConnectorError('connector_result_invalid');
-          if (seenIds.has(id)) continue;
-          seenIds.add(id);
           const body =
             config.bodyFormat === 'html' ? plainHtml(content) : content.trim();
+          if (!body && request.liveNews) continue;
           if (!body) throw new SourceConnectorError('connector_result_invalid');
+          if (seenIds.has(id)) continue;
+          seenIds.add(id);
           const rawTitle = config.titlePath
             ? readPath(row, config.titlePath)
             : undefined;

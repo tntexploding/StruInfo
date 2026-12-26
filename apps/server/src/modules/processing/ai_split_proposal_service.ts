@@ -4,11 +4,17 @@ import {
   splitInputPackets,
   linkedSentenceParts,
 } from './ai_split_input.js';
+import {collectionBodyRanges} from './publication_context.js';
 import {
   MAXIMUM_ENTRY_BODY_CODE_POINTS,
+  generatedEntryTitle,
   type MaterializedEvidenceSnapshot,
 } from '../entries/information_entry.js';
-import {MAXIMUM_AI_SPLIT_FRAGMENTS} from './ai_split_proposal.js';
+import {
+  AiSplitProposalProviderError,
+  MAXIMUM_AI_SPLIT_ENTRIES,
+  MAXIMUM_AI_SPLIT_FRAGMENTS,
+} from './ai_split_proposal.js';
 import type {BlobStore} from '../../storage/blob_store.js';
 import {
   aiSplitEvidenceFragments,
@@ -130,9 +136,12 @@ export class AiSplitProposalService implements AiSplitProposalServicePort {
       snapshot,
       this.#dependencies.blobStore,
     );
-    const sectionFragments = orderedSectionFragments(materialized);
-    const packets = splitInputPackets(sectionFragments, materialized);
-    const sections = providerSections(sectionFragments, materialized);
+    const ranges =
+      collectionBodyRanges(materialized.structures[0]?.normalizedText ?? '') ??
+      null;
+    const sectionFragments = orderedSectionFragments(materialized, ranges);
+    const packets = splitInputPackets(sectionFragments, materialized, ranges);
+    const sections = packetSections(packets);
     if (packets.length > MAXIMUM_AI_SPLIT_FRAGMENTS)
       throw new AiSplitProposalServiceError('ai_split_input_unsupported');
     const whole =
@@ -150,23 +159,32 @@ export class AiSplitProposalService implements AiSplitProposalServicePort {
     const {sections, packets, whole} = input;
     const generated = await this.#dependencies.provider.proposeSplit(sections);
     let nextOrdinal = 0;
-    for (const group of generated.groups) {
+    for (const [index, group] of generated.groups.entries()) {
       if (
         !Number.isSafeInteger(group.startOrdinal) ||
         !Number.isSafeInteger(group.endOrdinal) ||
         group.startOrdinal !== nextOrdinal ||
         group.endOrdinal < group.startOrdinal ||
-        group.endOrdinal >= sections.length
+        group.endOrdinal >= sections.length ||
+        (sections[group.startOrdinal]?.collectionTitle !== undefined &&
+          group.endOrdinal !== group.startOrdinal)
       )
-        throw new AiSplitProposalServiceError('ai_provider_invalid_response');
+        throw new AiSplitProposalProviderError(
+          'ai_provider_invalid_response',
+          'groups.' + String(index) + '.range:invalid',
+        );
       nextOrdinal = group.endOrdinal + 1;
     }
     if (nextOrdinal !== sections.length)
-      throw new AiSplitProposalServiceError('ai_provider_invalid_response');
+      throw new AiSplitProposalProviderError(
+        'ai_provider_invalid_response',
+        'groups:incomplete_coverage',
+      );
     const payload = storedPayload(
       this.#dependencies.provider,
       generated.groups.map((group) => ({
-        titlePath: group.titlePath,
+        titlePath:
+          sections[group.startOrdinal]?.collectionTitle ?? group.titlePath,
         fragmentIds: whole
           ? [whole.fragmentId]
           : packets
@@ -178,9 +196,13 @@ export class AiSplitProposalService implements AiSplitProposalServicePort {
           ? {
               fragmentRanges: [
                 {
+                  // v1 proposals partition the source up to each end. The
+                  // exact evidence starts are recovered from the same outline.
                   startCodePoint:
-                    packets[group.startOrdinal]?.[0]?.codePointRange.start ??
-                    -1,
+                    group.startOrdinal === 0
+                      ? 0
+                      : (packets[group.startOrdinal - 1]?.at(-1)?.codePointRange
+                          .end ?? -1),
                   endCodePoint:
                     packets[group.endOrdinal]?.at(-1)?.codePointRange.end ?? -1,
                 },
@@ -302,7 +324,12 @@ export class AiSplitProposalService implements AiSplitProposalServicePort {
         expectedVersion: 2,
         status: 'failed',
         currentStage: 'split',
-        currentStep: '拆分提案生成失败',
+        currentStep:
+          error instanceof AiSplitProposalProviderError &&
+          error.detail &&
+          /^[a-zA-Z0-9_.@:,;-]{1,120}$/u.test(error.detail)
+            ? '拆分校验失败：' + error.detail
+            : '拆分提案生成失败',
         completedUnits: 0,
         totalUnits: 1,
         errorCode: providerErrorCode(error),
@@ -438,15 +465,20 @@ export class AiSplitProposalService implements AiSplitProposalServicePort {
 
 export function orderedSectionFragments(
   snapshot: Readonly<MaterializedEvidenceSnapshot>,
+  ranges = collectionBodyRanges(snapshot.structures[0]?.normalizedText ?? '') ??
+    null,
 ) {
   const structure = snapshot.structures[0];
   if (structure === undefined)
+    throw new AiSplitProposalServiceError('ai_split_input_unsupported');
+  if (ranges && ranges.length > MAXIMUM_AI_SPLIT_ENTRIES)
     throw new AiSplitProposalServiceError('ai_split_input_unsupported');
   let sections = aiSplitEvidenceFragments(snapshot);
   // CommonMark may expose hundreds of chart cells. An exact document Fragment
   // preserves all bytes and provenance without manufacturing standalone entries.
   if (
     sections.length > MAXIMUM_AI_SPLIT_FRAGMENTS ||
+    ranges ||
     splitReadingPackets(sections).length > MAXIMUM_AI_SPLIT_FRAGMENTS ||
     sections.some(
       (s) => linkedSentenceParts(s.nodeKind, s.selectedText).length > 1,
@@ -460,6 +492,8 @@ export function orderedSectionFragments(
         f.codePointRange.end ===
           Array.from(structure.normalizedText ?? '').length,
     );
+    if (!whole && ranges)
+      throw new AiSplitProposalServiceError('ai_split_input_unsupported');
     if (whole) sections = [whole];
   }
   const codePoints = sections.reduce(
@@ -469,7 +503,8 @@ export function orderedSectionFragments(
   if (
     sections.length < 1 ||
     sections.length > MAXIMUM_AI_SPLIT_FRAGMENTS ||
-    splitReadingPackets(sections).length > MAXIMUM_AI_SPLIT_FRAGMENTS ||
+    (!ranges &&
+      splitReadingPackets(sections).length > MAXIMUM_AI_SPLIT_FRAGMENTS) ||
     codePoints > MAXIMUM_ENTRY_BODY_CODE_POINTS
   ) {
     throw new AiSplitProposalServiceError('ai_split_input_unsupported');
@@ -480,11 +515,17 @@ export function providerSections(
   fragments: ReturnType<typeof orderedSectionFragments>,
   snapshot?: Readonly<MaterializedEvidenceSnapshot>,
 ): readonly Readonly<AiSplitProposalSection>[] {
+  return packetSections(splitInputPackets(fragments, snapshot));
+}
+function packetSections(packets: ReturnType<typeof splitInputPackets>) {
   return Object.freeze(
-    splitInputPackets(fragments, snapshot).map((packet, ordinal) =>
+    packets.map((packet, ordinal) =>
       Object.freeze({
         ordinal,
         text: packet.map((fragment) => fragment.selectedText).join('\n\n'),
+        ...(packet[0]?.collectionTitle
+          ? {collectionTitle: generatedEntryTitle(packet[0].collectionTitle)}
+          : {}),
       }),
     ),
   );

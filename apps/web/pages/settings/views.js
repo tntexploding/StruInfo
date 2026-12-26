@@ -18,10 +18,19 @@ export function toggle(d, key, title, note = '', disabled = false) {
     key,
   );
 }
-export function number(d, key, title, min, max, unit = '', note = '') {
+export function number(
+  d,
+  key,
+  title,
+  min,
+  max,
+  unit = '',
+  note = '',
+  step = 1,
+) {
   return row(
     title,
-    `<input type="number" required id="${ident(key)}" data-bind="${key}" value="${get(d, key)}" min="${min}" max="${max}" step="1">${unit ? '<span class="control-unit">' + unit + '</span>' : ''}`,
+    `<input type="number" required id="${ident(key)}" data-bind="${key}" value="${get(d, key)}" min="${min}" max="${max}" step="${step}">${unit ? '<span class="control-unit">' + unit + '</span>' : ''}`,
     note,
     key,
   );
@@ -110,6 +119,31 @@ export function page(id, d) {
             '次',
             '新任务使用此次数，从已保存的进度继续。',
           ),
+        'ai-card',
+      ),
+      card(
+        '累计费用上限',
+        number(
+          d,
+          'answerLimitCny',
+          'AI 问答',
+          0,
+          10000,
+          '元',
+          `已用约 ${Number(d.answerSpentCny).toFixed(4)} 元。联网搜索和向量另计。`,
+          0.01,
+        ) +
+          number(
+            d,
+            'reportLimitCny',
+            'AI 报告',
+            0,
+            10000,
+            '元',
+            `已用约 ${Number(d.reportSpentCny).toFixed(4)} 元。手动和定时生成共用。`,
+            0.01,
+          ) +
+          '<p class="field-note">填 0 暂停对应功能。修改上限会保留已用金额。</p>',
         'ai-card',
       ),
       card(
@@ -218,7 +252,7 @@ export function page(id, d) {
         openRow('手动拆分', 'manual-split', '设置规则'),
         'full-width',
       ),
-      `<p class="settings-section-note full-width">来源的接收时间、拆分方案和附加提示词在 <a class="section-link" href="..#/sources">源管理 ${icon('arrow')}</a> 中调整。</p>`,
+      `<p class="settings-section-note full-width">来源的接收时间、拆分方案和附加提示词在 <a class="section-link" href="#/sources">源管理 ${icon('arrow')}</a> 中调整。</p>`,
     ].join('');
   if (id === 'vocabulary')
     return [
@@ -293,7 +327,7 @@ export function page(id, d) {
             `通知至少间隔 ${d.notices.intervalMinutes} 分钟 · ${e(d.notices.quietFrom)}—${e(d.notices.quietTo)} 免打扰。`,
           ),
       ),
-      `<p class="settings-section-note full-width">报告时间和发布方式在 <a class="section-link" href="..#/database">数据库 ${icon('arrow')}</a> 中设置。外部推送尚未接入。</p>`,
+      `<p class="settings-section-note full-width">报告时间和发布方式在 <a class="section-link" href="#/database">数据库 ${icon('arrow')}</a> 中设置。外部推送尚未接入。</p>`,
     ].join('');
   return [
     card(

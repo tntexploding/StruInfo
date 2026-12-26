@@ -7,6 +7,8 @@ import {
   ingestionSettingsSchema,
   type IngestionOrigin,
 } from '../../../application/ingestion_contract.js';
+import {DEFAULT_SOURCE_RECEIVING} from '../../../modules/subscriptions/source_receiving.js';
+import {researchSettingsSchema} from '../../../application/research_contract.js';
 import {
   PostgresIngestionRepository,
   recordIngestionCapture,
@@ -64,6 +66,116 @@ function row(settings: unknown) {
   };
 }
 describe('PostgreSQL ingestion adapter', () => {
+  it('alerts once for a public live headline or body matching the configured source and term', async () => {
+    const capture = createSyntheticEvidenceCapture();
+    const origin = {kind: 'subscription' as const, subscriptionId: SUB};
+    const reception = {
+      channel: 'live' as const,
+      title: '央行公告',
+      strategy: {...DEFAULT_SOURCE_RECEIVING, contentMode: 'news' as const},
+    };
+    for (const [term, source, expected] of [
+      ['降息', 'synthetic', 1],
+      ['央行', '', 1],
+      ['加息', '', 0],
+      ['降息', 'excluded', 0],
+    ] as const) {
+      const settings = researchSettingsSchema.parse({
+        notices: {
+          enabled: true,
+          sources: source ? [source] : [],
+          urgentTerms: [term],
+        },
+      });
+      let count = 0;
+      const client = new SqlFake((sql) =>
+        sql.includes('processing_document_intake')
+          ? {rowCount: ++count === 1 ? 1 : 0}
+          : sql.includes('SELECT')
+            ? {
+                rows: [
+                  {
+                    value_text: JSON.stringify({
+                      kind: 'settings',
+                      watchSince: '2040-01-01T00:00:00.000Z',
+                      settings,
+                    }),
+                  },
+                ],
+              }
+            : {rowCount: 1},
+      );
+      const newsBlobs = {
+        read: () => Promise.resolve(new TextEncoder().encode('今日宣布降息。')),
+      };
+      for (let i = 0; i < 2; i++)
+        await recordIngestionCapture(client, capture, origin, {
+          reception,
+          newsBlobs,
+        });
+      const notices = client.calls.filter((c) =>
+        c.sql.startsWith('INSERT INTO struinfo.research_pipeline_record'),
+      );
+      expect(notices).toHaveLength(expected);
+      if (expected)
+        expect(JSON.parse(String(notices[0]?.parameters[2]))).toMatchObject({
+          urgent: true,
+          read: false,
+          entryIds: [],
+          newsSnapshotId: capture.snapshot.snapshotId,
+        });
+      expect(
+        client.calls.some((c) => c.sql.includes('processing_ingestion_item')),
+      ).toBe(false);
+    }
+  });
+  it('admits a new live news receipt without a queue, policy lookup or claimed reviewer', async () => {
+    let inserts = 0;
+    const client = new SqlFake(() => ({rowCount: ++inserts === 1 ? 1 : 0}));
+    const capture = createSyntheticEvidenceCapture();
+    const origin = {kind: 'subscription' as const, subscriptionId: SUB};
+    const reception = {
+      channel: 'live' as const,
+      strategy: {...DEFAULT_SOURCE_RECEIVING, contentMode: 'news' as const},
+    };
+    await recordIngestionCapture(client, capture, origin, {reception});
+    await recordIngestionCapture(client, capture, origin, {reception});
+    expect(client.calls).toHaveLength(2);
+    for (const call of client.calls) {
+      expect(call.sql).toContain('processing_document_intake');
+      expect(call.sql).toContain('ON CONFLICT DO NOTHING');
+      expect(JSON.parse(String(call.parameters[2]))).toEqual({
+        receipt: 'accepted',
+        decision: 'admitted',
+        origin: 'system',
+        reason: '',
+        preparation: 'received',
+        captureOrigin: origin,
+        reception,
+      });
+    }
+  });
+  it('keeps historical, manual and review-only news subject to receipt review', async () => {
+    const strategy = {
+      ...DEFAULT_SOURCE_RECEIVING,
+      contentMode: 'news' as const,
+    };
+    for (const channel of ['history', 'manual', 'live'] as const) {
+      const client = new SqlFake();
+      await recordIngestionCapture(
+        client,
+        createSyntheticEvidenceCapture(),
+        channel === 'manual'
+          ? {kind: 'upload'}
+          : {kind: 'subscription', subscriptionId: SUB},
+        {reception: {channel, strategy}, reviewOnly: channel === 'live'},
+      );
+      expect(JSON.parse(String(client.calls[0]?.parameters[2]))).toMatchObject({
+        receipt: 'pending',
+        decision: 'pending',
+      });
+    }
+  });
   it('keeps explicit historical backfills pending even under enabled automatic policy', async () => {
     const client = new SqlFake((sql) =>
       sql.startsWith('SELECT')
@@ -211,7 +323,7 @@ describe('PostgreSQL ingestion adapter', () => {
       "d.state_text::jsonb->>'receipt' = 'rejected'",
     );
     expect(client.calls.at(-1)?.sql).toContain(
-      'created_at DESC,snapshot_id DESC',
+      'i.created_at DESC,i.snapshot_id DESC',
     );
     expect(client.calls.at(-1)?.parameters.slice(3)).toEqual([
       '2040-01-01T00:00:00.000Z',

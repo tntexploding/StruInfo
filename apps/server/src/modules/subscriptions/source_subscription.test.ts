@@ -11,13 +11,18 @@ import {
   type ReviewPreferencesStore,
 } from '../../storage/review_preferences_store.js';
 import {
+  SourceConnectorError,
   SourceConnectorRegistry,
   type SourceConnectorImportDependencies,
   type SourceConnectorImportInput,
   type SourceConnectorReadRequest,
   type SourceConnectorReadResult,
 } from './source_connector.js';
-import {SourceSubscriptionService} from './source_subscription.js';
+import {
+  SourceSubscriptionService,
+  type SourceSubscriptionServiceDependencies,
+} from './source_subscription.js';
+import {DEFAULT_SOURCE_RECEIVING} from './source_receiving.js';
 
 const WORKSPACE_ID = '11111111-1111-4111-8111-111111111111';
 const SUBSCRIPTION_ID = '22222222-2222-4222-8222-222222222222';
@@ -26,6 +31,92 @@ const SAME_CONTENT_COMMIT_SHA = 'b'.repeat(40);
 const CHANGED_COMMIT_SHA = 'c'.repeat(40);
 
 describe('SourceSubscriptionService', () => {
+  it('applies the configured channel filter and skips only empty or restricted live flashes before import', async () => {
+    const item = (externalId: string, title: string, body: string) => {
+      const canonicalUri = 'https://example.invalid/' + externalId;
+      return {
+        externalId,
+        canonicalUri,
+        version: '1',
+        mediaType: 'application/atom+xml',
+        profile: 'commonmark-v1' as const,
+        sourceUtf8: new TextEncoder().encode(
+          '# ' +
+            title +
+            '\n\n' +
+            body +
+            '\n\n[查看原始条目](' +
+            canonicalUri +
+            ')\n',
+        ),
+      };
+    };
+    const good = item('1', '科技', '新款处理器发布。');
+    const read = vi.fn((request: SourceConnectorReadRequest) =>
+      Promise.resolve({
+        status: 'changed' as const,
+        cursor: request.previousCursor ? 'filtered' : 'next',
+        documents: request.previousCursor
+          ? [item('7', '科技', '')]
+          : [
+              good,
+              item('2', '科技', ''),
+              item('3', '科技', '本文仅限付费会员可读'),
+              {
+                ...item('4', '科技', '预览'),
+                accessRestriction: 'paid' as const,
+              },
+              item('5', '交通', '道路施工'),
+              item('6', '科技活动', '报名'),
+            ],
+      }),
+    );
+    const imported = vi.fn(
+      (
+        _deps: SourceConnectorImportDependencies,
+        input: SourceConnectorImportInput,
+      ) => {
+        expect(input.liveNews).toBe(true);
+        expect(input.result.documents).toEqual([good]);
+        return Promise.resolve({
+          status: 'complete' as const,
+          documents: [
+            {
+              externalId: '1',
+              outcome: 'created' as const,
+              resourceId: WORKSPACE_ID,
+              snapshotId: SUBSCRIPTION_ID,
+            },
+          ],
+        });
+      },
+    );
+    const {service} = rssConcurrencyService(read, imported);
+    await service.replace(0, [
+      {
+        ...rssConfiguration(),
+        enabled: true,
+        receiving: {
+          ...DEFAULT_SOURCE_RECEIVING,
+          contentMode: 'news',
+          contentFilter: {includeAny: ['科技'], excludeAny: ['活动']},
+        },
+      },
+    ]);
+    await expect(service.runDue()).resolves.toMatchObject([
+      {outcome: 'imported', importedDocumentCount: 1},
+    ]);
+    expect(read).toHaveBeenCalledWith(
+      expect.objectContaining({liveNews: true}),
+    );
+    await expect(
+      service.runNow(SUBSCRIPTION_ID, 'filtered-page'),
+    ).resolves.toMatchObject({outcome: 'unchanged'});
+    expect(imported).toHaveBeenCalledTimes(1);
+    expect((await service.list()).subscriptions[0]?.cursor).toEqual({
+      connectorCursor: 'filtered',
+    });
+  });
   it('stores external configuration and imports only changed Git content', async () => {
     const preferences = memoryPreferences();
     const processing = memoryProcessingRuns();
@@ -259,6 +350,50 @@ describe('SourceSubscriptionService', () => {
     await manual;
     await expect(scheduled).resolves.toEqual([]);
     expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it('disables only a challenged subscription and preserves its cursor for manual recovery', async () => {
+    const read = vi
+      .fn<() => Promise<SourceConnectorReadResult>>()
+      .mockResolvedValueOnce({status: 'unchanged', cursor: 'before'})
+      .mockRejectedValueOnce(
+        new SourceConnectorError('connector_human_verification'),
+      )
+      .mockResolvedValueOnce({status: 'unchanged', cursor: 'after'});
+    const {service} = rssConcurrencyService(read);
+    await service.replace(0, [{...rssConfiguration(), enabled: true}]);
+    await service.runNow(SUBSCRIPTION_ID, 'first');
+    await expect(
+      service.runNow(SUBSCRIPTION_ID, 'second'),
+    ).rejects.toMatchObject({code: 'source_human_verification'});
+    expect((await service.list()).subscriptions[0]).toMatchObject({
+      enabled: false,
+      checkState: {errorCode: 'source_human_verification'},
+      cursor: {connectorCursor: 'before'},
+    });
+    await service.runNow(SUBSCRIPTION_ID, 'manual');
+    expect((await service.list()).subscriptions[0]).toMatchObject({
+      enabled: false,
+      checkState: {failures: 0},
+      cursor: {connectorCursor: 'after'},
+    });
+  });
+
+  it('keeps an unavailable or malformed source enabled for normal retries', async () => {
+    for (const code of [
+      'connector_unavailable',
+      'connector_result_invalid',
+    ] as const) {
+      const {service} = rssConcurrencyService(() =>
+        Promise.reject(new SourceConnectorError(code)),
+      );
+      await service.replace(0, [{...rssConfiguration(), enabled: true}]);
+      await service.runDue();
+      expect((await service.list()).subscriptions[0]).toMatchObject({
+        enabled: true,
+        checkState: {failures: 1},
+      });
+    }
   });
 
   it('releases a failed source run so the next check can retry', async () => {
@@ -925,12 +1060,14 @@ function rssConcurrencyService(
   read: (
     request: Readonly<SourceConnectorReadRequest>,
   ) => Promise<SourceConnectorReadResult>,
+  importConnectorDocuments?: SourceSubscriptionServiceDependencies['importConnectorDocuments'],
 ) {
   const processing = memoryProcessingRuns();
   const service = new SourceSubscriptionService({
     workspaceId: WORKSPACE_ID,
     preferences: memoryPreferences(),
     processing,
+    ...(importConnectorDocuments ? {importConnectorDocuments} : {}),
     reader: {read: () => Promise.reject(new Error('unexpected Git read'))},
     connectors: new SourceConnectorRegistry([
       {connectorId: 'builtin.rss-atom.v1', read},

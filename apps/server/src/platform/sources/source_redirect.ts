@@ -25,6 +25,8 @@ export async function readSourceResponse(
     if (![301, 302, 303, 307, 308].includes(response.status))
       return {response, url};
     await response.body?.cancel();
+    if (init.redirect === 'error')
+      throw new SourceConnectorError('connector_result_invalid');
     const location = response.headers.get('location');
     const next = location ? historyUrl(location, url.href) : undefined;
     if (!next || hop === 3)

@@ -20,6 +20,49 @@ const SUBSCRIPTION_ID = '22222222-2222-4222-8222-222222222222';
 const FEED_URL = 'https://example.invalid/feed.xml';
 
 describe('RssAtomSourceConnector', () => {
+  it('recognizes a verification page, not a plain 403, an HTML error or an RSS headline', async () => {
+    const html =
+      '<html><head><title>Are we human?</title><script src="/_labrador/pow/slow.js"></script></head></html>';
+    for (const [reply, code] of [
+      [
+        new Response(html, {
+          headers: {'content-type': 'text/html; charset=utf-8'},
+        }),
+        'connector_human_verification',
+      ],
+      [
+        new Response(null, {
+          status: 403,
+          headers: {'cf-mitigated': 'challenge'},
+        }),
+        'connector_human_verification',
+      ],
+      [new Response('Forbidden', {status: 403}), 'connector_unavailable'],
+      [
+        new Response('<title>Are we human?</title>', {
+          headers: {'content-type': 'text/html'},
+        }),
+        'connector_result_invalid',
+      ],
+    ] as const) {
+      const connector = connectorWith(
+        vi.fn<typeof fetch>().mockResolvedValue(reply),
+        '203.0.113.10',
+      );
+      await expect(connector.read(request())).rejects.toMatchObject({code});
+    }
+    const feed = xmlResponse(
+      '<rss><channel><item><title>Are we human?</title><link>https://example.invalid/post</link><description>Verification tutorial</description></item></channel></rss>',
+      'application/xml',
+    );
+    await expect(
+      connectorWith(
+        vi.fn<typeof fetch>().mockResolvedValue(feed),
+        '203.0.113.10',
+      ).read(request()),
+    ).resolves.toMatchObject({status: 'changed'});
+  });
+
   it('follows a public www move and rejects a redirect onto a private address', async () => {
     const fetcher = vi
       .fn<typeof fetch>()

@@ -6,6 +6,7 @@ import {regionState} from '../../shared/region.js';
 import {importDocument} from '../../runtime/import.js';
 import {
   renderReceipts,
+  cancelReceipts,
   selectReceipt,
   reviewReceipt,
   checkSource,
@@ -87,12 +88,17 @@ export async function mount() {
     $('.schedule-field').hidden = s.mode !== 'window';
     $('.interval-field').hidden = s.mode === 'once';
     const news = s.contentMode === 'news';
-    $('.ai-fields').hidden = news;
-    $('.source-entry-limit').hidden = news;
-    $('.news-processing-note').hidden = !news;
-    $('.source-ai-controls .switch-label > span').textContent = news
-      ? 'AI 自动审核'
-      : 'AI 自动处理';
+    $('.ai-settings').hidden = news;
+    $('.special-settings').hidden = news;
+    const next = sourceRecord(current)?.receivingStatus?.nextCheckAt;
+    $('.recent-trigger small').textContent = [
+      news
+        ? '接收后在数据库的快讯列表展示'
+        : (sources.find((v) => v.id === current)?.count || 0) + ' 篇待审核',
+      next ? '下次 ' + new Date(next).toLocaleString() : '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
     $$('.receiving-grid input,.receiving-grid select,.weekdays button').forEach(
       (el) => (el.disabled = !s.enabled),
     );
@@ -105,12 +111,6 @@ export async function mount() {
     icons($('#source-settings-view'));
     conditional();
     accent();
-    const source = sourceRecord(current),
-      next = source?.receivingStatus?.nextCheckAt;
-    $('.recent-trigger small').textContent =
-      (sources.find((v) => v.id === current)?.count || 0) +
-      ' 篇待审核' +
-      (next ? ' · 下次 ' + new Date(next).toLocaleString() : '');
   }
   let dockRatio = preference('source-dock-height', 0.45);
   function applyDockHeight() {
@@ -140,6 +140,7 @@ export async function mount() {
     },
   });
   function setDock(open, focus = false) {
+    if (!open) cancelReceipts();
     dock.classList.toggle('is-open', open);
     $('#dock-resize').hidden = !open;
     if (open) dockDivider.refresh();
@@ -236,6 +237,7 @@ export async function mount() {
       );
     }
   }
+  page.onStop(() => setDock(false));
   dockTrigger.onclick = async () => {
     setDock(!dock.classList.contains('is-open'));
     if (dock.classList.contains('is-open'))
@@ -332,6 +334,13 @@ export async function mount() {
         String(currentState().weekdays.includes(day)),
       );
       dirty();
+      return;
+    }
+    if (target.hasAttribute('data-more-receipts')) {
+      await attempt(
+        () => renderReceipts(current, dockBody, privateScope(), true),
+        notify,
+      );
       return;
     }
     if (target.dataset.article !== undefined) {

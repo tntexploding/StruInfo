@@ -1,5 +1,8 @@
 import {z} from 'zod';
-import {isPlaceholderImage} from '../../modules/processing/publication_context.js';
+import {
+  isDividerOnly,
+  isPlaceholderImage,
+} from '../../modules/processing/publication_context.js';
 import {deriveUuidV5} from '../../modules/entries/information_entry_identity.js';
 import {type CurrentInformationEntry} from '../../modules/entries/information_entry_contract.js';
 import {
@@ -18,6 +21,7 @@ import {
   interviewSource,
   interviewSpeaker,
   localAnnotationSurname,
+  quoteIntroductions,
   summaryNamesConcept,
   topicDescribesNamedObject,
   visibleAnnotationText,
@@ -25,13 +29,12 @@ import {
 import {relationPassages} from './relation_evidence.js';
 
 const evidenceId = z.string().min(1).max(80);
-const labelEvidence = z
-  .object({
-    wording: z.string().max(120),
-    primary: z.boolean(),
-    evidenceId,
-  })
-  .strict();
+// Decode only the requested fields. The output JSON Schema still forbids extras.
+const labelEvidence = z.object({
+  wording: z.string().max(120),
+  primary: z.boolean(),
+  evidenceId,
+});
 const knownLabel = labelEvidence.extend({
   ref: z.string().regex(/^T[1-9]\d{0,2}$/u),
 });
@@ -40,29 +43,25 @@ const newLabel = labelEvidence.extend({
   label: z.string().trim().min(1).max(120),
   meaning: z.string().max(400),
 });
-export const annotationResponseSchema = z
-  .object({
-    status: z.enum(['complete', 'partial', 'unknown', 'none']),
-    note: z.string().max(400),
-    partialEvidenceId: evidenceId.nullable().optional(),
-    labels: z.array(z.union([knownLabel, newLabel])).max(48),
-    claims: z
-      .array(
-        z
-          .object({
-            statement: z.string().min(1).max(800),
-            speaker: z.string().max(160),
-            stance: z.enum(['supports', 'opposes', 'reports']),
-            conditions: z.string().max(400),
-            time: z.string().max(160),
-            evidenceId,
-            supportingEvidenceIds: z.array(evidenceId).default([]),
-          })
-          .strict(),
-      )
-      .max(16),
-  })
-  .strict();
+export const annotationResponseSchema = z.object({
+  status: z.enum(['complete', 'partial', 'unknown', 'none']),
+  note: z.string().max(400),
+  partialEvidenceId: evidenceId.nullable().optional(),
+  labels: z.array(z.union([knownLabel, newLabel])).max(48),
+  claims: z
+    .array(
+      z.object({
+        statement: z.string().min(1).max(800),
+        speaker: z.string().max(160),
+        stance: z.enum(['supports', 'opposes', 'reports']),
+        conditions: z.string().max(400),
+        time: z.string().max(160),
+        evidenceId,
+        supportingEvidenceIds: z.array(evidenceId).default([]),
+      }),
+    )
+    .max(16),
+});
 export const ANNOTATION_INSTRUCTIONS =
   'Every annotations object contains status, note, labels and claims. Use claims: [] when there are no explicit claims. Each label has ref, wording, primary and evidenceId. For an existing T reference these are its only fields: the program supplies the canonical label, meaning and dimension. For a new label choose a D dimension reference and include two additional fields: label and meaning. Use an empty wording for the canonical name or a short alternate wording from the cited passage. For a named entity, cite the passage that names it or a confirmed alias and uses the catalog meaning. A name inside another word or a URL does not identify that entity. Do not output dimensionId or termId. Each claim has statement, speaker, stance, conditions, time, evidenceId and optionally supportingEvidenceIds (distinct additional passages from the same entry that directly support the claim). Each label and explicit claim must select one evidenceId from this Entry passages. The program saves that exact source passage; do not copy or rewrite quotations. wording is a short name for the label, at most 120 characters. Use an empty wording when there is no distinct wording. Headings identify subjects; reference links do not establish facts about their targets. Never borrow collection prefaces or neighbouring items. Record author stance as supports, opposes or reports; do not judge truth. For numerical claims preserve units, population, denominator, date range and exceptions. For a conditional forecast, cite the prediction and copy its scenario qualifier verbatim into conditions, alongside any separately stated accounting scope. Cite an additional passage when a baseline, footnote or exception is stated there. If passages do not support the whole claim, narrow it or omit it. Report event time only if the cited passages date that event. A byline or publication date is not an event date. In interviews, distinguish the byline, questions, quoted speech and answers. Attribute introductory narration to the byline; name a guest there only for explicitly attributed speech. Unknown speaker, time and conditions use empty strings. Assess coverage of the supplied entry. Passage boundaries, headings and a lack of tags do not imply that the article was cut off. A partial note should identify the specific missing evidence or an explicit truncation. If later paragraphs follow an unfinished sentence, describe only that sentence. Include the sentence defining an adjusted rate or denominator when the claim uses that qualifier. Use unknown, partial or none when justified; empty arrays are valid. Do not invent labels to fill dimensions. Manual annotations are protected.';
 
@@ -109,15 +108,34 @@ function annotationPassages(entry: CurrentInformationEntry) {
     start: number;
     end: number;
     placeholder: boolean;
+    quoteLeadId?: string;
+    quoteSpeaker?: string;
   }[] = [];
   for (const {start, end} of ranges) {
     const part = body.slice(start, end);
     let cursor = 0;
+    const introductions = quoteIntroductions(part);
+    let credit: {quoteLeadId: string; quoteSpeaker?: string} | undefined;
     for (const passage of relationPassages(part, 'A')) {
       const offset = part.indexOf(passage.text, cursor);
+      // Consecutive sentence chunks of one quoted paragraph share its lead.
+      if (!cursor || offset > cursor) {
+        const lead = cursor ? result.at(-1) : undefined;
+        const intro = introductions.get(
+          offset + passage.text.length - passage.text.trimStart().length,
+        );
+        credit =
+          lead && !lead.placeholder && lead.text.trim() === intro?.text
+            ? {
+                quoteLeadId: lead.id,
+                ...(intro.speaker ? {quoteSpeaker: intro.speaker} : {}),
+              }
+            : undefined;
+      }
       cursor = offset + passage.text.length;
       let position = start + offset;
-      const placeholder = isPlaceholderImage(passage.text);
+      const placeholder =
+        isPlaceholderImage(passage.text) || isDividerOnly(passage.text);
       // A source sentence may exceed the stored quote limit. Preserve every byte.
       for (const text of passage.text.match(/.{1,1000}/gsu) ?? []) {
         const point = Array.from(body.slice(0, position)).length;
@@ -127,6 +145,7 @@ function annotationPassages(entry: CurrentInformationEntry) {
           start: point,
           end: point + Array.from(text).length,
           placeholder,
+          ...credit,
         });
         position += text.length;
       }
@@ -177,9 +196,10 @@ export function annotationModelSubject(entry: CurrentInformationEntry) {
     ...(interview?.narrator ? {interviewByline: interview.narrator} : {}),
     passages: passages
       .filter((p) => !p.placeholder)
-      .map(({id, text, end}) => ({
+      .map(({id, text, end, quoteLeadId}) => ({
         id,
         text,
+        ...(quoteLeadId ? {quoteLeadId} : {}),
         ...(interview
           ? {
               role:
@@ -279,6 +299,12 @@ export function annotationModelContext(
   }
   return context;
 }
+function attributedPerson(statement: string) {
+  return /^([A-Z][a-z]+(?: [A-Z][a-z]+){1,3})(?=\s*(?:[’']s\b|argues?\b|says?\b|指出|提出|认为|表示|主张|称|的))/u.exec(
+    statement.trim(),
+  )?.[1];
+}
+
 // A shortened name can be resolved in this entry. An acronym used as the
 // actor, however, needs support in the action passage itself.
 function unsupportedAttribution(
@@ -312,10 +338,7 @@ function unsupportedAttribution(
     /^([\p{Script=Han}]{2,4}(?:·\p{Script=Han}{1,6})?)的[\p{Script=Han}]{0,12}(?:理论|学说|定律|研究|假说|观点|报告|模型|论断|命题)(?:指出|主张|提出|认为|声称|表明|显示|揭示|预测|解释|建议)/u.exec(
       text,
     )?.[1];
-  const person =
-    /^([A-Z][a-z]+(?: [A-Z][a-z]+){1,3})(?=\s*(?:[’']s\b|argues?\b|says?\b|指出|提出|认为|表示|主张|称|的))/u.exec(
-      text,
-    )?.[1];
+  const person = attributedPerson(text);
   const name = attributed ?? person;
   if (!name) return false;
   const cited = visibleAnnotationText(
@@ -367,7 +390,11 @@ export function decodeAnnotationResponse(
           : undefined;
       const ref = fields?.ref;
       const isKnown = typeof ref === 'string' && ref.startsWith('T');
-      let choice = value;
+      // A missing definition has the same meaning as the explicit empty string.
+      let choice =
+        !isKnown && fields && fields.meaning == null
+          ? {...fields, meaning: ''}
+          : value;
       if (isKnown && fields && ('label' in fields || 'meaning' in fields)) {
         const {label, meaning, ...selection} = fields;
         const term = suppliedTerms[Number(ref.slice(1)) - 1];
@@ -401,7 +428,7 @@ export function decodeAnnotationResponse(
         .split('\n')
         .some(
           (line) =>
-            line.trim() &&
+            !isDividerOnly(line) &&
             !/^ {0,3}#{1,6}[ \t]+/u.test(line) &&
             !isPlaceholderImage(line.trim()),
         )
@@ -437,7 +464,7 @@ export function decodeAnnotationResponse(
   );
   if (parsed.labels.length + parsed.claims.length < count) {
     parsed.status = 'partial';
-    parsed.note = ['部分标注引用了无说明的图片，已略去。', parsed.note]
+    parsed.note = ['已略去只引用分隔线或无说明图片的标注。', parsed.note]
       .filter(Boolean)
       .join(' ')
       .slice(0, 400);
@@ -608,11 +635,32 @@ export function decodeAnnotationResponse(
         const supporting = [...new Set(supportingEvidenceIds)]
           .filter((ref) => ref !== id)
           .map(evidence);
+        const passage = byId.get(id);
+        const speaker = claim.speaker.trim();
+        const credit = passage?.quoteSpeaker;
+        // Keep the primary citation intact. Fill an omitted credit only when
+        // the named speaker matches. Never replace a supplied citation.
+        const autoLead =
+          credit &&
+          passage.quoteLeadId &&
+          !supportingEvidenceIds.length &&
+          (speaker || attributedPerson(claim.statement)) === credit
+            ? passage.quoteLeadId
+            : undefined;
         if (
+          (credit &&
+            speaker !== credit &&
+            /^\p{Lu}[\p{Ll}’'-]+(?: \p{Lu}[\p{Ll}’'-]+){1,3}$/u.test(speaker) &&
+            !hasAnnotationName(
+              visibleAnnotationText(primary.quote),
+              speaker,
+            )) ||
           unsupportedAttribution(
             claim.statement,
             primary.quote,
-            supporting,
+            autoLead && attributedPerson(claim.statement) === credit
+              ? [evidence(autoLead)]
+              : supporting,
             () => (entryNames ??= visibleAnnotationText(reading.body)),
           )
         ) {
@@ -636,6 +684,7 @@ export function decodeAnnotationResponse(
           const neighbors = passages.filter(
             (p, i) =>
               !p.placeholder &&
+              p.id !== autoLead &&
               !selected.has(p.id) &&
               (selected.has(passages[i - 1]?.id ?? '') ||
                 selected.has(passages[i + 1]?.id ?? '')) &&
@@ -682,6 +731,8 @@ export function decodeAnnotationResponse(
           omissions.add('数值的适用条件不明确。');
           return [];
         }
+        // A byline can support the attribution, never a date or figure.
+        if (autoLead) supporting.push(evidence(autoLead));
         return {
           ...claim,
           speaker: interviewSpeaker(interview, claim.speaker, [

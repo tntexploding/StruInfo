@@ -1,5 +1,7 @@
 import {z} from 'zod';
 import {receptionSchema} from '../modules/subscriptions/source_receiving.js';
+import {readingStructures} from '../modules/processing/publication_context.js';
+import {validTimeZone} from './report_schedule.js';
 
 export const INTAKE_CONTENT_KINDS = [
   'article',
@@ -29,6 +31,12 @@ export const intakeAssessmentSchema = z
   .object({
     completeness: z.enum(['complete', 'summary', 'uncertain']),
     contentKind: z.enum(INTAKE_CONTENT_KINDS),
+    structure: z.enum(readingStructures).optional(),
+    sectionKinds: z
+      .array(z.enum([...INTAKE_CONTENT_KINDS, 'framing']))
+      .min(2)
+      .max(32)
+      .optional(),
     decision: z.enum(['admit', 'hold']),
     reason: z.string().trim().min(1).max(500),
   })
@@ -51,6 +59,8 @@ export interface InboxSummaryProvider {
 export const intakeRecordValueSchema = z
   .object({
     reception: receptionSchema.optional(),
+    // Archived receipts retain the original assessment, but have one active document.
+    mergedInto: z.uuid().optional(),
     // Receipt provenance is independent of the optional unattended-processing policy.
     captureOrigin: z
       .discriminatedUnion('kind', [
@@ -120,7 +130,9 @@ export function intakeTargetSnapshot(record: IntakeRecord): string {
     ? record.snapshotId
     : (record.value.preparedSnapshotId ?? record.snapshotId);
 }
-export function intakeSnapshotIds(record: IntakeRecord): string[] {
+export function intakeSnapshotIds(
+  record: Pick<IntakeRecord, 'snapshotId' | 'value'>,
+): string[] {
   return [
     record.snapshotId,
     ...(record.value.preparedSnapshotId
@@ -128,6 +140,89 @@ export function intakeSnapshotIds(record: IntakeRecord): string[] {
       : []),
     ...(record.value.previousPreparedSnapshotIds ?? []),
   ];
+}
+
+// A changed article is reviewed independently. On confirmation select its body
+// under the first document ID. Keep earlier evidence and the second receipt.
+export function mergeArticleReceipts(
+  root: Pick<IntakeRecord, 'snapshotId' | 'value'>,
+  next: Pick<IntakeRecord, 'snapshotId' | 'value'>,
+  mode: 'revision' | 'duplicate',
+) {
+  const old = root.value,
+    incoming = next.value;
+  if (
+    root.snapshotId === next.snapshotId ||
+    old.mergedInto ||
+    incoming.mergedInto ||
+    old.captureOrigin?.kind !== 'subscription' ||
+    incoming.captureOrigin?.kind !== 'subscription' ||
+    old.captureOrigin.subscriptionId !==
+      incoming.captureOrigin.subscriptionId ||
+    isNewsReceipt(old) ||
+    isNewsReceipt(incoming) ||
+    old.publication?.draft ||
+    incoming.publication?.draft
+  )
+    return;
+  if (mode === 'revision') {
+    if (
+      incoming.reception?.revisionOf?.documentId !== root.snapshotId ||
+      old.receipt !== 'accepted' ||
+      old.decision !== 'admitted' ||
+      old.origin !== 'model' ||
+      old.receiptOrigin !== 'model' ||
+      old.publication?.origin !== 'internal_ai' ||
+      incoming.receipt !== 'accepted' ||
+      incoming.decision !== 'admitted' ||
+      !incoming.publication
+    )
+      return;
+    const selected =
+      incoming.bodySource === 'received'
+        ? next.snapshotId
+        : (incoming.preparedSnapshotId ?? next.snapshotId);
+    const reception = {
+      ...old.reception,
+      ...incoming.reception,
+      channel: old.reception?.channel ?? incoming.reception.channel,
+    };
+    delete reception.revisionOf;
+    const value = {...incoming, reception, preparedSnapshotId: selected};
+    delete value.bodySource;
+    return finish(value);
+  }
+  if (
+    incoming.origin === 'manual' ||
+    incoming.receiptOrigin === 'manual' ||
+    (incoming.publication && incoming.publication.origin !== 'internal_ai')
+  )
+    return;
+  return finish(old);
+
+  function finish(value: IntakeRecordValue) {
+    const ids = new Set([
+      ...intakeSnapshotIds(root),
+      ...intakeSnapshotIds(next),
+    ]);
+    ids.delete(root.snapshotId);
+    if (value.preparedSnapshotId) ids.delete(value.preparedSnapshotId);
+    if (ids.size > 16) return;
+    const archived = {...incoming, mergedInto: root.snapshotId};
+    // Published duplicate versions keep their immutable history but no longer
+    // qualify for the public search view. This is not human feedback.
+    if (mode === 'duplicate' && archived.publication) {
+      archived.decision = 'blocked';
+      archived.origin = 'system';
+    }
+    return {
+      active: intakeRecordValueSchema.parse({
+        ...value,
+        previousPreparedSnapshotIds: [...ids],
+      }),
+      archived: intakeRecordValueSchema.parse(archived),
+    };
+  }
 }
 export const intakePreparationSchema = z
   .object({
@@ -139,12 +234,28 @@ export const intakePreparationSchema = z
   .refine((value) => !value.refresh || value.source === 'web_article');
 export type IntakePreparation = z.infer<typeof intakePreparationSchema>;
 export interface DocumentIntakeRepository {
+  sourceReceipts?(
+    sourceId: string,
+    includePrivate: boolean,
+    alias?: {key: string; git: boolean},
+    after?: string,
+  ): Promise<{
+    rows: {
+      snapshotId: string;
+      sourceKey: string;
+      capturedAt: string;
+      title?: string;
+      receipt?: string;
+      version?: number;
+    }[];
+    next?: string;
+  }>;
   listNews?(query: NewsQuery): Promise<{
     items: NewsItem[];
     nextCursor?: {at: string; snapshotId: string};
   }>;
   read(snapshotId: string): Promise<IntakeRecord | undefined>;
-  list(): Promise<readonly IntakeRecord[]>;
+  list(snapshotIds?: readonly string[]): Promise<readonly IntakeRecord[]>;
   save(
     snapshotId: string,
     expectedVersion: number,
@@ -156,6 +267,7 @@ export interface DocumentIntakeRepository {
 export const newsQuerySchema = z
   .object({
     text: z.string().trim().max(300).default(''),
+    timeZone: z.string().trim().min(1).max(80).refine(validTimeZone).optional(),
     includePrivate: z.boolean().default(false),
     onlyPrivate: z.boolean().default(false),
     sourceId: z.uuid().optional(),
@@ -185,8 +297,13 @@ export interface NewsItem {
   canonicalUri?: string;
   publishedAt: string;
 }
+/** The task owns the one optional correction and charges it to its call and retry limits. */
+export type IntakeRecheck = <T>(
+  request: () => Promise<T>,
+) => Promise<T | undefined>;
 export interface IntakeReviewInput {
-  readonly contentMode?: 'article' | 'news';
+  readonly recheck?: IntakeRecheck;
+  readonly truncatedAttempts?: number;
   readonly text: string;
   readonly preparation: 'received' | 'web_article';
   readonly policy: IntakePolicy;

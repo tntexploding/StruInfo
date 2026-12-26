@@ -53,6 +53,59 @@ afterEach(async () => {
 });
 
 describe('bounded model usage journal', () => {
+  it('keeps cumulative answer and report usage separate from paused imports, including after restart', async () => {
+    const {root, budgetPath, store} = await fixture();
+    const budget = JSON.parse(
+      await readFile(budgetPath, 'utf8'),
+    ) as ModelUsageBudget;
+    await store.pauseBatch(budget.batchId);
+    const caps = {answer: 0, report: 0.01};
+    const journal = (purpose: keyof typeof caps) =>
+      new LocalModelUsageJournal(root, workspaceId, undefined, {
+        purpose,
+        readBudget: () =>
+          Promise.resolve({
+            ...budget,
+            offPeakOnly: false,
+            batchId: purpose,
+            limitCny: caps[purpose],
+          }),
+        pause: vi.fn(),
+      });
+    const answers = journal('answer');
+    await expect(answers.reserve(request)).rejects.toMatchObject({
+      code: 'ai_batch_budget_paused',
+    });
+    caps.answer = 0.006;
+    const pair = await Promise.allSettled([
+      answers.reserve(request),
+      answers.reserve(request),
+    ]);
+    expect(pair.map((p) => p.status)).toEqual(['fulfilled', 'rejected']);
+    const ticket = pair[0];
+    if (ticket.status !== 'fulfilled' || !ticket.value)
+      throw Error('Missing reservation');
+    await answers.settle(
+      ticket.value,
+      200,
+      Buffer.from(
+        JSON.stringify({usage: {input_tokens: 100, output_tokens: 50}}),
+      ),
+    );
+    caps.answer = 1;
+    expect(await journal('answer').budgetStatus()).toMatchObject({
+      limitCny: 1,
+      spentCny: 0.0003,
+    });
+    expect(await journal('report').budgetStatus()).toMatchObject({
+      spentCny: 0,
+      limitCny: 0.01,
+    });
+    expect(await store.budgetStatus()).toMatchObject({
+      paused: true,
+      spentCny: 0,
+    });
+  });
   it('stops at the end of an authorization, including after restart', async () => {
     const {root, budgetPath} = await fixture();
     const expiresAt = '2030-01-01T00:00:00.000Z';

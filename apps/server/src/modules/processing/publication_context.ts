@@ -40,12 +40,20 @@ function publicationHeading(title: string): boolean {
   );
 }
 
+// Keep Markdown rules in the source, but do not count them as editorial prose.
+const collectionEdge = /^(?: {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*\r?|\s*)$/u;
+
+export function isDividerOnly(text: string): boolean {
+  if (!text.includes('\n')) return collectionEdge.test(text);
+  return text.split('\n').every((line) => collectionEdge.test(line));
+}
+
 /** Link captions are pointers, not the contents of the linked article. */
 export function isReferenceOnly(text: string): boolean {
   let links = 0;
   const lines = text.split('\n').map((line) => line.trim());
   for (const [index, raw] of lines.entries()) {
-    if (!raw || /^#{1,6}\s/u.test(raw)) continue;
+    if (collectionEdge.test(raw) || /^#{1,6}\s/u.test(raw)) continue;
     const line = raw.replace(/^(?:[-*+]|\d+[.)])\s+/u, '');
     if (line.startsWith('![') || line.startsWith('[![')) continue;
     if (
@@ -85,12 +93,25 @@ function isContentsOutline(text: string): boolean {
     .map((line) => line.trim())
     .filter(
       (line) =>
-        line &&
+        !collectionEdge.test(line) &&
         !/^#{1,6}\s/u.test(line) &&
         !line.startsWith('![') &&
         !line.startsWith('[!['),
     );
   if (lines.length < 2) return false;
+  // In-page links can carry a short caption on this line or the next one.
+  // Require at least two distinct local targets with no intervening prose.
+  const local = new Set<string>();
+  for (let i = 0; i < lines.length; i++) {
+    const link =
+      /^\[[^\]]+\]\((#[^)\s]+)\)(\s+(?:—\s+.{1,240}|\([^()]{1,120}\)))?$/u.exec(
+        lines[i] ?? '',
+      );
+    if (!link?.[1]) break;
+    local.add(link[1]);
+    if (!link[2] && /^—\s+.{1,240}$/u.test(lines[i + 1] ?? '')) i++;
+    if (i === lines.length - 1 && local.size >= 2) return true;
+  }
   const links = lines.map(
     (line) =>
       /^(?:[-*+]|\d+[.)])?\s*\[[^\]]+\]\((#[^)\s]+|https?:\/\/[^)#\s]+#[^)\s]+)\)(?:\s*[:：].*)?$/u.exec(
@@ -315,15 +336,60 @@ function headingKey(title: string): string {
   return headingLabel(title.normalize('NFKC')).toLowerCase();
 }
 
+// A calendar can span many model groups. Require dated listings and a
+// schedule heading. A paragraph describing a talk is still reading material.
+function eventCalendar(key: string, body: string) {
+  if (
+    !/^(?:upcoming )?(?:events?|webinars?|conferences?)(?: (?:and|&) (?:events?|webinars?|conferences?))?(?: calendar)?$|^(?:活动日历|会议日程|近期活动安排)$/u.test(
+      key,
+    )
+  )
+    return false;
+  const lines = body
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const date =
+    /(?:\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}\b|\d{1,2}月\d{1,2}日)/iu;
+  let listings = 0;
+  for (const [i, line] of lines.entries()) {
+    const plain = headingLabel(line);
+    if (isDividerOnly(line) || line.startsWith('|')) continue;
+    if (plain.length > 180 || /[。！？]|[.!?](?:$|\s+[A-Z])/u.test(plain))
+      return false;
+    if (
+      date.test(plain) &&
+      (lines[i + 1]?.startsWith('|') ||
+        (/^[-+*]\s/u.test(line) && line.includes('](http')))
+    )
+      listings++;
+  }
+  return listings >= 2;
+}
+
 function collectionAside(
   title: string,
   section: string,
   documentTitle: string,
 ) {
   const key = headingKey(title);
+  // A video embed can leave just a heading and a horizontal rule.
+  const body = section.slice(section.indexOf('\n') + 1);
+  if (body.trim() && !trimCollectionDividers(body)) return true;
+  if (eventCalendar(key, body)) return true;
   if (
     /\((?:sponsored(?: (?:post|content))?|广告|赞助)\)$|^(?:sponsor us|advertise with us|广告合作|赞助本刊)$/iu.test(
       key,
+    )
+  )
+    return true;
+  // A technical discussion of a workshop is still an article. Require the sign-up link too.
+  if (
+    /(?:\b(?:live workshop|webinar|course(?: starts|:\s+[^\n]{1,96}\s+starts on)|register for)\b|课程开班|活动报名|报名参加)/iu.test(
+      key,
+    ) &&
+    /\[[^\]\n]{0,12}(?:register|sign up|enroll|reserve (?:a|your) seat|check it out|报名)[^\]\n]*\]\(https?:\/\//iu.test(
+      section,
     )
   )
     return true;
@@ -339,8 +405,19 @@ function collectionAside(
   );
 }
 
+function editorialTitle(documentTitle: string) {
+  // A publication name after the headline does not identify an issue.
+  return headingKey(documentTitle)
+    .replace(/\|.*$/u, '')
+    .trim()
+    .replace(
+      /[ \t]+[-–—][ \t]+[^\n]{0,80}(?:\b(?:weekly|digest|newsletter|roundup)|周刊|月刊)$/iu,
+      '',
+    );
+}
+
 export function editorialOpening(documentTitle: string, intro: string) {
-  const title = headingKey(documentTitle).replace(/\|.*$/u, '').trim();
+  const title = editorialTitle(documentTitle);
   if (
     /^(?:the )?year in (?!the life\b)|\byear[ -]in[ -]review\b|\bannual (?:review|roundup|retrospective)\b|(?:年度|年终)(?:回顾|盘点|综述)/iu.test(
       title,
@@ -348,18 +425,111 @@ export function editorialOpening(documentTitle: string, intro: string) {
   )
     return 'year-review';
   if (
-    /(?:^#\s+(?:ep(?:isode)?[ .#-]*\d+|.*(?:\b(?:weekly|digest|newsletter|roundup)\b|周刊|月刊))|(?:this week['’]s|in this issue|本期(?:内容|目录)))/imu.test(
-      intro,
+    /^ep(?:isode)?[ .#-]*\d+|^第\s*\d+\s*期|\b(?:weekly|digest|newsletter|roundup)\b|周刊|月刊/iu.test(
+      title,
+    ) ||
+    /this week['’]s|in this issue|本期(?:内容|目录)/iu.test(
+      intro.replace(/^ {0,3}#[ \t]+.*$/mu, () => title),
     )
   )
     return 'issue';
+}
+
+// A repeated headline in the body names the lead story of an issue. A chapter
+// count alone cannot distinguish a tutorial from a set of separate stories.
+function issueLead(title: string, entries: readonly Heading[]) {
+  const subject = editorialTitle(title).replace(
+    /^(?:ep(?:isode)?[ .#-]*\d+|第\s*\d+\s*期)\s*[:：.—–-]?\s*/iu,
+    '',
+  );
+  return subject && entries.some((h) => headingKey(h.title) === subject);
+}
+
+// A numbered table of contents alone also describes a tutorial. Require an
+// editorial masthead and a sequence of independently populated peer columns.
+function numberedColumns(title: string, entries: readonly Heading[]) {
+  return (
+    /\b(?:roundup|digest|weekly|newsletter)\b|周刊|月刊|简报/iu.test(
+      editorialTitle(title),
+    ) &&
+    entries.length >= 2 &&
+    entries.some((h) => /^\d{1,3}\s+[-–—]\s+/u.test(h.title)) &&
+    entries.every((h, i) => {
+      const match = /^(\d{1,3})(?:\s+[-–—]\s+|[.)、]\s*)\S/u.exec(h.title);
+      return match && Number(match[1]) === i + 1;
+    })
+  );
+}
+
+export const readingStructures = [
+  'article',
+  'collection',
+  'directory',
+  'mixed',
+] as const;
+export type ReadingStructure = (typeof readingStructures)[number];
+
+/** A Markdown divider can travel with either packet. Never change stored text. */
+export function trimCollectionDividers(text: string): string {
+  const lines = text.split('\n');
+  let start = 0;
+  let end = lines.length;
+  while (start < end && collectionEdge.test(lines[start] ?? '')) start++;
+  while (end > start && collectionEdge.test(lines[end - 1] ?? '')) end--;
+  return lines.slice(start, end).join('\n').trim();
+}
+
+// Repeated two-column tables of links and short descriptions are one
+// directory. An essay with a comparison table still has its own prose.
+function isLinkTableIndex(text: string, outline: readonly Heading[]) {
+  if (!text.includes('| [')) return false;
+  const peers = outline.slice(1);
+  const first = peers[0];
+  if (
+    !first ||
+    first.depth < 2 ||
+    peers.length < 2 ||
+    peers.some((h) => h.depth !== first.depth)
+  )
+    return false;
+  let tables = 0;
+  let header: string | undefined;
+  const targets = new Set<string>();
+  for (const [i, h] of peers.entries()) {
+    const rows = text
+      .slice(h.start, peers[i + 1]?.start)
+      .trim()
+      .split(/\n+/u)
+      .slice(1)
+      .map((line) => line.trim());
+    const table = rows.findIndex((line) => line.startsWith('|'));
+    if (table < 0 && i === peers.length - 1 && rows.length <= 2) break;
+    if (table < 0 || table > 1 || rows.length < table + 3) return false;
+    header ??= rows[table];
+    if (rows[table] !== header) return false;
+    const hasSeparator = /^\|\s*:?-+:?\s*\|\s*:?-+:?\s*\|$/u.test(
+      rows[table + 1] ?? '',
+    );
+    const links = rows.slice(table + (hasSeparator ? 2 : 1));
+    if (links.length < 2) return false;
+    for (const row of links) {
+      const target =
+        /^\|\s*\[[^\]\n]+\]\((https?:\/\/[^)\s]+)\)\s*\|([^|]{1,500})\|$/u.exec(
+          row,
+        );
+      if (!target?.[1] || !target[2]?.trim()) return false;
+      targets.add(target[1]);
+    }
+    tables++;
+  }
+  return tables >= 2 && targets.size >= 4;
 }
 
 function isReferenceIndex(text: string, outline: readonly Heading[]) {
   const intro =
     /\b(?:this (?:page|site) is (?:such )?an? (?:index|directory)|(?:an? )?(?:index|directory) of (?:my |our )?(?:posts|articles|reviews))\b|(?:本文|本页)(?:整理了|是).{0,12}(?:文章索引|文章目录)/iu;
   const declaration = intro.exec(text.slice(0, 4000));
-  if (!declaration) return false;
+  if (!declaration) return isLinkTableIndex(text, outline);
   const date =
     /^(?:\d{1,2}[\s-]+[a-z]{3,9}[\s,-]+\d{4}|[a-z]{3,9} \d{1,2},? \d{4}|\d{4}[-年/]\d{1,2}[-月/]\d{1,2}日?)$/iu;
   const first = outline.find((h) => h.start > declaration.index);
@@ -528,7 +698,12 @@ function pointerList(section: string) {
     .replace(/(\S)\n[ \t]+(?=\[https?:\/\/)/gu, '$1 ')
     .split('\n')
     .map((l) => l.trim())
-    .filter((l) => l && !/^#{1,6}\s/u.test(l) && !standaloneImage.test(l));
+    .filter(
+      (l) =>
+        !collectionEdge.test(l) &&
+        !/^#{1,6}\s/u.test(l) &&
+        !standaloneImage.test(l),
+    );
   if (lines.length < 2) return false;
   const indexed = permalink.test(headingLabel(section.split('\n', 1)[0] ?? ''));
   let dated = 0,
@@ -666,11 +841,48 @@ function indexedPublication(text: string, outline: readonly Heading[]) {
   };
 }
 
-/** These spans are a lower bound, not a complete split. Unnumbered sections
- * before or after a series still require a reading decision. */
+function hasIllustratedMarkers(text: string) {
+  return text.includes('![') && /^[ \t]*(?:II|2)[.、)]\s+\S/mu.test(text);
+}
+
+// Only remove a verified suffix. A citation can be followed by more prose.
+function illustratedBodyEnd(text: string, citationEnd: number) {
+  const tail = text.slice(citationEnd);
+  if (!tail.trim()) return text.length;
+  let end = tail.length;
+  for (const range of publicationRanges(tail).toReversed()) {
+    if (!isDividerOnly(tail.slice(range.end, end))) break;
+    end = range.start;
+  }
+  const remaining = tail.slice(0, end);
+  if (isDividerOnly(remaining)) return citationEnd;
+  // Some annual indexes have a short introduction and no heading.
+  const links = trimCollectionDividers(remaining)
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const lead = links[0] ?? '';
+  if (
+    lead.length <= 320 &&
+    /\b(?:previous|prior|past|earlier) years?['’]?s? (?:roundups?|reviews?|lists?)\b|往年(?:回顾|书单|合集)/iu.test(
+      lead,
+    )
+  )
+    links.shift();
+  if (
+    links.length >= 2 &&
+    links.every((line) =>
+      /^[-*+]\s+(?:19|20)\d{2}年?[:：]\s*\[[^\]\n]+\]\(https?:\/\/\S+\)$/u.test(
+        line,
+      ),
+    )
+  )
+    return citationEnd;
+  return citationEnd + end;
+}
+
 function illustratedSeries(text: string) {
-  if (!text.includes('![') || !/^[ \t]*(?:II|2)[.、)]\s+\S/mu.test(text))
-    return;
+  if (!hasIllustratedMarkers(text)) return;
   const lines = text.split('\n');
   const blocks = outsideCodeFences(lines);
   const starts: Heading[] = [];
@@ -707,7 +919,13 @@ function illustratedSeries(text: string) {
     targets.add(link[1]);
     return [{...h, end: h.start + link.index + link[0].trimEnd().length}];
   });
-  if (targets.size >= 2) return {kind: 'illustrated-series' as const, entries};
+  const last = entries.at(-1);
+  if (targets.size >= 2 && last && entries.length === starts.length)
+    return {
+      kind: 'illustrated-series' as const,
+      entries,
+      bodyEnd: illustratedBodyEnd(text, last.end),
+    };
 }
 
 // A single heading can introduce separate commentaries. Link count alone also
@@ -743,8 +961,7 @@ export function linkedCommentary(text: string) {
   return targets.size;
 }
 
-/** A named issue contents list or an editorial year review identifies independent articles.
- * A set of headings by itself is also common in a continuous technical article. */
+/** A contents list or a repeated issue headline can identify independent articles. */
 export function editorialCollection(text: string) {
   if (
     !/^ {0,3}#[ \t]+/mu.test(text) &&
@@ -780,11 +997,15 @@ export function editorialCollection(text: string) {
     return {kind: 'reference-index' as const, entries: [document]};
   const numbered = numberedIssue(text, outline);
   if (numbered) return numbered;
-  const peers = outline.filter((heading) => heading.depth === 2);
+  const depth = outline.some((h) => h.depth === 2)
+    ? 2
+    : outline.find((heading) => heading.depth > 1)?.depth;
+  const peers = outline.filter((heading) => heading.depth === depth);
   if (peers.length < 2) return;
   const intro = text.slice(document.start, peers[0]?.start);
   const kind = editorialOpening(document.title, intro);
   if (!kind) return;
+  let listed = false;
   if (kind === 'issue') {
     const listings = new Set(
       Array.from(
@@ -798,18 +1019,27 @@ export function editorialCollection(text: string) {
           ),
       ),
     );
-    if (peers.filter((h) => listings.has(headingKey(h.title))).length < 2)
-      return;
+    listed = peers.filter((h) => listings.has(headingKey(h.title))).length >= 2;
   }
   const links = new Set<string>();
   let linkedSections = 0;
+  const asideStarts = new Map<number, number>();
   const entries = peers.filter((heading, index) => {
     const section = text.slice(heading.start, peers[index + 1]?.start);
     if (
       collectionAside(heading.title, section, document.title) ||
-      publicationHeading(heading.title)
-    )
+      publicationHeading(heading.title) ||
+      (/^(?:往年回顾|previous years?[’']? (?:roundups?|reviews?))$/iu.test(
+        headingKey(heading.title),
+      ) &&
+        isReferenceOnly(section))
+    ) {
+      asideStarts.set(
+        peers[index + 1]?.start ?? text.length,
+        asideStarts.get(heading.start) ?? heading.start,
+      );
       return false;
+    }
     const prose = section
       .split('\n')
       .slice(1)
@@ -843,8 +1073,93 @@ export function editorialCollection(text: string) {
     return true;
   });
   if (entries.length < 2) return;
+  if (
+    kind === 'issue' &&
+    !listed &&
+    !issueLead(document.title, entries) &&
+    !numberedColumns(document.title, entries)
+  )
+    return;
   if (kind === 'year-review' && (linkedSections < 2 || links.size < 2)) return;
-  return {kind, entries} as const;
+  // Only skip a masthead and a list of matching headings. Unmatched prose,
+  // code and reference sections stay in the reading text.
+  const names = new Set(peers.map((h) => headingKey(h.title)));
+  const headerOnly =
+    !text.slice(0, document.start).trim() &&
+    intro
+      .split('\n')
+      .slice(1)
+      .every((line) => {
+        if (isDividerOnly(line)) return true;
+        const point = /^[ \t]*(?:[-*+]|\d+[.)]) +(.+)$/u.exec(line)?.[1];
+        return listed && point && names.has(headingKey(point));
+      });
+  const first = entries[0]?.start ?? 0;
+  const skipHeader =
+    headerOnly && (asideStarts.get(first) ?? first) === peers[0]?.start;
+  return {kind, entries, asideStarts, skipHeader} as const;
+}
+
+/** Only the local outline can exempt source text from entry coverage.
+ * Convert Markdown offsets to evidence code points once, in reading order. */
+export function collectionBodyRanges(
+  text: string,
+  layout = editorialCollection(text) ?? null,
+) {
+  if (
+    !layout ||
+    (layout.kind !== 'illustrated-series' &&
+      layout.kind !== 'issue' &&
+      layout.kind !== 'year-review')
+  )
+    return;
+  let offset = 0;
+  let point = 0;
+  const at = (next: number) => {
+    point += Array.from(text.slice(offset, next)).length;
+    offset = next;
+    return point;
+  };
+  const ranges: {start: number; end: number; title: string}[] = [];
+  for (const [i, entry] of layout.entries.entries()) {
+    let start = entry.start;
+    let end = layout.entries[i + 1]?.start ?? text.length;
+    if (layout.kind === 'illustrated-series') {
+      const work = layout.entries[i];
+      if (!work) return;
+      if (!i) {
+        const lead = text.slice(0, start);
+        // A separate essay before the series must not disappear.
+        if (
+          !isDividerOnly(lead.replace(/^ {0,3}#{1,6}[ \t]+.*$/gmu, '')) &&
+          !/(?:\b(?:roundup|list|collection) of (?:book )?reviews?\b|书评(?:合集|汇总))[^#\n]*\s*(?:#{1,6}[ \t]+[^\n]+\s*)?$/iu.test(
+            lead,
+          )
+        )
+          start = 0;
+      }
+      const between = text.slice(work.end, end);
+      if (i === layout.entries.length - 1) end = layout.bodyEnd;
+      else if (
+        isDividerOnly(between.replace(/(?:^|\n)#{1,6}[ \t]+[^\n]+\s*$/u, ''))
+      )
+        end = work.end;
+    } else {
+      if (!i && !layout.skipHeader) start = 0;
+      end = layout.asideStarts.get(end) ?? end;
+    }
+    if (start < offset || end <= start || end > text.length) return;
+    const title = headingLabel(entry.title);
+    ranges.push({
+      title:
+        layout.kind === 'illustrated-series'
+          ? title
+          : title.replace(/^(?:\d+[.)、]\s*|\d{1,3}\s+[-–—]\s+)/u, '') || title,
+      start: at(start),
+      end: at(end),
+    });
+  }
+  return ranges;
 }
 
 const datedListing =
@@ -1059,7 +1374,7 @@ function publicationRanges(
 function substantiveText(text: string): boolean {
   return text
     .split('\n')
-    .some((line) => line.trim() && !/^\s*#{1,6}\s/u.test(line));
+    .some((line) => !collectionEdge.test(line) && !/^\s*#{1,6}\s/u.test(line));
 }
 
 /** Image-only paragraphs and gallery cells do not name a separate article. */
@@ -1100,7 +1415,7 @@ export function isPlaceholderImage(text: string): boolean {
 
 /** Used only to attach an all-publication group to its neighbouring real Entry. */
 export function isPublicationOnly(text: string): boolean {
-  if (isPlaceholderImage(text) || /^\s*---\s*$/u.test(text)) return true;
+  if (isPlaceholderImage(text) || isDividerOnly(text)) return true;
   const ranges = publicationRanges(text, publicationControls(text));
   if (!ranges.length) return isReferenceOnly(text) || isPublicationNotice(text);
   let offset = 0;
@@ -1110,7 +1425,7 @@ export function isPublicationOnly(text: string): boolean {
     offset = range.end;
   }
   retained.push(text.slice(offset));
-  const body = retained.join('').trim();
+  const body = trimCollectionDividers(retained.join(''));
   return (
     !body ||
     isPlaceholderImage(body) ||
@@ -1159,7 +1474,9 @@ export function publicationOnlyGroups(bodies: readonly string[]) {
       const part = kept[j];
       if (!part || part.start >= end) break;
       if (
-        text.slice(Math.max(start, part.start), Math.min(end, part.end)).trim()
+        !isDividerOnly(
+          text.slice(Math.max(start, part.start), Math.min(end, part.end)),
+        )
       ) {
         visible = true;
         break;

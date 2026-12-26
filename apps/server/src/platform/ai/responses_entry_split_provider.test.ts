@@ -29,6 +29,43 @@ const SECTIONS: readonly Readonly<AiSplitProposalSection>[] = Object.freeze([
   Object.freeze({ordinal: 2, text: 'Synthetic public section C.'}),
 ]);
 
+it('uses the original work titles and rejects a whole illustrated reading list', async () => {
+  const titles = ['First work', 'Second work'];
+  const sections = titles.map((title, ordinal) => ({
+    ordinal,
+    text:
+      (ordinal ? '' : '# Book reviews\n\n') +
+      '![cover](https://example.invalid/cover)\n' +
+      String(ordinal + 1) +
+      '. ' +
+      title +
+      '\n\nThe author explains the setting and each of the central characters in this novel.\n\n[Review](https://example.invalid/' +
+      String(ordinal) +
+      ')',
+  }));
+  const groups = sections.map((s) => ({
+    startOrdinal: s.ordinal,
+    titlePath: 'Wrong category',
+  }));
+  const fetcher = vi
+    .fn<OpenAiFetch>()
+    .mockResolvedValueOnce(responseEnvelope({summary: 'Both books', groups}))
+    .mockResolvedValueOnce(
+      responseEnvelope({
+        summary: 'All',
+        documentMode: 'whole',
+        groups: groups.slice(0, 1),
+      }),
+    );
+  const provider = new ResponsesEntrySplitProvider(BASE_CONFIG, fetcher);
+  expect(
+    (await provider.proposeSplit(sections)).groups.map((g) => g.titlePath),
+  ).toEqual(titles);
+  await expect(provider.proposeSplit(sections)).rejects.toBeInstanceOf(
+    AiSplitProposalProviderError,
+  );
+});
+
 it('lets AI group related references under one heading without treating a link roundup as one article', async () => {
   const texts = [
     '# A weekend’s worth of links',
@@ -64,6 +101,44 @@ it('lets AI group related references under one heading without treating a link r
     AiSplitProposalProviderError,
   );
 });
+it('isolates a signed quotation without splitting a continuing story at each ornament', async () => {
+  const rule = '❄\u00a0❄\u00a0❄';
+  const texts = [
+    'Notes on a community garden.',
+    rule,
+    'Another observation about the same garden.',
+    rule,
+    '[Jane Parker:](https://example.invalid/note)',
+    '> The prices fell.',
+    rule,
+    'A different story about programming.',
+  ];
+  const fetcher = vi.fn<OpenAiFetch>(() =>
+    Promise.resolve(
+      responseEnvelope({
+        documentMode: 'independent_entries',
+        summary: 'Notes',
+        groups: [0, 4].map((startOrdinal) => ({
+          titlePath: startOrdinal ? 'Programming' : 'Garden',
+          startOrdinal,
+          role: 'content',
+          context: 'self',
+        })),
+      }),
+    ),
+  );
+  const result = await new ResponsesEntrySplitProvider(
+    BASE_CONFIG,
+    fetcher,
+  ).proposeSplit(texts.map((text, ordinal) => ({text, ordinal})));
+  expect(result.groups).toEqual([
+    {startOrdinal: 0, endOrdinal: 3, titlePath: 'Garden'},
+    {startOrdinal: 4, endOrdinal: 6, titlePath: 'Jane Parker'},
+    {startOrdinal: 7, endOrdinal: 7, titlePath: 'Programming'},
+  ]);
+  expect(fetcher).toHaveBeenCalledTimes(1);
+});
+
 it('attaches flattened publication links using the full page index', async () => {
   const texts = [
     '# Annual reading',
@@ -280,6 +355,168 @@ it.each(['whole', 'independent_entries'])(
     ]);
   },
 );
+
+it('allows only whitespace and Markdown dividers before an issue heading in a packet', async () => {
+  const fetcher = vi.fn<OpenAiFetch>(() =>
+    Promise.resolve(
+      responseEnvelope({
+        documentMode: 'whole',
+        summary: 'Synthetic digest',
+        groups: [{startOrdinal: 0, titlePath: 'Digest'}],
+      }),
+    ),
+  );
+  const provider = new ResponsesEntrySplitProvider(BASE_CONFIG, fetcher);
+  const split = (prefix: string) =>
+    provider.proposeSplit([
+      {
+        ordinal: 0,
+        text: '# Research - Sample Newsletter\n\nIn this issue:\n- Optics\n- Biology',
+      },
+      {ordinal: 1, text: '## Optics\n\nA report on optical lenses.'},
+      {ordinal: 2, text: prefix + '\n\n## Biology\n\nA study of pollinators.'},
+    ]);
+  expect((await split('\n\n---')).groups).toEqual([
+    {startOrdinal: 0, endOrdinal: 1, titlePath: 'Optics'},
+    {startOrdinal: 2, endOrdinal: 2, titlePath: 'Biology'},
+  ]);
+  await expect(split('Previous explanation.\n\n---')).rejects.toMatchObject({
+    code: 'ai_split_input_unsupported',
+  });
+  expect(fetcher).toHaveBeenCalledTimes(1);
+});
+
+it('attaches a divider and path directory to the following item, leaving prose intact', async () => {
+  const sections = [
+    '# Issue\n\nFirst report.',
+    '---\n\n# Discussion',
+    '## Channels\n\n/topic/one, /topic/two',
+    '### Testing lenses\n\nNew laboratory results.',
+  ].map((text, ordinal) => ({text, ordinal}));
+  const provider = new ResponsesEntrySplitProvider(BASE_CONFIG, () =>
+    Promise.resolve(
+      responseEnvelope({
+        summary: 'Two reports',
+        groups: sections.map(({ordinal}) => ({
+          startOrdinal: ordinal,
+          titlePath: ordinal ? 'Testing lenses' : 'First report',
+        })),
+      }),
+    ),
+  );
+  expect((await provider.proposeSplit(sections)).groups).toEqual([
+    {startOrdinal: 0, endOrdinal: 0, titlePath: 'First report'},
+    {startOrdinal: 1, endOrdinal: 3, titlePath: 'Testing lenses'},
+  ]);
+});
+
+it('retains dated webinar lists with the preceding report and keeps substantive coverage separate', async () => {
+  const sections = [
+    '# Review\n\nFirst report.',
+    '## Thermal design\n\nA cold plate lowers the junction temperature.',
+    '---\n\n## Events and Webinars\n\nUpcoming events:',
+    '- [Thermal design](https://example.invalid/a) Nov. 10',
+    '- [Interconnects](https://example.invalid/b) Nov. 11',
+    '## Webinars\n\nA test of two panels found a lower failure rate.',
+    '- [First lab](https://example.invalid/c) Dec. 10',
+    '- [Second lab](https://example.invalid/d) Dec. 11',
+  ].map((text, ordinal) => ({text, ordinal}));
+  const provider = new ResponsesEntrySplitProvider(BASE_CONFIG, () =>
+    Promise.resolve(
+      responseEnvelope({
+        summary: 'Results and events',
+        groups: [0, 1, 3, 4, 5].map((startOrdinal) => ({
+          startOrdinal,
+          titlePath: startOrdinal ? 'Thermal design' : 'First report',
+        })),
+      }),
+    ),
+  );
+  expect((await provider.proposeSplit(sections)).groups).toEqual([
+    {startOrdinal: 0, endOrdinal: 0, titlePath: 'First report'},
+    {startOrdinal: 1, endOrdinal: 4, titlePath: 'Thermal design'},
+    {startOrdinal: 5, endOrdinal: 7, titlePath: 'Webinars'},
+  ]);
+});
+
+it.each(['whole', 'independent_entries'])(
+  'restores divided columns when a dated list has taken their heading (%s)',
+  async (documentMode) => {
+    const sections = [
+      '# Issue\n\nReport on financing.',
+      '## Sensors\n\nThe design adds a reference electrode.',
+      '---\n\n## Packaging\n\nThe lab tested a ceramic housing.',
+      '---\n\n## Workforce\n\nThe lab hired two engineers.',
+      '---\n\n## Events and Webinars\n\nUpcoming events:',
+      '- [Conference A](https://example.invalid/a) Nov. 10',
+      '- [Conference B](https://example.invalid/b) Nov. 11',
+    ].map((text, ordinal) => ({text, ordinal}));
+    const provider = new ResponsesEntrySplitProvider(BASE_CONFIG, () =>
+      Promise.resolve(
+        responseEnvelope({
+          documentMode,
+          summary: 'Issue',
+          groups: [
+            {startOrdinal: 0, titlePath: 'Financing'},
+            {startOrdinal: 1, titlePath: 'Sensors'},
+            {startOrdinal: 5, titlePath: 'Packaging'},
+          ],
+        }),
+      ),
+    );
+    const {groups} = await provider.proposeSplit(sections);
+    expect(groups.map((g) => g.titlePath)).toEqual(
+      documentMode === 'whole'
+        ? ['Issue']
+        : ['Financing', 'Sensors', 'Packaging', 'Workforce'],
+    );
+    expect(groups.at(-1)?.endOrdinal).toBe(6);
+  },
+);
+
+it('restores a displaced column but preserves a nested heading and its parent', async () => {
+  const sections = [
+    '# Newsletter\n\nOpening story.',
+    '### Vehicles\n\nA new power module was released.',
+    '---\n\n## Research\n\nMeasurements confirmed the simulation.',
+    '---\n\n### Methods\n\nThree measurements were taken.',
+    '---\n\n## Security\n\nTesting revealed a security issue.',
+  ].map((text, ordinal) => ({text, ordinal}));
+  const provider = new ResponsesEntrySplitProvider(BASE_CONFIG, () =>
+    Promise.resolve(
+      responseEnvelope({
+        summary: 'Multiple columns',
+        groups: [
+          {startOrdinal: 0, titlePath: 'Opening story'},
+          {startOrdinal: 1, titlePath: 'Research'},
+        ],
+      }),
+    ),
+  );
+  expect((await provider.proposeSplit(sections)).groups.slice(1)).toEqual([
+    {startOrdinal: 1, endOrdinal: 1, titlePath: 'Vehicles'},
+    {startOrdinal: 2, endOrdinal: 3, titlePath: 'Research'},
+    {startOrdinal: 4, endOrdinal: 4, titlePath: 'Security'},
+  ]);
+});
+
+it('rejects invalid cuts with the field and position, without storing model text', async () => {
+  const provider = new ResponsesEntrySplitProvider(BASE_CONFIG, () =>
+    Promise.resolve(
+      responseEnvelope({
+        summary: 'Synthetic response',
+        groups: [0, 2, 2].map((startOrdinal) => ({
+          startOrdinal,
+          titlePath: 'Untrusted title',
+        })),
+      }),
+    ),
+  );
+  await expect(provider.proposeSplit(SECTIONS)).rejects.toMatchObject({
+    code: 'ai_provider_invalid_response',
+    detail: 'groups.2.startOrdinal:out_of_order',
+  });
+});
 
 it('uses the document heading when collection framing leaves one full-length article', async () => {
   const provider = new ResponsesEntrySplitProvider(BASE_CONFIG, () =>
@@ -779,7 +1016,10 @@ describe.each([
         sections,
       ),
     ).rejects.toEqual(
-      new AiSplitProposalProviderError('ai_provider_invalid_response'),
+      new AiSplitProposalProviderError(
+        'ai_provider_invalid_response',
+        'sections:count',
+      ),
     );
     expect(fetchImplementation).not.toHaveBeenCalled();
   });
@@ -798,7 +1038,10 @@ describe.each([
       Promise.resolve(responseEnvelope({summary: 'Too many entries', groups})),
     );
     await expect(provider.proposeSplit(sections)).rejects.toEqual(
-      new AiSplitProposalProviderError('ai_provider_invalid_response'),
+      new AiSplitProposalProviderError(
+        'ai_provider_invalid_response',
+        'groups:entry_limit',
+      ),
     );
   });
 
@@ -1056,19 +1299,24 @@ describe.each([
   );
 
   it.each([
-    {groups: [{titlePath: 'Gap', startOrdinal: 1, endOrdinal: 2}]},
     {
+      groups: [{titlePath: 'Gap', startOrdinal: 1, endOrdinal: 2}],
+      detail: 'groups.0.startOrdinal:missing_lead',
+    },
+    {
+      detail: 'groups.1.startOrdinal:out_of_order',
       groups: [
         {titlePath: 'Overlap A', startOrdinal: 0, endOrdinal: 1},
         {titlePath: 'Overlap B', startOrdinal: 0, endOrdinal: 2},
       ],
     },
-    {groups: [{titlePath: 'Outside input', startOrdinal: 3}]},
-    {groups: [{titlePath: 'Not an ordinal', startOrdinal: 0.5}]},
-    {groups: [{titlePath: 'Negative ordinal', startOrdinal: -1}]},
+    ...[3, 0.5, -1].map((startOrdinal) => ({
+      groups: [{titlePath: 'Invalid ordinal', startOrdinal}],
+      detail: 'groups.0.startOrdinal:out_of_range',
+    })),
   ])(
     'rejects missing initial, duplicate or invalid boundaries',
-    async ({groups}) => {
+    async ({groups, detail}) => {
       const provider = new ResponsesEntrySplitProvider(CONFIG, () =>
         Promise.resolve(
           responseEnvelope({summary: 'Invalid grouping', groups}),
@@ -1076,7 +1324,10 @@ describe.each([
       );
 
       await expect(provider.proposeSplit(SECTIONS)).rejects.toEqual(
-        new AiSplitProposalProviderError('ai_provider_invalid_response'),
+        new AiSplitProposalProviderError(
+          'ai_provider_invalid_response',
+          detail,
+        ),
       );
     },
   );

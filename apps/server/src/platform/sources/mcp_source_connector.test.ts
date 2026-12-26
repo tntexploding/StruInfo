@@ -111,6 +111,25 @@ const request = {
 };
 
 describe('MCP receiver', () => {
+  it('ignores an empty news item without hiding a complete item with the same ID', async () => {
+    const item = {id: 1, url: 'https://example.com/item/1'};
+    const f = fixture(true, {
+      response: () => ({
+        status: 200,
+        data: {
+          items: [
+            {...item, content: ' '},
+            {...item, content: 'Confirmed event'},
+            {...item, content: 'Confirmed event'},
+          ],
+        },
+      }),
+    });
+    const result = await f.connector.read({...request, liveNews: true});
+    expect(result.status === 'changed' && result.documents).toMatchObject([
+      {externalId: '1'},
+    ]);
+  });
   it('captures the first page, drains new pages from a checkpoint, and returns to the latest head', async () => {
     let latest = 3;
     const requested: number[] = [];

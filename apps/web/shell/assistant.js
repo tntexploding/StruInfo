@@ -279,15 +279,25 @@ export function mountAssistant(trigger) {
     );
     const root = surface.element,
       list = root.querySelector('#doc-options');
-    let sequence = 0;
+    let sequence = 0,
+      pending;
+    root.addEventListener('close', () => pending?.abort(), {once: true});
     async function search() {
       const seq = ++sequence;
       list.textContent = '正在读取…';
       try {
-        const r = await documentPage(false, {
-          query: root.querySelector('#assistant-find-document').value.trim(),
-          limit: 30,
-        });
+        pending?.abort();
+        pending = new AbortController();
+        const r = await documentPage(
+          false,
+          {
+            view: 'page',
+            q: root.querySelector('#assistant-find-document').value.trim(),
+            limit: 30,
+          },
+          undefined,
+          pending.signal,
+        );
         if (seq !== sequence || !list.isConnected) return;
         list.innerHTML =
           r.documents
@@ -508,6 +518,9 @@ export function mountAssistant(trigger) {
       if (action === 'report') {
         const result = await reports('report_read', {
           reportId: b.dataset.report,
+          publishedVersion: b.dataset.publication
+            ? Number(b.dataset.publication)
+            : undefined,
         });
         if (area.dataset.open === 'true')
           showReportReader(result, {onDocument: showDocument});

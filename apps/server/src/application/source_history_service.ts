@@ -207,6 +207,7 @@ interface Dependencies {
     Map<
       string,
       {
+        taskId?: string | undefined;
         receipt?: string | undefined;
         decision?: string | undefined;
         publishedEntries?: number | undefined;
@@ -834,6 +835,7 @@ export class SourceHistoryService {
       );
       if (
         !source ||
+        source.receiving?.contentMode === 'news' ||
         source.receiving?.history === 'none' ||
         (source.kind !== 'rss_atom' && source.kind !== 'web')
       )
@@ -910,6 +912,7 @@ export class SourceHistoryService {
     if (
       !state ||
       !source ||
+      source.receiving?.contentMode === 'news' ||
       source.receiving?.history === 'none' ||
       base !== state.base
     )

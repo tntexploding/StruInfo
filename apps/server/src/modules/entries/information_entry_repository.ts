@@ -58,9 +58,38 @@ export interface InformationEntryRepositoryPort {
     workspaceId: string,
     scope?: 'definitions',
   ): Promise<AnnotationTerm[]>;
+  loadPublicDocumentSummary?(workspaceId: string): Promise<{
+    documents: number;
+    entries: number;
+    pendingCount: number;
+    tagNames: string[];
+    recentDocuments: {
+      snapshotId: string;
+      sourceKey: string;
+      canonicalUri?: string;
+    }[];
+  }>;
+  loadDocumentPage?(
+    workspaceId: string,
+    includePrivate: boolean,
+    options: {
+      view: 'page' | 'sources' | 'types';
+      limit: number;
+      snapshotId?: string;
+      after?: Readonly<{capturedAt: string; snapshotId: string}>;
+      type?: string;
+      readingState?: string;
+    },
+  ): Promise<{
+    ids: string[];
+    totalCount: number;
+    types?: string[];
+    manualSources?: string[];
+  }>;
   loadDocumentEntryCounts?(
     workspaceId: string,
     includePrivate: boolean,
+    snapshotIds?: readonly string[],
   ): Promise<
     readonly Readonly<{
       snapshotId: string;
@@ -86,6 +115,13 @@ export interface InformationEntryRepositoryPort {
   reviseEntry(
     write: Readonly<InformationEntryRevisionWrite>,
   ): Promise<InformationEntryRevisionOutcome>;
+
+  loadAssociationEntryRevisions?(
+    workspaceId: string,
+    includePrivate: boolean,
+  ): Promise<
+    readonly {readonly entryId: string; readonly revisionId: string}[]
+  >;
 
   loadCurrentEntries(
     workspaceId: string,
@@ -155,6 +191,11 @@ export interface InformationEntryRestructureWrite {
   readonly retiredEntryIds: readonly string[];
   readonly lineage: readonly Readonly<InformationEntryRestructureLineage>[];
   readonly overrideTransfers: readonly Readonly<InformationEntryRestructureOverrideTransfer>[];
+  /** Replacements between surviving entries whose relative ranks changed. */
+  readonly changedProjectionPairs?: readonly Pick<
+    InformationEntryAssociationProjection,
+    'entryLowId' | 'entryHighId'
+  >[];
   readonly projections: readonly Readonly<InformationEntryAssociationProjection>[];
   readonly documentTags?: Readonly<{
     resourceId: string;

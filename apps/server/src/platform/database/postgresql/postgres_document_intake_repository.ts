@@ -11,6 +11,14 @@ import {
 import type {PostgresPoolBoundary} from './postgres_pool.js';
 import {OperationError} from '../../../application/operation_error.js';
 
+// Two pinned GitHub URLs may only differ in the commit. regexp_match returns
+// [repository, path] for a pin and NULL for a branch, a viewer or another host.
+export function samePinnedFileSql(incoming: '$3' | 'r2.canonical_uri') {
+  const pin =
+    '^https://github[.]com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/blob/[0-9a-f]{40}(/[^?#]+)$';
+  return `regexp_match(r.canonical_uri, '${pin}')=regexp_match(${incoming}, '${pin}')`;
+}
+
 export class PostgresDocumentIntakeRepository implements DocumentIntakeRepository {
   public constructor(
     private readonly pool: PostgresPoolBoundary,
@@ -18,7 +26,8 @@ export class PostgresDocumentIntakeRepository implements DocumentIntakeRepositor
   ) {}
   public async read(snapshotId: string) {
     const result = await this.pool.query(
-      'SELECT * FROM struinfo.processing_document_intake WHERE workspace_id=$1 AND snapshot_id=$2',
+      `SELECT * FROM struinfo.processing_document_intake WHERE workspace_id=$1 AND snapshot_id=$2
+        AND NOT state_text::jsonb ? 'mergedInto'`,
       [this.workspaceId, snapshotId],
     );
     return result.rows[0] ? decode(result.rows[0]) : undefined;
@@ -38,8 +47,8 @@ export class PostgresDocumentIntakeRepository implements DocumentIntakeRepositor
         AND d.state_text::jsonb->>'receipt'='accepted' AND d.state_text::jsonb->>'decision'='admitted'
         AND ($2='' OR strpos(lower(COALESCE(d.state_text::jsonb #>> '{reception,title}',r.source_key)),lower($2))>0)
         AND ($3::text IS NULL OR d.state_text::jsonb #>> '{captureOrigin,subscriptionId}'=$3)
-        AND ($4::date IS NULL OR COALESCE(s.published_at,s.captured_at)>=$4::date::timestamp AT TIME ZONE 'UTC')
-        AND ($5::date IS NULL OR COALESCE(s.published_at,s.captured_at)<($5::date+1)::timestamp AT TIME ZONE 'UTC')
+        AND ($4::date IS NULL OR COALESCE(s.published_at,s.captured_at)>=$4::date::timestamp AT TIME ZONE $11::text)
+        AND ($5::date IS NULL OR COALESCE(s.published_at,s.captured_at)<($5::date+1)::timestamp AT TIME ZONE $11::text)
         AND ($6::timestamptz IS NULL OR (COALESCE(s.published_at,s.captured_at),s.snapshot_id)<($6::timestamptz,$7::uuid))
       ORDER BY at DESC,s.snapshot_id DESC LIMIT $8`,
       [
@@ -53,6 +62,7 @@ export class PostgresDocumentIntakeRepository implements DocumentIntakeRepositor
         query.limit + 1,
         query.includePrivate,
         query.onlyPrivate,
+        query.timeZone ?? 'UTC',
       ],
     );
     const items: NewsItem[] = result.rows.slice(0, query.limit).map((r) => ({
@@ -76,22 +86,87 @@ export class PostgresDocumentIntakeRepository implements DocumentIntakeRepositor
         : {}),
     };
   }
-  public async list() {
+  public async list(snapshotIds?: readonly string[]) {
     const result = await this.pool.query(
-      'SELECT * FROM struinfo.processing_document_intake WHERE workspace_id=$1 ORDER BY updated_at DESC,snapshot_id',
-      [this.workspaceId],
+      `SELECT * FROM struinfo.processing_document_intake WHERE workspace_id=$1
+        AND ($2::uuid[] IS NULL OR snapshot_id=ANY($2) OR prepared_snapshot_id=ANY($2))
+        AND NOT state_text::jsonb ? 'mergedInto' ORDER BY updated_at DESC,snapshot_id`,
+      [this.workspaceId, snapshotIds ?? null],
     );
     return result.rows.map(decode);
+  }
+  public async sourceReceipts(
+    sourceId: string,
+    includePrivate: boolean,
+    alias?: {key: string; git: boolean},
+    after?: string,
+  ) {
+    const result = await this.pool.query(
+      `WITH receipts AS MATERIALIZED (
+        SELECT snapshot_id, current_version, state_text::jsonb AS state
+        FROM struinfo.processing_document_intake WHERE workspace_id=$1
+      ), rows AS (
+        SELECT s.snapshot_id,s.captured_at,r.source_key,r.resource_kind,r.is_private,d.current_version,d.state,
+          coalesce(d.state#>>'{captureOrigin,kind}',i.source_kind) AS kind,
+          coalesce(d.state#>>'{captureOrigin,subscriptionId}',i.subscription_id::text) AS source_id
+        FROM struinfo.snapshot s JOIN struinfo.resource r USING(workspace_id,resource_id)
+        LEFT JOIN struinfo.processing_ingestion_item i USING(workspace_id,snapshot_id)
+        LEFT JOIN receipts d USING(snapshot_id)
+        WHERE s.workspace_id=$1 AND ($2::boolean OR NOT r.is_private)
+          AND (d.state->>'mergedInto') IS NULL
+          AND ($6::uuid IS NULL OR s.captured_at<(SELECT captured_at FROM struinfo.snapshot WHERE workspace_id=$1 AND snapshot_id=$6)
+            OR (s.captured_at=(SELECT captured_at FROM struinfo.snapshot WHERE workspace_id=$1 AND snapshot_id=$6) AND s.snapshot_id>$6))
+      )
+      SELECT snapshot_id, captured_at, source_key,state#>>'{reception,title}' AS title,
+        CASE WHEN NOT is_private AND NOT EXISTS (
+          SELECT 1 FROM jsonb_array_elements_text(coalesce(state->'previousPreparedSnapshotIds','[]') || coalesce(state->'preparedSnapshotId','[]')) AS linked(id)
+          LEFT JOIN struinfo.snapshot s ON s.workspace_id=$1 AND s.snapshot_id=linked.id::uuid
+          LEFT JOIN struinfo.resource r USING(workspace_id,resource_id) WHERE r.is_private IS DISTINCT FROM false
+        ) THEN state->>'receipt' END AS receipt,current_version
+      FROM rows WHERE CASE WHEN $3='manual' THEN coalesce(kind,resource_kind) IN ('manual_text','uploaded_file','upload')
+        ELSE source_id=$3 OR (kind IS NULL AND $4::text IS NOT NULL AND
+        CASE WHEN $5::boolean THEN resource_kind='git_file' AND source_key=$4 ELSE
+          resource_kind='remote_document' AND substring(source_key from '^(.*)#[a-f0-9]{24}$')=$4 END) END
+      ORDER BY captured_at DESC,snapshot_id LIMIT 51`,
+      [
+        this.workspaceId,
+        includePrivate,
+        sourceId,
+        alias?.key ?? null,
+        alias?.git ?? false,
+        after ?? null,
+      ],
+    );
+    const rows = result.rows.slice(0, 50).map((r) => ({
+      snapshotId: String(r.snapshot_id),
+      sourceKey: String(r.source_key),
+      capturedAt:
+        r.captured_at instanceof Date
+          ? r.captured_at.toISOString()
+          : String(r.captured_at),
+      ...(typeof r.title === 'string' ? {title: r.title} : {}),
+      ...(typeof r.receipt === 'string'
+        ? {receipt: r.receipt, version: Number(r.current_version)}
+        : {}),
+    }));
+    return {
+      rows,
+      ...(result.rows.length > 50 && rows[49]
+        ? {next: rows[49].snapshotId}
+        : {}),
+    };
   }
   public async publicSourceReceipts(
     sourceIds: string[],
     canonicalUri?: string,
     includeReview = false,
+    gitDirectory = false,
   ) {
     const result = await this.pool.query(
       `SELECT s.snapshot_id, r.canonical_uri, d.state_text::jsonb #>> '{captureOrigin,subscriptionId}' AS subscription_id,
               d.state_text::jsonb #>> '{reception,channel}' AS channel,
               d.state_text::jsonb #>> '{reception,historyImportKey}' AS history_key
+              ${canonicalUri ? ', p.document_id, p.publication_id' : ''}
               ${
                 includeReview
                   ? `, d.state_text::jsonb->>'receipt' AS receipt,
@@ -101,13 +176,20 @@ export class PostgresDocumentIntakeRepository implements DocumentIntakeRepositor
        FROM struinfo.processing_document_intake d
        JOIN struinfo.snapshot s USING (workspace_id, snapshot_id)
        JOIN struinfo.resource r USING (workspace_id, resource_id)
+       ${
+         canonicalUri
+           ? `LEFT JOIN struinfo.document_publication_pointer p ON p.workspace_id=d.workspace_id
+         AND p.document_id=coalesce((d.state_text::jsonb->>'mergedInto')::uuid,
+           (d.state_text::jsonb#>>'{reception,revisionOf,documentId}')::uuid,d.snapshot_id)`
+           : ''
+       }
        WHERE d.workspace_id=$1 AND NOT r.is_private AND r.canonical_uri IS NOT NULL
          AND d.state_text::jsonb #>> '{captureOrigin,kind}'='subscription'
          AND d.state_text::jsonb #>> '{captureOrigin,subscriptionId}'=ANY($2::text[])
        ` +
         (canonicalUri
-          ? ' AND r.canonical_uri=$3 ORDER BY s.captured_at DESC,s.snapshot_id LIMIT 1'
-          : ' ORDER BY s.captured_at DESC,s.snapshot_id'),
+          ? ` AND ${gitDirectory ? samePinnedFileSql('$3') : 'r.canonical_uri=$3'} ORDER BY s.captured_at DESC,s.snapshot_id LIMIT 1`
+          : " AND NOT d.state_text::jsonb ? 'mergedInto' ORDER BY s.captured_at DESC,s.snapshot_id"),
       canonicalUri
         ? [this.workspaceId, sourceIds, canonicalUri]
         : [this.workspaceId, sourceIds],
@@ -117,6 +199,14 @@ export class PostgresDocumentIntakeRepository implements DocumentIntakeRepositor
       canonicalUri: String(row.canonical_uri),
       subscriptionId: String(row.subscription_id),
       channel: row.channel,
+      ...(typeof row.publication_id === 'string'
+        ? {
+            revisionOf: {
+              documentId: String(row.document_id),
+              publicationId: row.publication_id,
+            },
+          }
+        : {}),
       ...(typeof row.receipt === 'string' ? {receipt: row.receipt} : {}),
       ...(typeof row.decision === 'string' ? {decision: row.decision} : {}),
       ...(typeof row.reason === 'string' ? {reason: row.reason} : {}),

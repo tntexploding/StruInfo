@@ -46,13 +46,14 @@ const LOCK_SNAPSHOT_STRUCTURE_SQL = sql(
   'FOR UPDATE',
 );
 
-const LOCK_WORKSPACE_OVERRIDES_SQL = sql(
+const LOCK_SNAPSHOT_OVERRIDES_SQL = sql(
   'SELECT entry_low_id::text, entry_high_id::text, current_revision,',
   '  current_revision_id::text, action, manual_adjustment, is_blocked,',
   '  graph_origin, graph_label, graph_direction, graph_semantic_kind,',
   '  graph_verification_status, graph_note',
   'FROM struinfo.information_entry_association_override',
   'WHERE workspace_id = $1',
+  '  AND (entry_low_id = ANY($2::uuid[]) OR entry_high_id = ANY($2::uuid[]))',
   '  AND entry_low_id IN (SELECT entry_id FROM struinfo.information_entry WHERE workspace_id = $1 AND is_current_structure)',
   '  AND entry_high_id IN (SELECT entry_id FROM struinfo.information_entry WHERE workspace_id = $1 AND is_current_structure)',
   'ORDER BY entry_low_id, entry_high_id',
@@ -97,7 +98,7 @@ const INSERT_OVERRIDE_SQL = sql(
   ') VALUES ($1, $2, $3, 1, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)',
 );
 
-const DELETE_WORKSPACE_PROJECTIONS_SQL = sql(
+const DELETE_CHANGED_PROJECTIONS_SQL = sql(
   'DELETE FROM struinfo.information_entry_association_projection AS projection',
   'USING struinfo.information_entry AS low_entry,',
   '      struinfo.information_entry AS high_entry',
@@ -107,6 +108,10 @@ const DELETE_WORKSPACE_PROJECTIONS_SQL = sql(
   '  AND high_entry.workspace_id = projection.workspace_id',
   '  AND high_entry.entry_id = projection.entry_high_id',
   '  AND ($2::boolean OR (NOT low_entry.is_private AND NOT high_entry.is_private))',
+  '  AND (projection.entry_low_id = ANY($3::uuid[])',
+  '    OR projection.entry_high_id = ANY($3::uuid[])',
+  '    OR (projection.entry_low_id, projection.entry_high_id) IN',
+  '       (SELECT * FROM unnest($4::uuid[], $5::uuid[])))',
 );
 
 const LOCK_DOCUMENT_TAG_SET_SQL = sql(
@@ -164,16 +169,11 @@ export class PostgresInformationEntryRestructureRepository implements Informatio
           write.expectedEntries.map((entry) => entry.entryId),
         );
         const lockedOverrides = await client.query<Row>(
-          LOCK_WORKSPACE_OVERRIDES_SQL,
-          [workspaceId],
-        );
-        const touchingOverrides = lockedOverrides.rows.filter(
-          (row) =>
-            currentIds.has(canonicalUuid(row.entry_low_id)) ||
-            currentIds.has(canonicalUuid(row.entry_high_id)),
+          LOCK_SNAPSHOT_OVERRIDES_SQL,
+          [workspaceId, [...currentIds]],
         );
         if (
-          !sameExpectedOverrides(touchingOverrides, write.expectedOverrides)
+          !sameExpectedOverrides(lockedOverrides.rows, write.expectedOverrides)
         ) {
           return 'stale';
         }
@@ -370,12 +370,30 @@ async function replaceProjections(
   workspaceId: string,
   write: Readonly<InformationEntryRestructureWrite>,
 ): Promise<void> {
-  await client.query<Row>(DELETE_WORKSPACE_PROJECTIONS_SQL, [
+  const changedIds = new Set([
+    ...write.retiredEntryIds.map(canonicalUuid),
+    ...write.successors
+      .filter((s) => s.operation !== 'unchanged')
+      .map((s) => canonicalUuid(s.row.entryId)),
+  ]);
+  const pairs = write.changedProjectionPairs ?? [];
+  const pairKeys = new Set(
+    pairs.map((pair) => `${pair.entryLowId}:${pair.entryHighId}`),
+  );
+  await client.query<Row>(DELETE_CHANGED_PROJECTIONS_SQL, [
     workspaceId,
     write.includePrivate,
+    [...changedIds],
+    pairs.map((pair) => canonicalUuid(pair.entryLowId)),
+    pairs.map((pair) => canonicalUuid(pair.entryHighId)),
   ]);
   for (const projection of write.projections) {
-    if (canonicalUuid(projection.workspaceId) !== workspaceId) {
+    if (
+      canonicalUuid(projection.workspaceId) !== workspaceId ||
+      (!changedIds.has(projection.entryLowId) &&
+        !changedIds.has(projection.entryHighId) &&
+        !pairKeys.has(`${projection.entryLowId}:${projection.entryHighId}`))
+    ) {
       throw new PostgresAdapterError();
     }
     const inserted = await client.query<Row>(

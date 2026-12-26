@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily StruInfo backup
+
+[Timer]
+OnCalendar=*-*-* 03:40:00 Asia/Shanghai
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

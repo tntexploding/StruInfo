@@ -2,7 +2,7 @@ import {describe, expect, it} from 'vitest';
 
 import {
   projectStructuredDocument,
-  STRUCTURED_HTML_MAX_RAW_BYTES,
+  STRUCTURED_WEB_MAX_RAW_BYTES,
 } from './document_projection.js';
 
 describe('structured document projection', () => {
@@ -39,7 +39,7 @@ describe('structured document projection', () => {
     expect(
       await projectStructuredDocument(
         'html',
-        new Uint8Array(STRUCTURED_HTML_MAX_RAW_BYTES + 1),
+        new Uint8Array(STRUCTURED_WEB_MAX_RAW_BYTES + 1),
       ),
     ).toMatchObject({
       status: 'rejected',
@@ -298,6 +298,24 @@ describe('structured document projection', () => {
     );
   });
 
+  it('keeps manual PDF size limits while admitting a bounded public attachment', async () => {
+    const bytes = createSyntheticPdf('Public slide', 1_048_576);
+    expect(await projectStructuredDocument('pdf', bytes)).toMatchObject({
+      status: 'rejected',
+      code: 'document_too_large',
+    });
+    const result = await projectStructuredDocument(
+      'pdf',
+      bytes,
+      undefined,
+      'https://example.invalid/slides.pdf',
+    );
+    if (result.status !== 'projected') throw new Error('expected projection');
+    expect(new TextDecoder().decode(result.value.sourceUtf8)).toContain(
+      'Public slide',
+    );
+  });
+
   it('rejects malformed HTML/PDF input and does not claim OCR support', async () => {
     await expect(
       projectStructuredDocument('html', Uint8Array.from([0xc0, 0xaf])),
@@ -318,7 +336,7 @@ describe('structured document projection', () => {
   });
 });
 
-function createSyntheticPdf(text: string): Uint8Array {
+function createSyntheticPdf(text: string, padding = 0): Uint8Array {
   const escaped = text.replace(/([\\()])/gu, '\\$1');
   const stream = `BT\n/F1 18 Tf\n72 720 Td\n(${escaped}) Tj\nET`;
   const objects = [
@@ -328,7 +346,7 @@ function createSyntheticPdf(text: string): Uint8Array {
     `<< /Length ${stream.length.toString()} >>\nstream\n${stream}\nendstream`,
     '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
   ];
-  let pdf = '%PDF-1.4\n';
+  let pdf = '%PDF-1.4\n' + ' '.repeat(padding);
   const offsets = [0];
   for (const [index, value] of objects.entries()) {
     offsets.push(new TextEncoder().encode(pdf).byteLength);

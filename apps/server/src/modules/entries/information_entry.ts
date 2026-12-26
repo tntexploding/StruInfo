@@ -17,6 +17,7 @@ import {
   deriveInformationEntryRevisionId,
   informationEntryBodySha256,
 } from './information_entry_identity.js';
+import {collectionBodyRanges} from '../processing/publication_context.js';
 
 export const ENTRY_SPLIT_RULE_VERSION = 'struinfo.entry-split.section.v1';
 export const ENTRY_DOCUMENT_FALLBACK_RULE_VERSION =
@@ -213,7 +214,7 @@ export function prepareAiSplitInformationEntries(
       )
     )
       return undefined;
-    const rows = prepareManualSplitInformationEntries(
+    const rows = prepareRangeEntries(
       snapshot,
       groups.map((g) => ({
         titlePath: g.titlePath,
@@ -223,6 +224,7 @@ export function prepareAiSplitInformationEntries(
           endCodePoint: g.fragmentRanges?.[i]?.endCodePoint ?? -1,
         })),
       })),
+      'ai',
     );
     return rows?.map((row) => {
       const entryId = deriveInformationEntryId(
@@ -275,6 +277,14 @@ export function prepareManualSplitInformationEntries(
   snapshot: Readonly<MaterializedEvidenceSnapshot>,
   groups: readonly Readonly<ManualEntryFragmentGroupInput>[],
 ): readonly Readonly<InformationEntryMaterializeRow>[] | undefined {
+  return prepareRangeEntries(snapshot, groups, 'manual');
+}
+
+export function prepareRangeEntries(
+  snapshot: Readonly<MaterializedEvidenceSnapshot>,
+  groups: readonly Readonly<ManualEntryFragmentGroupInput>[],
+  origin: 'manual' | 'ai' | 'source',
+): readonly Readonly<InformationEntryMaterializeRow>[] | undefined {
   const structure = snapshot.structures[0];
   if (structure === undefined || groups.length < 1 || groups.length > 256) {
     return undefined;
@@ -302,23 +312,7 @@ export function prepareManualSplitInformationEntries(
   ) {
     sections = [explicitWhole];
   } else if (sections.length === 0) {
-    const whole = structure.fragments.find(
-      (f) =>
-        f.nodeKind === 'document' &&
-        f.codePointRange.start === 0 &&
-        f.selectedText === structure.normalizedText &&
-        f.codePointRange.end ===
-          Array.from(structure.normalizedText ?? '').length,
-    );
-    // Preserve the representation already used by the current Entry. Both
-    // alternatives still require complete, ordered evidence coverage below.
-    sections =
-      whole &&
-      groups.every((g) =>
-        g.fragments.every((f) => f.fragmentId === whole.fragmentId),
-      )
-        ? [whole]
-        : aiSplitEvidenceFragments(snapshot);
+    sections = aiSplitEvidenceFragments(snapshot);
   }
   const scalarTextByFragment = new Map(
     sections.map((fragment) => [
@@ -326,10 +320,36 @@ export function prepareManualSplitInformationEntries(
       Object.freeze(Array.from(fragment.selectedText)),
     ]),
   );
+  // Automatic splits may omit only locally verified framing. A stored AI
+  // proposal partitions the source continuously; published evidence uses the
+  // exact body offsets. Manual edits still require the complete source.
+  const ranges =
+    origin !== 'manual' &&
+    explicitWhole &&
+    sections.length === 1 &&
+    sections[0] === explicitWhole
+      ? collectionBodyRanges(explicitWhole.selectedText)
+      : undefined;
+  if (ranges && ranges.length !== groups.length) return undefined;
   let sectionIndex = 0;
   let expectedStart = 0;
   let inputCount = 0;
-  for (const group of groups) {
+  for (const [index, group] of groups.entries()) {
+    const range = ranges?.[index];
+    if (range) {
+      if (
+        group.fragments.length !== 1 ||
+        group.fragments[0]?.endCodePoint !== range.end
+      )
+        return undefined;
+      const start = group.fragments[0].startCodePoint;
+      if (
+        start !== range.start &&
+        !(origin === 'ai' && start === expectedStart)
+      )
+        return undefined;
+      expectedStart = start;
+    }
     if (group.fragments.length < 1) return undefined;
     for (const input of group.fragments) {
       inputCount += 1;
@@ -355,13 +375,24 @@ export function prepareManualSplitInformationEntries(
       }
     }
   }
-  if (sectionIndex !== sections.length || expectedStart !== 0) return undefined;
+  if (!ranges && (sectionIndex !== sections.length || expectedStart !== 0))
+    return undefined;
 
   const rows: Readonly<InformationEntryMaterializeRow>[] = [];
   for (const [documentOrder, group] of groups.entries()) {
     const titlePath = normalizeSplitTitle(group.titlePath);
     if (titlePath === undefined) return undefined;
-    const fragments = coalesceManualFragmentInputs(group.fragments);
+    const range = ranges?.[documentOrder];
+    const fragments =
+      range && explicitWhole
+        ? [
+            {
+              fragmentId: explicitWhole.fragmentId,
+              startCodePoint: range.start,
+              endCodePoint: range.end,
+            },
+          ]
+        : coalesceManualFragmentInputs(group.fragments);
     const parts = fragments.map((input) => {
       const scalars = scalarTextByFragment.get(input.fragmentId);
       if (scalars === undefined) return undefined;

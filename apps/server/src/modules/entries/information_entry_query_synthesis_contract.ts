@@ -21,6 +21,9 @@ export type InformationEntryQuerySynthesisEvidenceStatus =
 
 export type AiQuerySynthesisProviderErrorCode =
   | 'ai_operations_paused'
+  | 'answer_budget_required'
+  | 'answer_budget_insufficient'
+  | 'ai_pricing_unavailable'
   | 'ai_batch_budget_paused'
   | 'ai_price_window_closed'
   | 'ai_provider_timeout'

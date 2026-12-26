@@ -1469,6 +1469,12 @@ describe('M1cApiService', () => {
         secondFragmentId,
       ),
     ];
+    const loadSnapshotEntries = vi.fn(() => Promise.resolve(currentEntries));
+    const loadRevisions = vi.fn(() =>
+      Promise.resolve(
+        currentEntries.map(({entryId, revisionId}) => ({entryId, revisionId})),
+      ),
+    );
     const applyEntryRestructure = vi.fn(
       (write: Readonly<InformationEntryRestructureWrite>) => {
         expect(write.workspaceId).toBe(WORKSPACE_ID);
@@ -1534,7 +1540,12 @@ describe('M1cApiService', () => {
         materializeEntriesIfSnapshotEmpty: () =>
           Promise.resolve({outcome: 'existing' as const, createdCount: 0}),
         reviseEntry: () => Promise.resolve('not_found' as const),
-        loadCurrentEntries: () => Promise.resolve(currentEntries),
+        loadCurrentEntries: () => {
+          throw new Error('Unexpected workspace read');
+        },
+        loadCurrentEntriesForSnapshot: loadSnapshotEntries,
+        loadAssociationEntryRevisions: loadRevisions,
+        loadCurrentEntriesByIds: () => Promise.resolve(currentEntries),
       },
       informationEntryRestructureRepository: {applyEntryRestructure},
     });
@@ -1570,6 +1581,12 @@ describe('M1cApiService', () => {
         retiredEntryCount: 2,
       },
     });
+    expect(loadSnapshotEntries).toHaveBeenCalledWith(
+      WORKSPACE_ID,
+      true,
+      SNAPSHOT_ID,
+    );
+    expect(loadRevisions).not.toHaveBeenCalled();
     const previewBody = preview.body as Readonly<{
       status: string;
       planSha256: string;
@@ -1584,6 +1601,12 @@ describe('M1cApiService', () => {
     });
 
     expect(applied).toMatchObject({statusCode: 200, body: {status: 'applied'}});
+    expect(loadSnapshotEntries).toHaveBeenLastCalledWith(
+      WORKSPACE_ID,
+      false,
+      SNAPSHOT_ID,
+    );
+    expect(loadRevisions).toHaveBeenCalledTimes(1);
     expect(applyEntryRestructure).toHaveBeenCalledTimes(1);
     expect(applyEntryRestructure.mock.calls[0]?.[0]).toMatchObject({
       workspaceId: WORKSPACE_ID,

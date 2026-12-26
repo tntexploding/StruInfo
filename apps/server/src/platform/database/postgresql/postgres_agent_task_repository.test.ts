@@ -90,7 +90,7 @@ it('keeps unfinished overview tasks ahead of newer history before the page limit
   await repository.list(W, undefined, true);
   expect(query).toHaveBeenCalledWith(
     expect.stringMatching(
-      /WHERE workspace_id=\$1 ORDER BY CASE.*'running' THEN 0.*'paused' THEN 2.*LIMIT 100/u,
+      /AS MATERIALIZED.*document_publication_pointer.*'succeeded'.*a.created_at<d.at.*ORDER BY CASE.*'running' THEN 0.*'paused' THEN 2.*LIMIT 100/su,
     ),
     [W],
   );

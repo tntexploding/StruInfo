@@ -9,7 +9,165 @@ import {
   orderedSectionFragments,
   providerSections,
 } from './ai_split_proposal_service.js';
-import {prepareAiSplitInformationEntries} from '../entries/information_entry.js';
+import {
+  prepareAiSplitInformationEntries,
+  prepareManualSplitInformationEntries,
+} from '../entries/information_entry.js';
+import {informationEntryEmbeddingChunks} from '../entries/information_entry_search_index.js';
+import {splitBoundaryIssue} from '../entries/source_split_recipe.js';
+
+it('makes each illustration, review and trailing link an indivisible packet', () => {
+  const review = (n: number) =>
+    '![cover](https://example.invalid/i)\n' +
+    String(n) +
+    '. Book ' +
+    String(n) +
+    '\n\nA complete review with multiple details about this particular book and its story.\n\n[Review](https://example.invalid/' +
+    String(n) +
+    ')';
+  const text = [
+    '# Reading 😀',
+    '## Fiction',
+    review(1),
+    '---',
+    review(2),
+    '## History',
+    review(3),
+  ].join('\n\n');
+  const structureId = '44444444-4444-4444-8444-444444444444';
+  const whole = {
+    structureId,
+    fragmentId: '55555555-5555-4555-8555-555555555555',
+    nodeKind: 'document',
+    selectedText: text,
+    codePointRange: {start: 0, end: Array.from(text).length},
+  };
+  const snapshot = {
+    workspaceId: '11111111-1111-4111-8111-111111111111',
+    resourceId: '22222222-2222-4222-8222-222222222222',
+    snapshotId: '33333333-3333-4333-8333-333333333333',
+    structures: [
+      {
+        structureId,
+        normalizedText: text,
+        fragments: [
+          whole,
+          {
+            ...whole,
+            nodeKind: 'section',
+            fragmentId: '99999999-9999-4999-8999-999999999999',
+          },
+        ],
+      },
+    ],
+  };
+  const picked = orderedSectionFragments(snapshot);
+  expect(picked).toEqual([whole]);
+  const pieces = splitInputPackets(picked, snapshot).flat();
+  expect(pieces).toHaveLength(3);
+  pieces.forEach((p, i) => {
+    expect(p.selectedText).toContain(review(i + 1));
+    expect(
+      Array.from(text)
+        .slice(p.codePointRange.start, p.codePointRange.end)
+        .join(''),
+    ).toBe(p.selectedText);
+  });
+  const bodies = pieces.map((p) => p.selectedText);
+  expect(bodies).toEqual([review(1), review(2), review(3)]);
+  expect(splitBoundaryIssue(text, bodies)).toBe(false);
+  expect(
+    splitBoundaryIssue(text, [bodies.slice(0, 2).join(''), ...bodies.slice(2)]),
+  ).toBe(true);
+  const wrong = text.indexOf('[Review]');
+  expect(
+    splitBoundaryIssue(text, [text.slice(0, wrong), text.slice(wrong)]),
+  ).toBe(true);
+
+  const footer = [
+    '---',
+    "See our previous years' roundups.",
+    '- 2025: [Last year](https://example.invalid/2025)',
+    '- 2024: [Earlier](https://example.invalid/2024)',
+    '# Author biography',
+    'Author background and past appearances.',
+  ].join('\n\n');
+  const withTail = (tail: string) => {
+    const source = text + '\n\n' + tail;
+    const document = {
+      ...whole,
+      selectedText: source,
+      codePointRange: {start: 0, end: Array.from(source).length},
+    };
+    const raw = {
+      ...snapshot,
+      structures: [
+        {structureId, normalizedText: source, fragments: [document]},
+      ],
+    };
+    const packets = splitInputPackets([document], raw).flat();
+    return {source, raw, packets};
+  };
+  const {source, raw, packets} = withTail(footer);
+  expect(packets).toEqual(pieces);
+  const groups = packets.map((p, i) => ({
+    titlePath: 'Book ' + String(i + 1),
+    fragmentIds: [p.fragmentId],
+    fragmentRanges: [
+      {
+        startCodePoint: p.codePointRange.start,
+        endCodePoint: p.codePointRange.end,
+      },
+    ],
+  }));
+  const rows = prepareAiSplitInformationEntries(raw, groups);
+  expect(rows?.map((r) => r.value.body)).toEqual(bodies);
+  expect(splitBoundaryIssue(source, bodies)).toBe(false);
+  expect(
+    splitBoundaryIssue(source, [...bodies.slice(0, 2), review(3).slice(0, -1)]),
+  ).toBe(true);
+  const last = rows?.at(-1);
+  if (!last) throw new Error('Missing review');
+  const chunks = informationEntryEmbeddingChunks({
+    ...last,
+    revision: 1,
+    sourceKey: 'books',
+    capturedAt: '2026-01-01T00:00:00Z',
+  });
+  expect(chunks.map((c) => c.input).join('')).not.toContain('roundups');
+  expect(raw.structures[0]?.normalizedText).toBe(source);
+  expect(
+    prepareManualSplitInformationEntries(
+      raw,
+      groups.map((g) => ({
+        titlePath: g.titlePath,
+        fragments: g.fragmentRanges.map((r) => ({
+          ...r,
+          fragmentId: whole.fragmentId,
+        })),
+      })),
+    ),
+  ).toBeUndefined();
+  const shifted = structuredClone(groups);
+  const middle = shifted[1]?.fragmentRanges[0];
+  if (!middle) throw new Error('Missing second work');
+  middle.startCodePoint++;
+  expect(prepareAiSplitInformationEntries(raw, shifted)).toBeUndefined();
+  for (const delta of [-1, 1]) {
+    const changed = structuredClone(groups);
+    const range = changed.at(-1)?.fragmentRanges[0];
+    if (!range) throw new Error('Missing range');
+    range.endCodePoint += delta;
+    expect(prepareAiSplitInformationEntries(raw, changed)).toBeUndefined();
+  }
+  const continued = withTail(
+    'The final argument depends on the second edition.\n\n' + footer,
+  );
+  expect(continued.packets.at(-1)?.selectedText).toContain('second edition');
+  expect(
+    prepareAiSplitInformationEntries(continued.raw, groups),
+  ).toBeUndefined();
+});
 
 it('offers exact cuts between linked reports inside a paragraph without splitting URL punctuation or tables', () => {
   const first =
@@ -251,6 +409,58 @@ it.each(['Synthetic tool', ''])(
     expect(packets.flat()).toEqual(fragments);
   },
 );
+
+it('keeps chart ticks and decimal rows under their page while retaining numbered titles', () => {
+  const texts = [
+    '## Page 1',
+    ...Array<string>(130).fill('\n\n2.5'),
+    '## Page 2',
+    '0.0 0.0 2.5 3.0',
+    '1.2 Outlook',
+    '3.0%\n\nSource',
+    '2. Results',
+  ];
+  const fragments = texts.map((selectedText, i) => ({
+    fragmentId: String(i),
+    structureId: 's',
+    nodeKind: selectedText.startsWith('#') ? 'heading' : 'paragraph',
+    codePointRange: {start: i * 100, end: i * 100 + selectedText.length},
+    selectedText,
+  }));
+  const packets = splitReadingPackets(fragments);
+  expect(packets.map((p) => p[0]?.selectedText)).toEqual([
+    '## Page 1',
+    '## Page 2',
+    '1.2 Outlook',
+    '2. Results',
+  ]);
+  expect(packets.flat()).toEqual(fragments);
+});
+
+it('keeps a column cut after a divider when compacting over 128 leaves', () => {
+  const texts = [
+    '# Issue',
+    ...Array<string>(130).fill('A sentence in the previous column.'),
+    '\n\n---\n\n# Next column',
+    'An independent report.',
+    '\n\n* * *\n\n## Follow-up',
+    'Additional details.',
+  ];
+  const fragments = texts.map((selectedText, i) => ({
+    fragmentId: String(i),
+    structureId: 's',
+    nodeKind: selectedText.includes('#') ? 'heading' : 'paragraph',
+    codePointRange: {start: i * 100, end: i * 100 + selectedText.length},
+    selectedText,
+  }));
+  const packets = splitReadingPackets(fragments);
+  expect(packets.map((p) => p[0]?.selectedText)).toEqual([
+    texts[0],
+    texts[131],
+    texts[133],
+  ]);
+  expect(packets.flat()).toEqual(fragments);
+});
 
 it('keeps unnumbered linked company starts available in a large monthly collection', () => {
   const texts = ['# Synthetic monthly roundup', '## Instruments'];

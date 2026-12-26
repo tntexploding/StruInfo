@@ -83,6 +83,7 @@ export interface AiTagProposalServicePort {
   start(
     entryId: string,
     requestKey: string,
+    retryDetail?: string,
   ): Promise<Readonly<AiTagProposalStartResult>>;
   accept(
     entryId: string,
@@ -234,6 +235,7 @@ export class AiTagProposalService implements AiTagProposalServicePort {
   public async start(
     entryId: string,
     requestKey: string,
+    retryDetail?: string,
   ): Promise<Readonly<AiTagProposalStartResult>> {
     const entry = await this.#loadEntry(entryId);
     if (entry.value.isPrivate) {
@@ -286,7 +288,10 @@ export class AiTagProposalService implements AiTagProposalServicePort {
     }
 
     try {
-      const generated = await this.#dependencies.provider.proposeTags(entry);
+      const generated = await this.#dependencies.provider.proposeTags(
+        entry,
+        retryDetail,
+      );
       const payload = toStoredPayload(
         entry,
         this.#dependencies.provider,

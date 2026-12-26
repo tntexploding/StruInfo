@@ -2,6 +2,21 @@ import {describe, expect, it, vi} from 'vitest';
 import {ResponsesDocumentIntelligenceProvider} from './responses_document_intelligence_provider.js';
 import {intakePolicySchema} from '../../application/document_intake_contract.js';
 import {documentProcessingInstructions} from '../../modules/processing/document_processing_standard.js';
+import {
+  intakeSentenceSource,
+  intakeSections,
+} from '../../application/intake_sections.js';
+
+type Sentences = [number, string][];
+function originalText(input: string) {
+  const {sentences, sectionHeadings} = JSON.parse(input) as {
+    sentences?: Sentences;
+    sectionHeadings?: {sentences: Sentences}[];
+  };
+  const rows = sentences ?? sectionHeadings?.flatMap((s) => s.sentences);
+  if (!rows) throw new Error('missing numbered text');
+  return rows.map(([, text]) => text).join('');
+}
 const config = {
   providerKey: 'deepseek-responses-v1' as const,
   model: 'synthetic-model',
@@ -9,14 +24,67 @@ const config = {
   maxOutputTokens: 800 as const,
   timeoutMs: 60000 as const,
 };
+it('sizes receipt output by section count and expands a truncated review within bounds', async () => {
+  const limits: number[] = [];
+  const provider = new ResponsesDocumentIntelligenceProvider(
+    config,
+    (_url, options) => {
+      if (typeof options?.body !== 'string') throw new Error('Expected JSON');
+      const request = JSON.parse(options.body) as {max_output_tokens: number};
+      limits.push(request.max_output_tokens);
+      return Promise.resolve(Response.json({status: 'incomplete', output: []}));
+    },
+  );
+  const review = async (count: number, truncatedAttempts = 0) => {
+    const text =
+      '# Title\n\nIntroduction.\n\n' +
+      Array.from(
+        {length: count},
+        (_, i) => '## Part ' + String(i) + '\n\nA paragraph.\n\n',
+      ).join('');
+    await expect(
+      provider.reviewIntake({
+        text,
+        truncatedAttempts,
+        preparation: 'received',
+        policy: intakePolicySchema.parse({fetchFullText: false}),
+      }),
+    ).rejects.toMatchObject({code: 'ai_provider_incomplete_response'});
+  };
+  await review(0);
+  await review(0, 1);
+  await review(13);
+  await review(13, 1);
+  await review(13, 2);
+  await review(31, 2);
+  expect(limits).toEqual([800, 1600, 1632, 3264, 6528, 8192]);
+});
 const observed = (value: Record<string, unknown>) => {
-  const {decision, ...fields} = value;
+  const {decision, completeness, ...fields} = value;
   return {
-    ...fields,
+    capture:
+      completeness === 'complete'
+        ? 'intact'
+        : completeness === 'summary'
+          ? 'missing'
+          : 'uncertain',
+    sentenceId: 0,
+    fact: '',
+    structure: 'article',
+    sections: [],
+    substance: [
+      'event_notice',
+      'promotion',
+      'recruitment',
+      'update_notice',
+    ].includes(String(fields.contentKind))
+      ? 'none'
+      : 'explanation',
     purposeUncertain: decision === 'hold',
     topicUncertain: false,
     preferredTopicIndices: [],
     excludedTopicIndices: [],
+    ...fields,
   };
 };
 const response = (value: unknown) =>
@@ -34,7 +102,7 @@ const response = (value: unknown) =>
 describe.each(['openai-responses-v1', 'deepseek-responses-v1'] as const)(
   '%s shared processing instructions',
   (providerKey) => {
-    it('points review to the body of a mixed issue and retains blocked decisions', async () => {
+    it('reviews only the top-level columns and retains nested text and blocked decisions', async () => {
       const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
         response(
           observed({
@@ -51,55 +119,43 @@ describe.each(['openai-responses-v1', 'deepseek-responses-v1'] as const)(
       );
       const column =
         '## Topic A\n- [Measurement](https://example.invalid/a) reached 32.\n## Topic B\n- [Trial](https://example.invalid/b) lasted two days.';
+      const text =
+        '# Invite\nRegister now.\n# Science\n' +
+        column +
+        '\n# Tools\n' +
+        column;
       const result = await provider.reviewIntake({
-        text:
-          '# Invite\nRegister now.\n# Science\n' +
-          column +
-          '\n# Tools\n' +
-          column,
+        text,
         preparation: 'received',
         policy: intakePolicySchema.parse({blockedKinds: ['event_notice']}),
       });
-      expect(fetcher.mock.calls[0]?.[1]?.body).toContain('editorialSections');
+      const body = fetcher.mock.calls[0]?.[1]?.body;
+      if (typeof body !== 'string') throw new Error('missing review request');
+      const request = JSON.parse(body) as {input: string; text: unknown};
+      expect(originalText(request.input)).toBe(text);
+      const input = JSON.parse(request.input) as Record<string, unknown>;
+      expect(input.contentMode).toBe('article');
+      expect(input).not.toHaveProperty('editorialSections');
+      expect(input.sectionHeadings).toMatchObject([
+        {index: 0, title: 'Invite'},
+        {index: 1, title: 'Science'},
+        {index: 2, title: 'Tools'},
+      ]);
+      expect(request.text).toMatchObject({
+        format: {
+          name: 'document_intake_v22',
+          schema: {
+            properties: {
+              sections: {
+                maxItems: 3,
+                items: {properties: {index: {maximum: 2}}},
+              },
+            },
+          },
+        },
+      });
       expect(result.decision).toBe('hold');
       expect(result.reason).toContain('独立栏目');
-    });
-    it('reviews concise news as complete events without long-form or tagging requirements', async () => {
-      const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
-        response(
-          observed({
-            completeness: 'complete',
-            contentKind: 'article',
-            decision: 'admit',
-            reason: '说明了产品发布的主体和事件。',
-          }),
-        ),
-      );
-      const provider = new ResponsesDocumentIntelligenceProvider(
-        {...config, providerKey},
-        fetcher,
-      );
-      const result = await provider.reviewIntake({
-        text: 'Synthetic company released its new chip today.',
-        preparation: 'received',
-        contentMode: 'news',
-        policy: intakePolicySchema.parse({}),
-      });
-      expect(result.decision).toBe('admit');
-      const serialized = fetcher.mock.calls[0]?.[1]?.body;
-      if (typeof serialized !== 'string')
-        throw new Error('Expected serialized request');
-      const body = JSON.parse(serialized) as {
-        instructions: string;
-        input: string;
-      };
-      expect(body.instructions).toContain(
-        'Review a news brief for receipt only',
-      );
-      expect(body.instructions).not.toContain(
-        documentProcessingInstructions('intake'),
-      );
-      expect(body.input).toContain('Synthetic company released');
     });
     it('uses the same intake and recall rules for single and batched inputs without mixing evidence into instructions', async () => {
       const concept = {
@@ -173,6 +229,8 @@ describe('closed document intelligence adapter', () => {
               contentKind,
               decision: 'admit',
               reason: '观察到的主要用途。',
+              sentenceId: 1,
+              fact: '校准采用三次独立读数。',
             }),
           ),
         ),
@@ -280,6 +338,8 @@ describe('closed document intelligence adapter', () => {
             contentKind: 'other',
             decision: 'admit',
             reason: 'A complete synthetic mixed collection.',
+            sentenceId: 1,
+            fact: '文章是合成实验合集。',
           }),
         ),
       ),
@@ -308,6 +368,8 @@ describe('closed document intelligence adapter', () => {
       contentKind: 'article',
       decision: 'admit',
       reason: 'Synthetic mechanism.',
+      sentenceId: 1,
+      fact: '文章介绍合成机制。',
     });
     const fetcher = vi
       .fn<typeof fetch>()
@@ -481,7 +543,14 @@ it.each([
   async ({blockedKinds, expected, ...assessment}) => {
     const fetcher = vi.fn<typeof fetch>(() =>
       Promise.resolve(
-        response(observed({...assessment, reason: '合成汇编审核结果'})),
+        response(
+          observed({
+            ...assessment,
+            reason: '合成汇编审核结果',
+            sentenceId: 1,
+            fact: '实验室完成了三轮校准。',
+          }),
+        ),
       ),
     );
     const provider = new ResponsesDocumentIntelligenceProvider(config, fetcher);
@@ -498,14 +567,14 @@ it.each([
       input: string;
       text: {format: {name: string}};
     };
+    expect(originalText(request.input)).toBe(input.text);
     expect(JSON.parse(request.input)).toMatchObject({
-      text: input.text,
       preparation: input.preparation,
       preferredTopics: input.policy.preferredTopics,
       excludedTopics: input.policy.excludedTopics,
     });
     expect(JSON.parse(request.input)).not.toHaveProperty('policy');
-    expect(request.text.format.name).toBe('document_intake_v15');
+    expect(request.text.format.name).toBe('document_intake_v22');
     expect(request.instructions).toContain('news roundup');
     expect(request.instructions).toContain('feed teaser');
   },
@@ -519,6 +588,8 @@ it('keeps source claims separate from purpose instructions and preserves the own
           completeness: 'complete',
           contentKind: 'reference',
           decision: 'admit',
+          sentenceId: 1,
+          fact: '只读令牌无法修改计数。',
           reason:
             '合成权限说明给出了配置行为和限制；附带试用链接不改变主体用途。',
         }),
@@ -540,8 +611,8 @@ it('keeps source claims separate from purpose instructions and preserves the own
   const body = fetcher.mock.calls[0]?.[1]?.body;
   if (typeof body !== 'string') throw new Error('missing request body');
   const request = JSON.parse(body) as {instructions: string; input: string};
+  expect(originalText(request.input)).toBe(input.text);
   expect(JSON.parse(request.input)).toMatchObject({
-    text: input.text,
     preparation: input.preparation,
     preferredTopics: input.policy.preferredTopics,
     excludedTopics: input.policy.excludedTopics,
@@ -721,9 +792,14 @@ it('generates eight independent recall plans in one bounded call and rejects dup
 it('reviews a complete long document without dropping the bibliography', async () => {
   const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
     response({
-      completeness: 'complete',
+      capture: 'intact',
+      sentenceId: 1,
+      fact: '有完整的章节。',
       contentKind: 'reference',
       reason: 'Synthetic complete reference article.',
+      substance: 'reference',
+      structure: 'article',
+      sections: [],
       purposeUncertain: false,
       topicUncertain: false,
       preferredTopicIndices: [],
@@ -745,14 +821,552 @@ it('reviews a complete long document without dropping the bibliography', async (
   const body = fetcher.mock.calls[0]?.[1]?.body;
   if (typeof body !== 'string') throw new Error('missing body');
   const envelope = JSON.parse(body) as {input: string};
-  const sent = JSON.parse(envelope.input) as {text: string};
-  expect(sent.text).toBe(input.text);
+  expect(originalText(envelope.input)).toBe(input.text);
   await expect(
     provider.reviewIntake({...input, text: 'x'.repeat(360_001)}),
   ).rejects.toMatchObject({code: 'ai_intake_input_too_large'});
   expect(fetcher).toHaveBeenCalledTimes(1);
 });
 
+describe('one focused intake correction', () => {
+  const text =
+    '# Notes\n\n## Lens\n\nA gear reduces focus travel.\n\n## Case\n\nThe cover keeps dust out.';
+  const parts = [
+    {index: 0, kind: 'framing', sentenceId: 0, fact: ''},
+    {
+      index: 1,
+      kind: 'article',
+      sentenceId: 1,
+      fact: '齿轮缩短调焦行程。',
+    },
+    {index: 2, kind: 'article', sentenceId: 2, fact: '外壳防尘。'},
+  ];
+  const input = {
+    text,
+    preparation: 'received' as const,
+    policy: intakePolicySchema.parse({
+      blockedKinds: ['promotion', 'event_notice', 'update_notice'],
+    }),
+    recheck: <T>(send: () => Promise<T>) => send(),
+  };
+  function scenario(first: Record<string, unknown>, second?: unknown) {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      response(
+        observed({
+          completeness: 'complete',
+          contentKind: 'article',
+          reason: '合成文章说明了镜头和外壳的设计。',
+          ...first,
+        }),
+      ),
+    );
+    if (second) fetcher.mockResolvedValueOnce(response(second));
+    const provider = new ResponsesDocumentIntelligenceProvider(config, fetcher);
+    return {fetcher, provider};
+  }
+  it.each(['Abstract Excerpt:\n\n', 'Summary: ', 'Excerpt\n\n', ''])(
+    'keeps the whole brief but numbers only the abstract as evidence (%s)',
+    async (label) => {
+      const text =
+        '# Lens report\n\nResearchers published a paper.\n\n' +
+        label +
+        '“A gear reduces focus travel.”\n\nFind the [technical paper here](https://example.invalid/paper).\n\nJournal citation.';
+      const {provider, fetcher} = scenario({
+        contentKind: 'research',
+        sentenceId: 1,
+        fact: '齿轮缩短调焦行程。',
+      });
+      expect((await provider.reviewIntake({...input, text})).decision).toBe(
+        'admit',
+      );
+      const raw = fetcher.mock.calls[0]?.[1]?.body;
+      if (typeof raw !== 'string') throw new Error('missing review request');
+      const request = JSON.parse(raw) as {input: string};
+      const {researchBrief, sentences} = JSON.parse(request.input) as {
+        researchBrief: boolean;
+        sentences: Sentences;
+      };
+      expect(researchBrief).toBe(true);
+      expect(originalText(request.input)).toBe(text);
+      expect(sentences.filter(([id]) => id)).toEqual([
+        [1, '“A gear reduces focus travel.”\n\n'],
+      ]);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    },
+  );
+  it.each([
+    ['intact', ''],
+    ['restricted', 'A gear reduces focus travel.'],
+    ['cut_off', 'A gear reduces focus travel but'],
+  ])(
+    'holds a brief without usable complete evidence (%s)',
+    async (capture, prose) => {
+      const text =
+        '# Lens report\n\nAbstract Summary: ' +
+        prose +
+        '\n\n[Read the paper](https://example.invalid/paper)';
+      const {provider} = scenario({
+        contentKind: 'research',
+        capture,
+        sentenceId: 1,
+        fact: '齿轮缩短调焦行程。',
+      });
+      const result = await provider.reviewIntake({
+        text,
+        preparation: input.preparation,
+        policy: input.policy,
+      });
+      expect(result.decision).toBe('hold');
+    },
+  );
+  it('uses normal splitting for verified editorial sections and forbids invented sections on plain text', async () => {
+    const {provider, fetcher} = scenario({sections: parts});
+    const result = await provider.reviewIntake(input);
+    expect(result.decision).toBe('admit');
+    expect(result.sectionKinds).toBeUndefined();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    const plain = scenario({
+      sentenceId: 1,
+      fact: '技术报告。',
+    });
+    await plain.provider.reviewIntake({
+      ...input,
+      text: 'A single technical report.',
+    });
+    const body = plain.fetcher.mock.calls[0]?.[1]?.body;
+    if (typeof body !== 'string') throw new Error('missing review request');
+    const request = JSON.parse(body) as {
+      text: {format: {schema: {properties: {sections: {maxItems: number}}}}};
+    };
+    expect(request.text.format.schema.properties.sections.maxItems).toBe(0);
+  });
+  it('repairs only a missing section and leaves the blocked notice out', async () => {
+    const {provider, fetcher} = scenario(
+      {
+        sections: [
+          parts[0],
+          {index: 2, kind: 'promotion', sentenceId: 0, fact: ''},
+        ],
+      },
+      {sections: [parts[1]]},
+    );
+    const result = await provider.reviewIntake(input);
+    expect(result.sectionKinds).toEqual(['framing', 'article', 'promotion']);
+    expect(result.decision).toBe('admit');
+    expect(result.reason).toContain('第 2 栏缺少分类');
+    const body = fetcher.mock.calls[1]?.[1]?.body;
+    if (typeof body !== 'string') throw new Error('missing correction request');
+    const req = JSON.parse(body) as {
+      input: string;
+    };
+    expect(JSON.parse(req.input)).toEqual({
+      sections: [
+        {
+          index: 1,
+          title: 'Lens',
+          sentences: [
+            [0, '## Lens\n\n'],
+            [1, 'A gear reduces focus travel.\n\n'],
+          ],
+        },
+      ],
+    });
+  });
+  it('holds surplus subheading rows without dropping them or retrying the full review', async () => {
+    const {provider, fetcher} = scenario({
+      sections: [...parts, {...parts[2], index: 3}],
+    });
+    const result = await provider.reviewIntake(input);
+    expect(result.decision).toBe('hold');
+    expect(result.reason).toContain('应有 3 栏，收到 4 栏');
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+  it('checks the missing index directly and rejects an unrelated replacement', async () => {
+    const first = {sections: [parts[0], {...parts[1], index: 9}, parts[2]]};
+    const ok = scenario(first, {sections: [parts[1]]});
+    const review = await ok.provider.reviewIntake(input);
+    expect(review.decision).toBe('admit');
+    expect(review.reason).toContain('第 10 栏编号超出原文范围');
+    const bad = scenario(first, {sections: [parts[2]]});
+    const failed = await bad.provider.reviewIntake(input);
+    expect(failed.decision).toBe('hold');
+    expect(failed.reason).toContain(
+      '复核返回的栏目编号不符，应为第 2 栏，收到第 3 栏',
+    );
+  });
+  const mediaText =
+    '# Episode\nPlay video\nWhy use a shield? The shield cuts interference by 40%.\nIn the episode\n- 00:00 Overview\n- 01:00 Results';
+  const mediaEvidence = {
+    sentenceId: 1,
+    fact: '屏蔽罩将干扰降低了 40%。',
+  };
+  it('distinguishes the captured page from the independent written account', async () => {
+    const {provider, fetcher} = scenario(mediaEvidence);
+    expect(
+      await provider.reviewIntake({...input, text: mediaText}),
+    ).toMatchObject({decision: 'admit', completeness: 'complete'});
+    const body = fetcher.mock.calls[0]?.[1]?.body;
+    if (typeof body !== 'string') throw new Error('no request');
+    const req = JSON.parse(body) as {input: string};
+    expect(originalText(req.input)).toBe(mediaText);
+    expect(JSON.parse(req.input)).toMatchObject({
+      mediaPage: {agendaHeading: 'In the episode'},
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+  it('detects the media player after a long introduction without truncating it', async () => {
+    const {provider, fetcher} = scenario({...mediaEvidence, sentenceId: 201});
+    const body =
+      '# Lab notes\n' +
+      'A lab record. '.repeat(200) +
+      '\n' +
+      'The shield cuts interference by 40%.\n![Preview]Play video\nWe covered:\n- First example';
+    await provider.reviewIntake({...input, text: body});
+    const req = fetcher.mock.calls[0]?.[1]?.body;
+    if (typeof req !== 'string') throw new Error('no request');
+    const sent = JSON.parse(req) as {input: string};
+    expect(originalText(sent.input)).toBe(body);
+    expect(JSON.parse(sent.input)).toMatchObject({
+      mediaPage: {agendaHeading: 'We covered'},
+    });
+  });
+  it.each(['cut_off', 'restricted', 'missing', 'uncertain'])(
+    'holds incomplete writing even with valid evidence: %s',
+    async (capture) => {
+      const {provider, fetcher} = scenario({...mediaEvidence, capture});
+      expect(
+        (await provider.reviewIntake({...input, text: mediaText})).decision,
+      ).toBe('hold');
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    },
+  );
+  it('holds an intact agenda without a second model call', async () => {
+    const {provider, fetcher} = scenario({substance: 'outline'});
+    expect(
+      await provider.reviewIntake({
+        ...input,
+        text: '# Radio\nPlay video\nIn this episode\n- 00:10 Example',
+      }),
+    ).toMatchObject({decision: 'hold', completeness: 'complete'});
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+  it('keeps questions, titles, navigation, time codes and ads as unselectable context', async () => {
+    const body =
+      '# Example\nWhy use a shield? The shield cuts interference by 40%.\nSubscribe now\nRead more\n[Jump to results](https://example.invalid)\n- 00:10 Demo\n## Detail\n“怎么测量？”\n立即订阅';
+    const source = intakeSentenceSource(body, intakeSections(body));
+    expect(source.evidence).toEqual([
+      {section: 0, quote: 'The shield cuts interference by 40%.'},
+    ]);
+    expect(originalText(JSON.stringify(source.input))).toBe(body);
+    const {provider} = scenario({...mediaEvidence, sentenceId: 0});
+    expect(
+      (
+        await provider.reviewIntake({
+          ...input,
+          text: body,
+          recheck: () => Promise.resolve(undefined),
+        })
+      ).decision,
+    ).toBe('hold');
+  });
+  it('corrects only the question in a mixed article, and checks the answer', async () => {
+    const {provider, fetcher} = scenario(
+      {
+        sections: [
+          parts[0],
+          {...parts[1], sentenceId: 0},
+          {index: 2, kind: 'promotion', sentenceId: 0, fact: ''},
+        ],
+      },
+      {sections: [parts[1]]},
+    );
+    const review = await provider.reviewIntake({
+      ...input,
+      text: text.replace('A gear', 'What moves the lens? A gear'),
+    });
+    expect(review).toMatchObject({
+      decision: 'admit',
+      sectionKinds: ['framing', 'article', 'promotion'],
+    });
+    expect(review.reason).toContain('第 2 栏缺少可引用的正文原句');
+    const request = fetcher.mock.calls[1]?.[1]?.body;
+    if (typeof request !== 'string') throw new Error('missing review');
+    const sent = JSON.parse(request) as {input: string};
+    expect(sent.input).not.toContain('The cover keeps dust out');
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+  it('requires a fact and keeps the original kind during a quote repair', async () => {
+    const {provider, fetcher} = scenario(
+      {...mediaEvidence, fact: ''},
+      {
+        ...mediaEvidence,
+        contentKind: 'research',
+        substance: 'report',
+        reason: '测量数据',
+      },
+    );
+    const result = await provider.reviewIntake({...input, text: mediaText});
+    expect(result.decision).toBe('hold');
+    expect(result.reason).toContain('缺少引文支持的事实');
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+  it('does not spend a correction on a media outline or a cut-off text', async () => {
+    const {provider, fetcher} = scenario({
+      completeness: 'summary',
+      substance: 'outline',
+    });
+    expect(
+      await provider.reviewIntake({
+        ...input,
+        text: '# Interview\nPlay video\nIn this episode\n- Chapters',
+      }),
+    ).toMatchObject({decision: 'hold', completeness: 'summary'});
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+  it('preserves a cross-section evidence failure after one repair', async () => {
+    const foreign = {...parts[1], sentenceId: 2};
+    const {provider, fetcher} = scenario(
+      {sections: [parts[0], foreign, parts[2]]},
+      {sections: [foreign]},
+    );
+    const result = await provider.reviewIntake(input);
+    expect(result.decision).toBe('hold');
+    expect(result.reason).toContain(
+      '第 2 栏引文与本栏正文不符，第 2 句属于第 3 栏',
+    );
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+  it('preserves speech after a time code while excluding the chapter list', () => {
+    const body =
+      '# Recording\n## Chapters\n• 0:00 Intro\n• 1:02:30 Results\n## Transcript\n1:02:30 What changed? The delay fell to 12 ms.\n1:04:00 测试时用了两个传感器。';
+    const source = intakeSentenceSource(body, intakeSections(body));
+    expect(source.evidence).toEqual([
+      {section: 2, quote: 'The delay fell to 12 ms.'},
+      {section: 2, quote: '测试时用了两个传感器。'},
+    ]);
+    expect(originalText(JSON.stringify(source.input))).toBe(body);
+  });
+
+  it('takes the exact sentence from the source with no quote cap or copying', async () => {
+    const quote =
+      '“The [sensor](https://example.invalid/measure?x=10&y=20) logged ' +
+      'synthetic signals '.repeat(8) +
+      'with a 1.2 ms delay.”';
+    const body = '# Synthetic\n\n' + quote + ' A second sentence follows.';
+    const {provider, fetcher} = scenario({
+      sentenceId: 1,
+      fact: '传感器记录的延迟为 1.2 ms。',
+    });
+    expect((await provider.reviewIntake({...input, text: body})).decision).toBe(
+      'admit',
+    );
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(
+      intakeSentenceSource(body, intakeSections(body)).evidence[0]?.quote,
+    ).toBe(quote);
+    const sent = fetcher.mock.calls[0]?.[1]?.body;
+    if (typeof sent !== 'string') throw new Error('no request');
+    const request = JSON.parse(sent) as {
+      input: string;
+      text: {format: {schema: unknown}};
+    };
+    expect(originalText(request.input)).toBe(body);
+    expect(JSON.stringify(request.text.format.schema)).not.toContain('"quote"');
+  });
+  it('retains the original ID on a one-section repair, even for identical sentences', async () => {
+    const duplicate = text.replace(
+      'The cover keeps dust out.',
+      'A gear reduces focus travel.',
+    );
+    const {provider, fetcher} = scenario(
+      {sections: [parts[0], parts[1], {...parts[2], sentenceId: 1}]},
+      {sections: [{...parts[1], index: 2, sentenceId: 2}]},
+    );
+    const review = await provider.reviewIntake({...input, text: duplicate});
+    expect(review.decision).toBe('admit');
+    expect(review.reason).toContain('第 3 栏引文与本栏正文不符');
+    const req = fetcher.mock.calls[1]?.[1]?.body;
+    if (typeof req !== 'string') throw new Error('no correction');
+    const {input: wire} = JSON.parse(req) as {input: string};
+    expect(JSON.parse(wire)).toEqual({
+      sections: [
+        {
+          index: 2,
+          title: 'Case',
+          sentences: [
+            [0, '## Case\n\n'],
+            [2, 'A gear reduces focus travel.'],
+          ],
+        },
+      ],
+    });
+  });
+  it.each([
+    [1, 'admit'],
+    [0, 'hold'],
+    [999, 'hold'],
+  ] as const)(
+    'requires a valid source sentence for a change in purpose: %s',
+    async (sentenceId, decision) => {
+      const {provider, fetcher} = scenario(
+        {contentKind: 'update_notice', substance: 'explanation'},
+        {
+          contentKind: 'article',
+          substance: 'explanation',
+          sentenceId,
+          fact: '齿轮缩短调焦行程。',
+          reason: '解释了调焦原理。',
+        },
+      );
+      expect((await provider.reviewIntake(input)).decision).toBe(decision);
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    },
+  );
+  it('uses the same policy decision criteria on review and correction and requires a body sentence', async () => {
+    const text =
+      '# Capital rules\n\nThe board raised the minimum capital ratio for covered lenders to 8% from July.';
+    const decision = {
+      contentKind: 'article',
+      substance: 'report',
+      sentenceId: 1,
+      fact: '适用机构的最低资本比率从七月起提高到 8%。',
+      reason: '正文给出门槛、适用范围和实施日期。',
+    };
+    const first = {contentKind: 'update_notice', substance: 'report'};
+    const {provider, fetcher} = scenario(first, decision);
+    expect(await provider.reviewIntake({...input, text})).toMatchObject({
+      contentKind: 'article',
+      decision: 'admit',
+    });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    for (const [, options] of fetcher.mock.calls) {
+      if (typeof options?.body !== 'string') throw new Error('missing request');
+      const body = JSON.parse(options.body) as {instructions: string};
+      expect(body.instructions).toContain('a decision and its scope');
+      expect(body.instructions).toContain('a comment deadline alone');
+    }
+    const invalid = scenario(first, {...decision, sentenceId: 2});
+    expect(
+      (await invalid.provider.reviewIntake({...input, text})).decision,
+    ).toBe('hold');
+  });
+  it('holds a confirmed publication notice without claiming its missing linked minutes were quoted', async () => {
+    const {provider} = scenario(
+      {contentKind: 'update_notice', substance: 'report'},
+      {
+        contentKind: 'update_notice',
+        substance: 'none',
+        sentenceId: 0,
+        fact: '',
+        reason: '正文仅提供纪要链接。',
+      },
+    );
+    const result = await provider.reviewIntake({
+      ...input,
+      text: 'The board published its [minutes](https://example.invalid/m).',
+    });
+    expect(result.decision).toBe('hold');
+    expect(result.reason).toContain('命中禁收类型 update_notice');
+    expect(result.reason).toContain('正文仅提供纪要链接');
+    expect(result.reason).not.toMatch(/原句|依据冲突/u);
+  });
+  it('holds a conflict without spare attempts and skips review on an excluded topic', async () => {
+    const conflict = {contentKind: 'update_notice', substance: 'explanation'};
+    const a = scenario(conflict);
+    const result = await a.provider.reviewIntake({
+      ...input,
+      recheck: () => Promise.resolve(undefined),
+    });
+    expect(result.decision).toBe('hold');
+    expect(result.reason).toContain('分类与正文依据冲突');
+    const b = scenario({...conflict, excludedTopicIndices: [0]});
+    expect(
+      (
+        await b.provider.reviewIntake({
+          ...input,
+          policy: {...input.policy, excludedTopics: ['合成']},
+        })
+      ).decision,
+    ).toBe('hold');
+    expect(b.fetcher).toHaveBeenCalledTimes(1);
+  });
+});
+
+it.each(['collection', 'article'])(
+  'separates technical evidence from event logistics in a %s and holds mismatched or missing evidence',
+  async (structure) => {
+    const explanation =
+      'The device stores a separate checksum for every downloaded file.';
+    const sections = [
+      {index: 0, kind: 'framing', sentenceId: 0, fact: ''},
+      {
+        index: 1,
+        kind: 'article',
+        sentenceId: 1,
+        fact: '每个文件有独立的校验值。',
+      },
+      {index: 2, kind: 'event_notice', sentenceId: 0, fact: ''},
+    ];
+    const answer = (parts: typeof sections) =>
+      response(
+        observed({
+          completeness: 'complete',
+          contentKind: structure === 'collection' ? 'article' : 'event_notice',
+          structure,
+          sections: parts,
+          reason: '独立技术说明和活动规则。',
+        }),
+      );
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(answer(sections))
+      .mockResolvedValueOnce(
+        answer(
+          sections.map((s) => (s.index === 1 ? {...s, sentenceId: 3} : s)),
+        ),
+      )
+      .mockResolvedValueOnce(answer(sections.slice(0, 2)))
+      .mockResolvedValueOnce(answer(sections))
+      .mockResolvedValueOnce(answer(sections));
+    const provider = new ResponsesDocumentIntelligenceProvider(config, fetcher);
+    const input = {
+      text:
+        '# Update\n\n## Storage\n\n' +
+        explanation +
+        '\n\n### Example\n\nRead the value.\n\n## Contest\n\nEnter now.',
+      preparation: 'received' as const,
+      policy: intakePolicySchema.parse({blockedKinds: ['event_notice']}),
+    };
+    expect(await provider.reviewIntake(input)).toMatchObject({
+      decision: 'admit',
+      structure,
+      sectionKinds: ['framing', 'article', 'event_notice'],
+    });
+    expect(await provider.reviewIntake(input)).toMatchObject({
+      decision: 'hold',
+    });
+    expect(await provider.reviewIntake(input)).toMatchObject({
+      decision: 'hold',
+    });
+    expect(
+      await provider.reviewIntake({
+        ...input,
+        policy: intakePolicySchema.parse({
+          blockedKinds: ['event_notice', 'article'],
+        }),
+      }),
+    ).toMatchObject({decision: 'hold'});
+    expect(
+      await provider.reviewIntake({
+        ...input,
+        policy: intakePolicySchema.parse({
+          blockedKinds: ['event_notice'],
+          preferredTopics: ['合成优先主题'],
+        }),
+      }),
+    ).toMatchObject({decision: 'hold'});
+  },
+);
 describe('source description adapter', () => {
   it('grounds a content introduction in public metadata and excludes operational notes', async () => {
     const fetcher = vi.fn<typeof fetch>(() =>

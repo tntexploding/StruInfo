@@ -6,6 +6,7 @@ import {
 import type {SourceProcessingProfile} from './source_processing_profile.js';
 import {
   DEFAULT_SOURCE_RECEIVING,
+  paidPreview,
   sourceContentMatches,
   sourceSchedule,
   type Reception,
@@ -49,6 +50,7 @@ import {
 import {
   importSourceConnectorDocuments,
   SourceConnectorError,
+  type SourceConnectorImportDependencies,
   type SourceConnectorCapability,
   type SourceConnectorRegistry,
   type SourceConnectorReadResult,
@@ -150,6 +152,7 @@ export interface GitSourceSubscriptionReaderPort {
 }
 
 export type SourceSubscriptionReaderErrorCode =
+  | 'source_human_verification'
   | 'source_not_found'
   | 'source_too_large'
   | 'source_invalid'
@@ -235,10 +238,7 @@ export interface SourceSubscriptionServiceDependencies {
   ) => EvidenceRepositoryPort;
   readonly pendingCounts?: () => Promise<Readonly<Record<string, number>>>;
   readonly evidenceRead?: EvidenceReadRepositoryPort;
-  readonly latestHistorySnapshot?: (
-    sourceId: string,
-    uri: string,
-  ) => Promise<string | undefined>;
+  readonly latestSourceSnapshot?: SourceConnectorImportDependencies['latestSourceSnapshot'];
   readonly importEvidence?: typeof importMarkdownEvidence;
   readonly importConnectorDocuments?: typeof importSourceConnectorDocuments;
   readonly now?: () => string;
@@ -571,7 +571,15 @@ export class SourceSubscriptionService implements SourceSubscriptionServicePort 
         .digest('hex');
       if (
         previousFile?.commitSha === read.commitSha ||
-        previousFile?.sourceSha256 === sourceSha256
+        previousFile?.sourceSha256 === sourceSha256 ||
+        (!subscription.isPrivate &&
+          subscription.receiving?.contentMode === 'news' &&
+          (!hasNewsBody(read.sourceUtf8) ||
+            !sourceContentMatches(
+              connectorTitle(read.sourceUtf8),
+              read.canonicalUri,
+              subscription.receiving,
+            )))
       ) {
         await this.#recordSubscriptionState(subscription, identity, {
           checkState: {
@@ -691,7 +699,10 @@ export class SourceSubscriptionService implements SourceSubscriptionServicePort 
         expectedVersion: await this.#currentRunVersion(runId),
         status: 'failed',
         currentStage: 'import',
-        currentStep: '订阅来源检查失败',
+        currentStep:
+          code === 'source_human_verification'
+            ? '来源要求人机验证，已关闭自动检查'
+            : '订阅来源检查失败',
         completedUnits: 0,
         totalUnits: 1,
         errorCode: code,
@@ -713,6 +724,8 @@ export class SourceSubscriptionService implements SourceSubscriptionServicePort 
   ): Promise<Readonly<SourceSubscriptionRunResult>> {
     const connectors = this.#dependencies.connectors;
     const connectorId = connectorIdFor(subscription);
+    const liveNews =
+      !subscription.isPrivate && subscription.receiving?.contentMode === 'news';
     const sourceLabel = connectorSourceLabel(subscription);
     if (
       subscription.kind === 'plugin' &&
@@ -738,6 +751,7 @@ export class SourceSubscriptionService implements SourceSubscriptionServicePort 
         throw new SourceSubscriptionServiceError('source_unavailable');
       read = await connectors.read(connectorId, {
         subscriptionId: subscription.subscriptionId,
+        ...(liveNews ? {liveNews} : {}),
         configuration: connectorConfiguration(subscription),
         ...(subscription.cursor === undefined
           ? {}
@@ -745,12 +759,14 @@ export class SourceSubscriptionService implements SourceSubscriptionServicePort 
       });
     }
     if (read.status === 'changed') {
-      const documents = read.documents.filter((d) =>
-        sourceContentMatches(
-          connectorTitle(d.sourceUtf8),
-          d.canonicalUri,
-          subscription.receiving,
-        ),
+      const documents = read.documents.filter(
+        (d) =>
+          (!liveNews || (!d.accessRestriction && hasNewsBody(d.sourceUtf8))) &&
+          sourceContentMatches(
+            connectorTitle(d.sourceUtf8),
+            d.canonicalUri,
+            subscription.receiving,
+          ),
       );
       read = documents.length
         ? {...read, documents}
@@ -802,12 +818,13 @@ export class SourceSubscriptionService implements SourceSubscriptionServicePort 
     )(
       {
         blobStore: this.#dependencies.blobStore,
-        evidenceForDocument: (document) =>
+        evidenceForDocument: (document, revisionOf) =>
           this.#dependencies.evidenceForSubscription?.(
             subscription.subscriptionId,
             {
               channel: 'live',
               title: connectorTitle(document.sourceUtf8),
+              ...(revisionOf ? {revisionOf} : {}),
               strategy: subscription.receiving ?? DEFAULT_SOURCE_RECEIVING,
             },
           ) ?? this.#dependencies.evidence,
@@ -822,14 +839,15 @@ export class SourceSubscriptionService implements SourceSubscriptionServicePort 
         ...(this.#dependencies.evidenceRead
           ? {evidenceRead: this.#dependencies.evidenceRead}
           : {}),
-        ...(this.#dependencies.latestHistorySnapshot
-          ? {latestHistorySnapshot: this.#dependencies.latestHistorySnapshot}
+        ...(this.#dependencies.latestSourceSnapshot
+          ? {latestSourceSnapshot: this.#dependencies.latestSourceSnapshot}
           : {}),
       },
       {
         workspaceId: this.#dependencies.workspaceId,
         subscriptionId: subscription.subscriptionId,
         connectorId,
+        ...(liveNews ? {liveNews} : {}),
         sourceAlias: subscription.sourceAlias,
         isPrivate: subscription.isPrivate,
         capturedAt: attemptAt,
@@ -941,7 +959,12 @@ export class SourceSubscriptionService implements SourceSubscriptionServicePort 
       const subscriptions = current.subscriptions.map(
         (subscription, ordinal) =>
           ordinal === index
-            ? copySourceSubscriptionWithState(subscription, state)
+            ? copySourceSubscriptionWithState(
+                state.checkState?.errorCode === 'source_human_verification'
+                  ? {...subscription, enabled: false}
+                  : subscription,
+                state,
+              )
             : subscription,
       );
       return Object.freeze({
@@ -990,6 +1013,17 @@ export class SourceSubscriptionService implements SourceSubscriptionServicePort 
   #now(): string {
     return (this.#dependencies.now ?? defaultNow)();
   }
+}
+
+function hasNewsBody(bytes: Uint8Array): boolean {
+  // Feed projections can consist entirely of the heading and source link.
+  const body = new TextDecoder()
+    .decode(bytes)
+    .trim()
+    .replace(/^#[ \t]+[^\n]*/u, '')
+    .replace(/\[查看原始(?:条目|记录)\]\(https?:\/\/\S+\)$/u, '')
+    .trim();
+  return /[\p{L}\p{N}]/u.test(body) && !paidPreview(body);
 }
 
 export function connectorTitle(bytes: Uint8Array): string {
@@ -1363,6 +1397,8 @@ function sourceSubscriptionErrorCode(
 ): SourceSubscriptionServiceErrorCode {
   if (error instanceof SourceSubscriptionReaderError) return error.code;
   if (error instanceof SourceConnectorError) {
+    if (error.code === 'connector_human_verification')
+      return 'source_human_verification';
     if (error.code === 'connector_too_large') return 'source_too_large';
     if (error.code === 'connector_result_invalid') return 'source_invalid';
     return 'source_unavailable';

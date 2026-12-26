@@ -13,7 +13,9 @@ import {
 } from '../storage/review_preferences_store.js';
 
 export const sourceQualityOwnerSchemas = {
-  source_quality_status: z.object({}).strict(),
+  source_quality_status: z
+    .object({alertsOnly: z.boolean().optional()})
+    .strict(),
   source_quality_control: z
     .object({
       subscriptionId: z.uuid(),
@@ -44,11 +46,11 @@ export class SourceQualityService {
   ) {}
 
   async status() {
-    const [preferences, records, snapshots] = await Promise.all([
+    const [preferences, snapshots] = await Promise.all([
       this.deps.preferences.load(this.workspaceId),
-      this.deps.intake.list(),
       this.deps.snapshots(),
     ]);
+    const records = await this.deps.intake.list(snapshots);
     const catalog = preferences.sourceSubscriptions;
     const reviewed = distinctReviewedDocuments(
       records.filter(

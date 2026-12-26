@@ -2,6 +2,7 @@ import {createHash} from 'node:crypto';
 import {isIP} from 'node:net';
 import {lookup} from 'node:dns/promises';
 import {plainHtml} from './history_markup.js';
+import {checkSourceAccess} from './source_access.js';
 import {
   jsonSourceOptionsSchema,
   type JsonSourceOptions,
@@ -129,6 +130,7 @@ export class JsonApiSourceConnector implements SourceConnectorPort {
         endpoint,
         headers,
         previousCursor,
+        request.liveNews,
       );
     const projected: ProjectedRecord[] = [];
     const externalIds = new Set<string>();
@@ -176,15 +178,21 @@ export class JsonApiSourceConnector implements SourceConnectorPort {
         throw new SourceConnectorError('connector_too_large');
       }
       for (const record of records as readonly unknown[]) {
-        if (isPaid(record, configuration)) continue;
         const candidate = projectRecord(
           record,
           configuration,
           endpoint,
           page.bytes,
           page.mediaType,
+          request.liveNews,
         );
+        if (!candidate) continue;
         if (externalIds.has(candidate.document.externalId)) {
+          if (
+            request.liveNews &&
+            projected.some((r) => r.token === candidate.token)
+          )
+            continue;
           throw new SourceConnectorError('connector_result_invalid');
         }
         externalIds.add(candidate.document.externalId);
@@ -240,6 +248,7 @@ export class JsonApiSourceConnector implements SourceConnectorPort {
     endpoint: URL,
     headers: Headers,
     previous: JsonApiCursor | undefined,
+    liveNews?: boolean,
   ): Promise<Readonly<SourceConnectorReadResult>> {
     const mapping = configuration.pollingCursor;
     if (!mapping) throw new SourceConnectorError('connector_result_invalid');
@@ -273,17 +282,25 @@ export class JsonApiSourceConnector implements SourceConnectorPort {
           throw new SourceConnectorError('connector_result_invalid');
         break;
       }
-      const projected = records
-        .filter((record: unknown) => !isPaid(record, configuration))
-        .map((record: unknown) =>
-          projectRecord(
-            record,
-            configuration,
-            endpoint,
-            page.bytes,
-            page.mediaType,
-          ),
+      const projected: (ProjectedRecord | {token: string})[] = [];
+      for (const record of records as readonly unknown[]) {
+        const candidate = projectRecord(
+          record,
+          configuration,
+          endpoint,
+          page.bytes,
+          page.mediaType,
+          liveNews,
         );
+        if (candidate) projected.push(candidate);
+        else if (liveNews) {
+          // A page of previews still needs a checkpoint. A complete row
+          // with this ID will have its own content token.
+          const id = scalarText(readPath(record, configuration.externalIdPath));
+          if (id)
+            projected.push({token: digestText('skip:' + id).slice(0, 16)});
+        }
+      }
       if (attempt === 0 && !previous?.pending)
         headTokens.push(
           ...projected.slice(0, 16).map((record) => record.token),
@@ -300,7 +317,8 @@ export class JsonApiSourceConnector implements SourceConnectorPort {
           reached = true;
           break;
         }
-        if (seen.has(record.document.externalId)) continue;
+        if (!('document' in record) || seen.has(record.document.externalId))
+          continue;
         seen.add(record.document.externalId);
         documents.push(record.document);
       }
@@ -368,6 +386,7 @@ export class JsonApiSourceConnector implements SourceConnectorPort {
     if (response.status >= 300 && response.status < 400) {
       throw new SourceConnectorError('connector_result_invalid');
     }
+    await checkSourceAccess(response);
     if (!response.ok) {
       throw new SourceConnectorError('connector_unavailable');
     }
@@ -611,7 +630,9 @@ function projectRecord(
   endpoint: URL,
   rawResponseBytes: Uint8Array,
   mediaType: string,
-): Readonly<ProjectedRecord> {
+  liveNews?: boolean,
+): Readonly<ProjectedRecord> | undefined {
+  if (isPaid(value, configuration, liveNews)) return;
   if (!isRecord(value)) {
     throw new SourceConnectorError('connector_result_invalid');
   }
@@ -619,7 +640,9 @@ function projectRecord(
     readPath(value, configuration.externalIdPath),
   );
   const titleValue = scalarText(readPath(value, configuration.titlePath));
-  const bodyValue = scalarText(readPath(value, configuration.bodyPath));
+  const content = readPath(value, configuration.bodyPath);
+  if (liveNews && content === null) return;
+  const bodyValue = scalarText(content);
   if (
     externalIdValue === undefined ||
     titleValue === undefined ||
@@ -631,6 +654,7 @@ function projectRecord(
   const body = normalizedBody(
     configuration.bodyFormat === 'html' ? plainHtml(bodyValue) : bodyValue,
   );
+  if (liveNews && body === '') return;
   const title = normalizedTitle(
     titleValue.trim() ||
       Array.from(body ?? '')
@@ -906,11 +930,17 @@ function decodeCursor(value: string | undefined): JsonApiCursor | undefined {
 function isPaid(
   record: unknown,
   configuration: JsonApiSourceConnectorConfiguration,
+  liveNews?: boolean,
 ): boolean {
   const value = configuration.paidContentPath
     ? readPath(record, configuration.paidContentPath)
     : undefined;
-  return value === true || value === 1 || value === '1';
+  return (
+    value === true ||
+    value === 1 ||
+    value === '1' ||
+    (liveNews === true && value === 'true')
+  );
 }
 
 function signRequest(

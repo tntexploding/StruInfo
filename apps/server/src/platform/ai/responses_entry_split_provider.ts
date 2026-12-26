@@ -5,15 +5,19 @@ import {splitSourceTitle} from './split_source_title.js';
 import {
   captionWithCommentary,
   editorialLinkNotes,
+  standaloneQuoteNotes,
 } from '../../modules/processing/editorial_links.js';
-import {parseResponseJson} from './response_json.js';
+import {parseResponseJson, responseJsonFailure} from './response_json.js';
 import {
   editorialCollection,
   headingLabel,
+  isDividerOnly,
   isPublicationOnly,
   isReferenceOnly,
+  markdownHeadings,
   publicationOnlyGroups,
   mediaChapterReadingBlocks,
+  trimCollectionDividers,
 } from '../../modules/processing/publication_context.js';
 import {documentModelInputLimit} from './document_model_capacity.js';
 import {isAiDispatchWait} from '../../modules/processing/ai_price_policy.js';
@@ -27,6 +31,7 @@ import {
   MAXIMUM_AI_SPLIT_ENTRIES,
   MAXIMUM_AI_SPLIT_FRAGMENTS,
   AiSplitProposalProviderError,
+  type AiSplitProposalProviderGroup,
   type AiSplitProposalProviderPort,
   type AiSplitProposalProviderResult,
   type AiSplitProposalSection,
@@ -37,7 +42,7 @@ import {
   RESPONSE_METADATA_INSTRUCTIONS,
 } from './responses_metadata.js';
 
-export const OPENAI_SPLIT_PROMPT_VERSION = 'struinfo.openai-entry-split.v30';
+export const OPENAI_SPLIT_PROMPT_VERSION = 'struinfo.openai-entry-split.v34';
 const MAXIMUM_RESPONSE_BYTES = 1024 * 1024;
 
 export class ResponsesEntrySplitProvider implements AiSplitProposalProviderPort {
@@ -63,12 +68,15 @@ export class ResponsesEntrySplitProvider implements AiSplitProposalProviderPort 
     sections: readonly Readonly<AiSplitProposalSection>[],
   ): Promise<Readonly<AiSplitProposalProviderResult>> {
     if (sections.length < 1 || sections.length > MAXIMUM_AI_SPLIT_FRAGMENTS)
-      fail();
+      fail('sections:count');
     if (
       Array.from(JSON.stringify(sections)).length >
       documentModelInputLimit(this.#config)
     )
-      throw new AiSplitProposalProviderError('ai_split_input_unsupported');
+      throw new AiSplitProposalProviderError(
+        'ai_split_input_unsupported',
+        'sections:too_long',
+      );
     const texts = sections.map((s) => s.text);
     const reading = mediaChapterReadingBlocks(texts);
     const readingSections =
@@ -76,18 +84,26 @@ export class ResponsesEntrySplitProvider implements AiSplitProposalProviderPort 
       !reading.some((text) => text.trim() && !headingOnly(text))
         ? sections
         : sections.map((s, i) => ({...s, text: reading[i] ?? s.text}));
-    const layout = editorialCollection(
-      readingSections.map((s) => s.text).join('\n\n'),
-    );
+    const verified =
+      sections.length > 1 && sections.every((s) => s.collectionTitle);
+    const layout = verified
+      ? undefined
+      : editorialCollection(readingSections.map((s) => s.text).join('\n\n'));
     const roundup = layout?.kind === 'link-roundup';
+    const works = verified
+      ? sections.map((s) => s.collectionTitle ?? '')
+      : layout?.kind === 'illustrated-series' &&
+          layout.entries.length === sections.length
+        ? layout.entries.map((h) => generatedEntryTitle(headingLabel(h.title)))
+        : undefined;
     const contents = collectionGroups(readingSections, layout);
-    const notes =
+    const hints =
       contents ||
       roundup ||
-      layout?.kind === 'illustrated-series' ||
+      works ||
       layout?.kind === 'uncertain-index' ||
       layout?.kind === 'repeated-index'
-        ? []
+        ? {notes: [], quotes: []}
         : editorialGroupNotes(readingSections);
     let response: Response;
     try {
@@ -101,10 +117,11 @@ export class ResponsesEntrySplitProvider implements AiSplitProposalProviderPort 
           createRequest(
             this.#config,
             sections,
-            notes,
+            hints,
             contents,
             readingSections,
             roundup,
+            works,
           ),
         ),
         signal: AbortSignal.timeout(this.#config.timeoutMs),
@@ -121,7 +138,8 @@ export class ResponsesEntrySplitProvider implements AiSplitProposalProviderPort 
     if (!response.ok)
       throw new AiSplitProposalProviderError('ai_provider_rejected');
     const length = Number(response.headers.get('content-length') ?? '0');
-    if (Number.isFinite(length) && length > MAXIMUM_RESPONSE_BYTES) fail();
+    if (Number.isFinite(length) && length > MAXIMUM_RESPONSE_BYTES)
+      fail('response:too_large');
     let source: string;
     try {
       source = await response.text();
@@ -129,21 +147,28 @@ export class ResponsesEntrySplitProvider implements AiSplitProposalProviderPort 
       throw new AiSplitProposalProviderError('ai_provider_unavailable');
     }
     if (new TextEncoder().encode(source).byteLength > MAXIMUM_RESPONSE_BYTES)
-      fail();
+      fail('response:too_large');
     let envelope: unknown;
     try {
       envelope = JSON.parse(source) as unknown;
     } catch {
-      fail();
+      fail('envelope:json');
     }
     const outputText = extractOutputText(envelope);
     let payload: unknown;
     try {
       payload = parseResponseJson(outputText);
-    } catch {
-      fail();
+    } catch (error) {
+      fail(responseJsonFailure(error, outputText));
     }
-    return decodePayload(payload, readingSections, notes, contents, roundup);
+    return decodePayload(
+      payload,
+      readingSections,
+      hints,
+      contents,
+      roundup,
+      works,
+    );
   }
 }
 
@@ -172,9 +197,14 @@ function collectionGroups(
     if (
       !current ||
       (index > 0 &&
-        current.section.text.slice(0, heading.start - current.start).trim())
+        trimCollectionDividers(
+          current.section.text.slice(0, heading.start - current.start),
+        ))
     )
-      throw new AiSplitProposalProviderError('ai_split_input_unsupported');
+      throw new AiSplitProposalProviderError(
+        'ai_split_input_unsupported',
+        'sections.' + String(index) + ':unaligned_heading',
+      );
     return {
       titlePath: generatedEntryTitle(
         layout.kind === 'numbered-issue'
@@ -185,7 +215,10 @@ function collectionGroups(
     };
   });
   if (starts.length > MAXIMUM_AI_SPLIT_ENTRIES)
-    throw new AiSplitProposalProviderError('ai_split_input_unsupported');
+    throw new AiSplitProposalProviderError(
+      'ai_split_input_unsupported',
+      'sections:too_many_entries',
+    );
   return starts.map((g, i) => ({
     ...g,
     endOrdinal: (starts[i + 1]?.startOrdinal ?? sections.length) - 1,
@@ -194,7 +227,7 @@ function collectionGroups(
 
 function editorialGroupNotes(sections: readonly AiSplitProposalSection[]) {
   const texts = sections.map((s) => s.text);
-  return editorialLinkNotes(texts).map((note, index) => {
+  const notes = editorialLinkNotes(texts).map((note, index) => {
     let groupStart = note.start;
     if (note.start === note.body) {
       while (groupStart > 0 && headingOnly(texts[groupStart - 1] ?? ''))
@@ -204,6 +237,7 @@ function editorialGroupNotes(sections: readonly AiSplitProposalSection[]) {
     }
     return {...note, groupStart};
   });
+  return {notes, quotes: standaloneQuoteNotes(texts)};
 }
 
 function isEditorialCover(text: string): boolean {
@@ -229,10 +263,11 @@ function isEditorialCover(text: string): boolean {
 function createRequest(
   config: Readonly<AiProposalProviderConfig>,
   sections: readonly Readonly<AiSplitProposalSection>[],
-  notes: ReturnType<typeof editorialGroupNotes>,
+  {notes, quotes}: ReturnType<typeof editorialGroupNotes>,
   contents: ReturnType<typeof collectionGroups>,
   reading: readonly Readonly<AiSplitProposalSection>[],
   roundup: boolean,
+  works?: readonly string[],
 ): Readonly<Record<string, unknown>> {
   const framing = roundup
     ? publicationOnlyGroups(reading.map((s) => s.text))
@@ -263,6 +298,16 @@ function createRequest(
           ]
         : []),
       sourceProcessingInstructions('split'),
+      ...(works
+        ? [
+            'Each ordinal is a complete work or column with its own citations. Keep one independent content group per ordinal. Use workTitles in order. The application retains verified publication material separately in the original.',
+          ]
+        : []),
+      ...(quotes.length
+        ? [
+            'standaloneQuotes gives the author credit and last quoted ordinal of independent notes. Keep each credit with its quotation in one content group. Start the following story separately. Other dividers can occur inside a continuing story.',
+          ]
+        : []),
       ...(roundup
         ? [
             'This is a collection of independent link commentaries under one heading. Use independent_entries. Start each topic at the first paragraph introducing its subject. Keep its explanation, quotes and all supporting URLs together. Several URLs can discuss the same event. Never start a topic at a bare URL. Attach the introduction to the first topic and the footer to the last. Give each topic its own descriptive title, not the issue title.',
@@ -284,6 +329,15 @@ function createRequest(
     input: JSON.stringify({
       sections,
       ...(contents ? {editorialSections: contents} : {}),
+      ...(works ? {workTitles: works} : {}),
+      ...(quotes.length
+        ? {
+            standaloneQuotes: quotes.map(({start, end}) => ({
+              startOrdinal: start,
+              endOrdinal: end - 1,
+            })),
+          }
+        : {}),
       ...numberedCollectionHints(reading),
       ...linkedCollectionHints(reading),
       ...(notes.length
@@ -304,15 +358,16 @@ function createRequest(
             summary: {type: 'string', minLength: 1, maxLength: 240},
             documentMode: {
               type: 'string',
-              enum: roundup
-                ? ['independent_entries']
-                : contents?.length === 1
-                  ? ['whole']
-                  : ['whole', 'independent_entries'],
+              enum:
+                roundup || works
+                  ? ['independent_entries']
+                  : contents?.length === 1
+                    ? ['whole']
+                    : ['whole', 'independent_entries'],
             },
             groups: {
               type: 'array',
-              minItems: roundup ? 2 : 1,
+              minItems: roundup || works ? 2 : 1,
               // Framing spans do not consume the final 64-Entry allowance.
               maxItems: contents?.length === 1 ? 1 : sections.length,
               items: {
@@ -338,12 +393,8 @@ function createRequest(
   });
 }
 function extractOutputText(value: unknown): string {
-  if (
-    !isRecord(value) ||
-    value.status !== 'completed' ||
-    !Array.isArray(value.output)
-  )
-    fail();
+  if (!isRecord(value) || !Array.isArray(value.output)) fail('envelope:output');
+  if (value.status !== 'completed') fail('envelope:incomplete');
   const texts: string[] = [];
   for (const item of value.output) {
     if (
@@ -361,66 +412,71 @@ function extractOutputText(value: unknown): string {
         texts.push(content.text);
     }
   }
-  if (texts.length !== 1 || texts[0] === undefined) fail();
+  if (texts.length !== 1 || texts[0] === undefined) fail('output_text:count');
   return texts[0];
 }
 function decodePayload(
   value: unknown,
   sections: readonly Readonly<AiSplitProposalSection>[],
-  notes: ReturnType<typeof editorialGroupNotes>,
+  {notes, quotes}: ReturnType<typeof editorialGroupNotes>,
   contents: ReturnType<typeof collectionGroups>,
   roundup: boolean,
+  works?: readonly string[],
 ): Readonly<AiSplitProposalProviderResult> {
   const sectionCount = sections.length;
+  checkFields(value, ['summary', 'documentMode', 'groups'], 'response');
   if (
-    !isClosedRecord(value, ['summary', 'documentMode', 'groups']) ||
-    !['whole', 'independent_entries'].includes(String(value.documentMode)) ||
-    (roundup && value.documentMode !== 'independent_entries') ||
-    !Array.isArray(value.groups) ||
-    value.groups.length < 1 ||
-    value.groups.length > sectionCount
+    value.documentMode !== 'whole' &&
+    value.documentMode !== 'independent_entries'
   )
-    fail();
-  const boundaries = value.groups.map((candidate) => {
+    fail('documentMode:invalid');
+  if ((roundup || works) && value.documentMode !== 'independent_entries')
+    fail('documentMode:expected_collection');
+  if (!Array.isArray(value.groups)) fail('groups:expected_array');
+  if (value.groups.length > sectionCount) fail('groups:too_many');
+  const explanation = boundedText(value.summary, 240, 'summary');
+  const boundaries = value.groups.map((candidate: unknown, index) => {
+    const path = 'groups.' + String(index);
+    checkFields(
+      candidate,
+      ['titlePath', 'startOrdinal', 'role', 'context'],
+      path,
+    );
+    if (candidate.role !== 'content' && candidate.role !== 'framing')
+      fail(path + '.role:invalid');
     if (
-      !isClosedRecord(candidate, [
-        'titlePath',
-        'startOrdinal',
-        'role',
-        'context',
-      ]) ||
-      !['content', 'framing'].includes(String(candidate.role)) ||
-      !['self', 'previous', 'next'].includes(String(candidate.context)) ||
+      candidate.context !== 'self' &&
+      candidate.context !== 'previous' &&
+      candidate.context !== 'next'
+    )
+      fail(path + '.context:invalid');
+    if (
       typeof candidate.startOrdinal !== 'number' ||
       !Number.isSafeInteger(candidate.startOrdinal) ||
       candidate.startOrdinal < 0 ||
       candidate.startOrdinal >= sectionCount
     )
-      fail();
+      fail(path + '.startOrdinal:out_of_range');
     return Object.freeze({
-      titlePath: boundedText(candidate.titlePath, 200),
-      context: candidate.context as 'self' | 'previous' | 'next',
-      role: candidate.role as 'content' | 'framing',
+      titlePath: boundedText(candidate.titlePath, 200, path + '.titlePath'),
+      context: candidate.context,
+      role: candidate.role,
       startOrdinal: candidate.startOrdinal,
     });
   });
-  if (
-    boundaries.some(
-      (group, index) =>
-        index > 0 &&
-        group.startOrdinal <= (boundaries[index - 1]?.startOrdinal ?? -1),
-    )
-  )
-    fail();
+  const unordered = boundaries.findIndex(
+    (group, index) =>
+      group.startOrdinal <= (boundaries[index - 1]?.startOrdinal ?? -1),
+  );
+  if (unordered >= 0)
+    fail('groups.' + String(unordered) + '.startOrdinal:out_of_order');
   const initial = boundaries[0];
-  if (!initial) fail();
+  if (!initial) fail('groups:empty');
   if (contents)
     return {
       summary: decisionSummary(
-        contents.length === 1
-          ? '按一份正文保存'
-          : '按合集的正文栏目拆分，目录和附属内容随正文保存',
-        boundedText(value.summary, 240),
+        contents.length === 1 ? '按一份正文保存' : '按合集的正文栏目拆分',
+        explanation,
       ),
       groups: contents,
     };
@@ -435,7 +491,7 @@ function decodePayload(
         .slice(0, initial.startOrdinal)
         .every((s) => !s.text.trim() || headingOnly(s.text))
     )
-      fail();
+      fail('groups.0.startOrdinal:missing_lead');
     boundaries[0] = {...initial, startOrdinal: 0};
   }
   // Keep a run of heading-only packets with the following body, even when the
@@ -504,7 +560,8 @@ function decodePayload(
         context: 'previous',
       };
   }
-  if (!groups.some((group) => group.role === 'content')) fail();
+  if (!groups.some((group) => group.role === 'content'))
+    fail('groups:no_content');
   // Attach an entire ancillary run to one neighbour. Mixed previous/next
   // directions must not form a bridge that collapses two unrelated stories.
   for (let index = 0; index < groups.length; index++) {
@@ -523,15 +580,14 @@ function decodePayload(
     index = end - 1;
   }
   const firstGroup = groups[0];
-  if (!firstGroup) fail();
-  const explanation = boundedText(value.summary, 240);
+  if (!firstGroup) fail('groups:empty');
   if (value.documentMode === 'whole') {
     const sourceTitle = sections[0]?.text
       .trimStart()
       .match(/^#{1,6}\s+([^\n]+)/u)?.[1];
     const wholeTitle =
       responseMetadata(sourceTitle, 200) ?? firstGroup.titlePath;
-    if (!notes.length)
+    if (!notes.length && !quotes.length)
       return Object.freeze({
         summary: decisionSummary('整篇保留（模型选择）', explanation),
         groups: Object.freeze([
@@ -553,8 +609,9 @@ function decodePayload(
       context: 'self',
     });
   }
-  if (groups[0]?.context === 'previous' || groups.at(-1)?.context === 'next')
-    fail();
+  if (groups[0]?.context === 'previous') fail('groups.0.context:no_previous');
+  if (groups.at(-1)?.context === 'next')
+    fail('groups.' + String(groups.length - 1) + '.context:no_next');
   const numberedStarts = numberedCollectionHints(sections).numberedItemStarts;
   const numberedBoundaries = new Set(numberedStarts?.slice(1));
   let numberedMerges = 0;
@@ -621,8 +678,53 @@ function decodePayload(
       editorialTitles.set(existing?.startOrdinal ?? start, note.title);
   }
   const starts = new Map(merged.map((g) => [g.startOrdinal, g.titlePath]));
+  const framingOrdinals = new Set(
+    groups
+      .filter((group) => group.role === 'framing')
+      .flatMap((group) =>
+        Array.from(
+          {length: group.endOrdinal - group.startOrdinal + 1},
+          (_, offset) => group.startOrdinal + offset,
+        ),
+      ),
+  );
+  if (
+    value.documentMode === 'independent_entries' &&
+    !roundup &&
+    !works &&
+    !numberedStarts &&
+    !notes.length &&
+    !quotes.length
+  )
+    restoreColumnStarts(sections, merged, starts, framingOrdinals);
   for (const [ordinal, title] of nested) starts.set(ordinal, title);
   for (const ordinal of attachedStarts) starts.delete(ordinal);
+  for (const {start, end, title} of quotes) {
+    // The model may have attached either divider to the next group.
+    const following = starts.get(end + 1) ?? starts.get(end);
+    const mergedTitle = starts.get(start) ?? starts.get(start - 1);
+    if (
+      mergedTitle &&
+      following &&
+      ![...starts.keys()].some((k) => k > start && k < end)
+    )
+      continue;
+    for (let i = start - 1; i <= end; i++) starts.delete(i);
+    starts.set(start, title);
+    editorialTitles.set(start, title);
+    const next = sections[end + 1]?.text.trim() ?? '';
+    const opening =
+      next
+        .replace(/\[([^\]]+)\]\([^)]+\)/gu, '$1')
+        .split(/(?<=[.!?。！？])\s/u)[0] ?? next;
+    starts.set(
+      end + 1,
+      following ??
+        (mergedTitle && !mergedTitle.includes(title)
+          ? mergedTitle
+          : generatedEntryTitle(opening)),
+    );
+  }
   let ordered = [...starts].sort(([a], [b]) => a - b);
   if (ordered.length > 1) {
     const framing = publicationOnlyGroups(
@@ -640,25 +742,17 @@ function decodePayload(
     startOrdinal,
     endOrdinal: (ordered[i + 1]?.[0] ?? sectionCount) - 1,
   }));
-  if (
-    (roundup && separated.length < 2) ||
-    separated.length > MAXIMUM_AI_SPLIT_ENTRIES
-  )
-    fail();
-  const framingOrdinals = new Set(
-    groups
-      .filter((group) => group.role === 'framing')
-      .flatMap((group) =>
-        Array.from(
-          {length: group.endOrdinal - group.startOrdinal + 1},
-          (_, offset) => group.startOrdinal + offset,
-        ),
-      ),
-  );
+  if (works && separated.length !== works.length)
+    fail('groups:collection_boundary');
+  if ((roundup || works) && separated.length < 2)
+    fail('groups:collapsed_collection');
+  if (separated.length > MAXIMUM_AI_SPLIT_ENTRIES) fail('groups:entry_limit');
   const keepLead = value.documentMode === 'whole';
   const hasLabelledItems = notes.some((n) => n.start === n.body);
   function articleTitle(group: (typeof separated)[number]) {
-    if (roundup) return group.titlePath;
+    if (works && group.startOrdinal === group.endOrdinal)
+      return works[group.startOrdinal] ?? group.titlePath;
+    if (works || roundup) return group.titlePath;
     const labelled = editorialTitles.get(group.startOrdinal);
     if (labelled) return labelled;
     if (keepLead && group.startOrdinal === 0) return group.titlePath;
@@ -776,10 +870,70 @@ function nestedNewsStarts(sections: readonly AiSplitProposalSection[]) {
   return starts;
 }
 
+// A group or its trailing list can inherit a later column's name. Restore
+// only explicitly divided peers of that misplaced heading.
+function restoreColumnStarts(
+  sections: readonly AiSplitProposalSection[],
+  groups: readonly AiSplitProposalProviderGroup[],
+  starts: Map<number, string>,
+  framing: ReadonlySet<number>,
+) {
+  const listTitles = new Set<string>();
+  for (const group of [...groups].reverse()) {
+    const packets = sections.slice(group.startOrdinal, group.endOrdinal + 1);
+    const opening = packets[0]?.text ?? '';
+    if (
+      /^\s*[-+*]\s+[^\n]*\]\(https?:\/\//u.test(opening) &&
+      !packets.some((s) => markdownHeadings(s.text).length)
+    ) {
+      listTitles.add(headingLabel(group.titlePath).toLowerCase());
+      continue;
+    }
+    const first = markdownHeadings(opening)[0];
+    const displacedLead =
+      packets.length >= 3 &&
+      first &&
+      first.depth > 1 &&
+      !headingOnly(opening) &&
+      headingLabel(first.title).toLowerCase() !== group.titlePath.toLowerCase();
+    if (!listTitles.size && !displacedLead) continue;
+    const columns = packets.flatMap(({ordinal, text}) => {
+      if (framing.has(ordinal)) return [];
+      const h = markdownHeadings(text)[0];
+      if (!h) return [];
+      const prefix = text.slice(0, h.start);
+      if (!prefix.trim() || !isDividerOnly(prefix) || headingOnly(text))
+        return [];
+      return [{ordinal, depth: h.depth, title: headingLabel(h.title)}];
+    });
+    const shifted = columns.find(
+      (h) =>
+        listTitles.has(h.title.toLowerCase()) ||
+        (displacedLead &&
+          h.depth <= first.depth &&
+          h.title.toLowerCase() === group.titlePath.toLowerCase() &&
+          columns.some((peer) => peer !== h && peer.depth === h.depth)),
+    );
+    if (shifted)
+      for (const h of columns)
+        if (h.depth === shifted.depth && h.title && !starts.has(h.ordinal))
+          starts.set(h.ordinal, generatedEntryTitle(h.title));
+    listTitles.clear();
+  }
+}
+
 function headingOnly(text: string): boolean {
-  const lines = text.split('\n').filter((line) => line.trim());
+  const lines = trimCollectionDividers(text)
+    .split('\n')
+    .filter((line) => line.trim());
   return (
-    lines.length > 0 && lines.every((line) => /^\s*#{1,6}\s+\S/u.test(line))
+    /^#{1,6}\s+\S/u.test(lines[0] ?? '') &&
+    lines.every(
+      (line) =>
+        /^\s*#{1,6}\s+\S/u.test(line) ||
+        // A comma-separated directory of paths labels the following column.
+        /^(?:\/[\w.-]+){2,}(?:,\s*(?:\/[\w.-]+){2,})+$/u.test(line.trim()),
+    )
   );
 }
 
@@ -837,26 +991,27 @@ function linkedCollectionHints(sections: readonly AiSplitProposalSection[]) {
   return linkedItemStarts.length >= 2 ? {linkedItemStarts} : {};
 }
 
-function boundedText(value: unknown, maximum: number): string {
+function boundedText(value: unknown, maximum: number, path: string): string {
   const normalized = responseMetadata(value, maximum);
-  if (normalized === undefined) fail();
+  if (normalized === undefined) fail(path + ':invalid_text');
   return normalized;
 }
-function isClosedRecord(
+function checkFields(
   value: unknown,
   keys: readonly string[],
-): value is Record<string, unknown> {
-  if (!isRecord(value)) return false;
-  const actual = Object.keys(value).sort();
-  const expected = [...keys].sort();
-  return (
-    actual.length === expected.length &&
-    actual.every((key, index) => key === expected[index])
-  );
+  path: string,
+): asserts value is Record<string, unknown> {
+  if (!isRecord(value)) fail(path + ':expected_object');
+  const missing = keys.find((key) => !Object.hasOwn(value, key));
+  if (missing) fail(path + '.' + missing + ':missing');
+  if (Object.keys(value).length !== keys.length) fail(path + ':extra_fields');
 }
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
-function fail(): never {
-  throw new AiSplitProposalProviderError('ai_provider_invalid_response');
+function fail(detail: string): never {
+  throw new AiSplitProposalProviderError(
+    'ai_provider_invalid_response',
+    detail,
+  );
 }

@@ -2,6 +2,7 @@ import {z} from 'zod';
 import {
   editorialCollection,
   maskMediaChapters,
+  outsideCodeFences,
 } from '../processing/publication_context.js';
 import {
   editorialLinkNotes,
@@ -49,7 +50,34 @@ export interface SourceStructure {
   format: string;
 }
 
-/** Only syntax and positions. Topics, names and document prose are not retained. */
+// Repeated local subjects guide routing only. They are never stored as features.
+function independentOpenings(text: string) {
+  const blocks = outsideCodeFences(text.split(/\n[ \t]*\n/u))
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 24 && !/^(?:>|#|!?\[|[-*+] )/u.test(s));
+  if (blocks.length < 3) return false;
+  const topics = new Set<string>();
+  for (const block of blocks) {
+    const lead =
+      /^(?:\*\*)?(?:The )?([A-Z][a-zA-Z0-9-]{2,}\b|[\p{Script=Han}]{2})/u.exec(
+        block,
+      )?.[1];
+    if (!lead) continue;
+    const end = block.search(/[.!?。！？]/u);
+    if (end > 0 && block.includes(lead, end + 1)) topics.add(lead);
+  }
+  return topics.size >= 3 && topics.size * 2 >= blocks.length;
+}
+
+// A spaced dash denotes an ordinal only in a heading. Keep years and
+// numeric ranges in ordinary paragraphs intact.
+export function numberedSection(line: string) {
+  return (
+    /^ {0,3}(?:#{1,6}\s+)?(\d{1,4})(?:[.)]\s+|、\s*)(.+)$/u.exec(line) ??
+    /^ {0,3}#{1,6}\s+(\d{1,3})\s+[-–—]\s+(\S.*)$/u.exec(line)
+  );
+}
+
 export function inspectSourceStructure(
   text: string,
   collection = editorialCollection(text) ?? null,
@@ -74,6 +102,7 @@ export function inspectSourceStructure(
     };
   const first = collection?.entries[0];
   if (
+    collection?.kind === 'issue' ||
     collection?.kind === 'indexed-article' ||
     collection?.kind === 'indexed-works' ||
     collection?.kind === 'illustrated-series' ||
@@ -141,9 +170,7 @@ export function inspectSourceStructure(
     }
     if (fence || /^(?: {4}|\t|\s*>)/u.test(line)) continue;
     const heading = /^ {0,3}(#{1,6})\s+(.+)/u.exec(line);
-    const numbered = /^ {0,3}(?:#{1,6}\s+)?\d{1,4}(?:[.)]\s+|、\s*)(.+)/u.exec(
-      line,
-    );
+    const numbered = numberedSection(line);
     const linked =
       /^ {0,3}(?:#{1,6}\s+|\d{1,4}(?:[.)]\s+|、\s*))\[[^\]]+\]\(https?:\/\/[^\s)]+\)/u.test(
         line,
@@ -200,7 +227,7 @@ export function inspectSourceStructure(
     numberedRatio,
     proseRatio: count ? sections.filter((r) => r.prose).length / count : 0,
     linkedRatio,
-    format: `${family}:${String(level)}${collection ? '/' + collection.kind : hasDescribedLinkList(links) ? '/list-links' : recurringRecommendations ? '/links' : ''}`,
+    format: `${family}:${String(level)}${collection ? '/' + collection.kind : hasDescribedLinkList(links) ? '/list-links' : recurringRecommendations ? '/links' : independentOpenings(text) ? '/mixed' : ''}`,
   };
 }
 
@@ -242,10 +269,19 @@ export function learnSourceStructure(
   };
 }
 
+// Optional reading lists may vary between two articles of the same format.
+export function sameSourceFormat(a: string, b: string) {
+  const family = (format: string) =>
+    format.replace(/\/(?:list-links|links)$/u, '');
+  return family(a) === family(b);
+}
+
 export function scoreSourceStructure(
   structure: SourceStructure,
   match: SourceStructureMatch,
 ) {
+  if (match.format && !sameSourceFormat(match.format, structure.format))
+    return {score: 0, checks: []};
   const checks = match.conditions.map((c) => {
     const actual = structure[c.feature];
     const distance =
@@ -266,7 +302,12 @@ export function scoreSourceStructure(
     ? Math.round(
         (100 * evidence.reduce((n, c) => n + c.weight * c.fit, 0)) / total,
       )
-    : match.format === structure.format
+    : match.format === structure.format ||
+        // Older whole-article rules described the absence of sections without a format.
+        (!match.format &&
+          structure.format === 'whole:0' &&
+          checks.some((c) => c.feature === 'headingLevel' && c.max === 0) &&
+          checks.some((c) => c.feature === 'sectionCount' && c.max <= 1))
       ? 100
       : 0;
   return {score, checks};

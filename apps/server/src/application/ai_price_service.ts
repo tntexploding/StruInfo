@@ -1,3 +1,4 @@
+import {AsyncLocalStorage} from 'node:async_hooks';
 import {
   AiPriceWindowClosedError,
   AiOperationsPausedError,
@@ -16,6 +17,8 @@ import {OperationError} from './operation_error.js';
 
 /** Price restrictions do not grant permission to process additional material. */
 export class AiPriceService {
+  private readonly immediateAnswer = new AsyncLocalStorage<true>();
+
   public constructor(
     private readonly workspaceId: string,
     private readonly preferences: ReviewPreferencesStore,
@@ -25,6 +28,7 @@ export class AiPriceService {
       configured: boolean;
       budgetStatus(): Promise<unknown>;
     },
+    private readonly spending?: () => Promise<unknown>,
   ) {}
 
   public async status(includeEmbedding = false) {
@@ -35,6 +39,7 @@ export class AiPriceService {
       ...aiPriceWindow(policy, this.provider, this.now()),
       ...(includeEmbedding
         ? {
+            spending: await this.spending?.(),
             embedding: {
               configured: this.embedding?.configured ?? false,
               model: 'qwen3.7-text-embedding',
@@ -56,6 +61,14 @@ export class AiPriceService {
   public async assertOperationsAllowed() {
     if ((await this.status()).policy.operationsAllowed === false)
       throw new AiOperationsPausedError();
+  }
+  public withImmediateAnswer<T>(run: () => Promise<T>) {
+    return this.immediateAnswer.run(true, run);
+  }
+  public assertQueryAllowed() {
+    return this.immediateAnswer.getStore()
+      ? this.assertOperationsAllowed()
+      : this.assertAllowed();
   }
   public async assertAllowed() {
     const status = await this.status();
@@ -83,7 +96,12 @@ export class AiPriceService {
     authority: ExecutionAuthority,
     input: unknown,
     operationsOnly:
-      boolean | 'execution' | 'assistant' | 'queue' | 'embedding' = false,
+      | boolean
+      | 'execution'
+      | 'assistant'
+      | 'queue'
+      | 'embedding'
+      | 'spending' = false,
   ) {
     if (
       authority.identity.kind !== 'owner' ||
@@ -91,33 +109,37 @@ export class AiPriceService {
     )
       throw new OperationError('forbidden', 'ai_price_owner_required');
     const schema =
-      operationsOnly === 'embedding'
+      operationsOnly === 'spending'
         ? aiPricePolicySchema
-            .pick({revision: true})
-            .extend({embedding: aiPricePolicySchema.shape.embedding.unwrap()})
-        : operationsOnly === 'queue'
-          ? aiPricePolicySchema.pick({revision: true}).extend({
-              backgroundPaused:
-                aiPricePolicySchema.shape.backgroundPaused.unwrap(),
-            })
-          : operationsOnly === 'assistant'
+            .pick({revision: true, answerLimitCny: true, reportLimitCny: true})
+            .required()
+        : operationsOnly === 'embedding'
+          ? aiPricePolicySchema
+              .pick({revision: true})
+              .extend({embedding: aiPricePolicySchema.shape.embedding.unwrap()})
+          : operationsOnly === 'queue'
             ? aiPricePolicySchema.pick({revision: true}).extend({
-                assistantPriceRestricted:
-                  aiPricePolicySchema.shape.assistantPriceRestricted.unwrap(),
+                backgroundPaused:
+                  aiPricePolicySchema.shape.backgroundPaused.unwrap(),
               })
-            : operationsOnly === 'execution'
+            : operationsOnly === 'assistant'
               ? aiPricePolicySchema.pick({revision: true}).extend({
-                  maxConcurrentRequests:
-                    aiPricePolicySchema.shape.maxConcurrentRequests.unwrap(),
-                  automaticRetryLimit:
-                    aiPricePolicySchema.shape.automaticRetryLimit.unwrap(),
+                  assistantPriceRestricted:
+                    aiPricePolicySchema.shape.assistantPriceRestricted.unwrap(),
                 })
-              : operationsOnly
+              : operationsOnly === 'execution'
                 ? aiPricePolicySchema.pick({revision: true}).extend({
-                    operationsAllowed:
-                      aiPricePolicySchema.shape.operationsAllowed.unwrap(),
+                    maxConcurrentRequests:
+                      aiPricePolicySchema.shape.maxConcurrentRequests.unwrap(),
+                    automaticRetryLimit:
+                      aiPricePolicySchema.shape.automaticRetryLimit.unwrap(),
                   })
-                : aiPricePolicySchema.pick({revision: true, enabled: true});
+                : operationsOnly
+                  ? aiPricePolicySchema.pick({revision: true}).extend({
+                      operationsAllowed:
+                        aiPricePolicySchema.shape.operationsAllowed.unwrap(),
+                    })
+                  : aiPricePolicySchema.pick({revision: true, enabled: true});
     const parsed = schema.safeParse(input);
     if (!parsed.success || parsed.data.revision >= 2147483646)
       throw new OperationError('invalid_input', 'invalid_ai_price_policy');
@@ -148,6 +170,8 @@ export class AiPriceService {
         };
       },
     );
-    return this.status(operationsOnly === 'embedding');
+    return this.status(
+      operationsOnly === 'embedding' || operationsOnly === 'spending',
+    );
   }
 }

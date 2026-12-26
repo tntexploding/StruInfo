@@ -1,3 +1,4 @@
+import {setImmediate as yieldToIO} from 'node:timers/promises';
 import {withoutPublicationContext} from '../processing/publication_context.js';
 import {entryContent, normalizedEntryBody} from './entry_content.js';
 import {lexicalQuestionScores} from './information_entry_question_recall.js';
@@ -51,7 +52,30 @@ interface AssociationVisit {
   readonly path: readonly Readonly<InformationEntryAssociationPathStep>[];
 }
 
+// Both entry points use the same scoring, ordering and pagination.
 export function searchCurrentInformationEntries(
+  ...args: Parameters<typeof scoreEntries>
+) {
+  const pages = scoreEntries(...args);
+  let step = pages.next();
+  while (!step.done) step = pages.next();
+  return step.value;
+}
+
+export async function searchEntriesCooperatively(
+  signal: AbortSignal | undefined,
+  ...args: Parameters<typeof scoreEntries>
+) {
+  const pages = scoreEntries(...args);
+  for (;;) {
+    signal?.throwIfAborted();
+    const step = pages.next();
+    if (step.done) return step.value;
+    await yieldToIO();
+  }
+}
+
+function* scoreEntries(
   entries: readonly Readonly<CurrentInformationEntry>[],
   request: Readonly<InformationEntrySearchRequest>,
   associationSnapshot: Readonly<InformationEntryAssociationRepositorySnapshot> = Object.freeze(
@@ -71,7 +95,7 @@ export function searchCurrentInformationEntries(
   aliases: readonly Readonly<ConfirmedEntryAlias>[] = [],
   vocabulary: AnnotationVocabulary = EMPTY_ANNOTATION_VOCABULARY,
   forceLexical = false,
-): Readonly<InformationEntrySearchResult> {
+): Generator<void, Readonly<InformationEntrySearchResult>> {
   const querySha256 = informationEntryQuerySha256(request, aliases, vocabulary);
   const expanded = prepareEntrySearchAliases(request, aliases);
   if (
@@ -102,9 +126,22 @@ export function searchCurrentInformationEntries(
   const textFields = canonicalTextSearchFields(request.textFields);
   const termScores =
     query && (textMode === 'fuzzy' || request.questionRecall)
-      ? lexicalQuestionScores(visibleEntries, query, textFields, vocabulary)
+      ? yield* lexicalQuestionScores(
+          visibleEntries,
+          query,
+          textFields,
+          vocabulary,
+        )
       : new Map<string, number>();
-  const matches = visibleEntries.flatMap((entry) => {
+  const matches: InformationEntrySearchItem[] = [];
+  let until = performance.now() + 12;
+  for (const entry of visibleEntries) {
+    if (performance.now() >= until) {
+      yield;
+      until = performance.now() + 12;
+    }
+    const semanticMatch = semanticMatches.get(entry.entryId);
+    if (query && retrievalMode === 'semantic' && !semanticMatch) continue;
     if (
       !matchesAnnotationFilter(
         entry.value.annotations,
@@ -113,17 +150,16 @@ export function searchCurrentInformationEntries(
         vocabulary,
       )
     )
-      return [];
+      continue;
     const filterReasons = structuralFilterReasons(
       entry,
       request,
       expanded.contentKeyword,
       vocabulary,
     );
-    if (filterReasons === undefined) return [];
+    if (filterReasons === undefined) continue;
     const association = associationMatches?.get(entry.entryId);
-    if (associationMatches !== undefined && association === undefined)
-      return [];
+    if (associationMatches !== undefined && association === undefined) continue;
     let textMatch = matchInformationEntryText(
       entry,
       query,
@@ -154,23 +190,21 @@ export function searchCurrentInformationEntries(
             (item) => item.query === value.query && item.tag === value.tag,
           ) === index,
       );
-    const semanticMatch = semanticMatches.get(entry.entryId);
     if (
       query !== '' &&
       ((retrievalMode === 'lexical' && textMatch === undefined) ||
-        (retrievalMode === 'semantic' && semanticMatch === undefined) ||
         (retrievalMode === 'hybrid' &&
           textMatch === undefined &&
           semanticMatch === undefined))
     ) {
-      return [];
+      continue;
     }
     const retrievalScore = effectiveRetrievalScore(
       retrievalMode,
       textMatch?.score,
       semanticMatch?.score,
     );
-    return [
+    matches.push(
       Object.freeze({
         entry,
         ...(aliasMatches.length
@@ -192,8 +226,8 @@ export function searchCurrentInformationEntries(
         filterReasons: Object.freeze(filterReasons),
         ...(association === undefined ? {} : {association}),
       }),
-    ];
-  });
+    );
+  }
   matches.sort(compareSearchItems);
   const after = request.after;
   const afterMatches =

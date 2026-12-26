@@ -1,0 +1,19 @@
+[Unit]
+Description=StruInfo database and workspace backup
+After=docker.service
+StartLimitIntervalSec=2h
+StartLimitBurst=4
+
+[Service]
+Type=oneshot
+Environment=KEEP=7
+EnvironmentFile=/etc/struinfo/backup.env
+ExecStart=/usr/bin/python3 /usr/local/libexec/struinfo-backup.py
+Restart=on-failure
+RestartSec=11min
+TimeoutStartSec=30min
+UMask=0077
+Nice=15
+IOSchedulingClass=idle
+NoNewPrivileges=true
+PrivateTmp=true

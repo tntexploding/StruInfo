@@ -45,6 +45,34 @@ function batchTags(): AiTagProposalServicePort {
   };
 }
 
+it('rejects news even if the document request asks for intake first', async () => {
+  const f = fixture();
+  const actions = new AgentTaskActions({
+    ...f.dependencies,
+    intake: {
+      record: () =>
+        Promise.resolve({
+          value: {reception: {strategy: {contentMode: 'news'}}},
+        }),
+    } as unknown as DocumentIntakeService,
+  });
+  await expect(
+    actions.preflight({
+      kind: 'document',
+      snapshotId: S,
+      maxEntries: 10,
+      maxRelations: 0,
+      maxModelCalls: 5,
+      intake: {
+        fetchFullText: false,
+        blockedKinds: [],
+        preferredTopics: [],
+        excludedTopics: [],
+      },
+    }),
+  ).rejects.toMatchObject({code: 'news_article_processing_disabled'});
+});
+
 it('groups only unfinished tag steps, shrinks retries and keeps a large Entry whole', async () => {
   const f = fixture();
   const entries = Array.from({length: 10}, (_, index) => ({
@@ -93,6 +121,22 @@ it('groups only unfinished tag steps, shrinks retries and keeps a large Entry wh
         requireOperationValue(steps[0]),
       ),
     ).toHaveLength(attempt === 0 ? 8 : 1);
+    expect(
+      await actions.tagGroup(
+        {
+          ...task,
+          state: {
+            ...task.state,
+            lastModelFailure: {
+              stage: 'tags',
+              code: 'ai_provider_invalid_response',
+              detail: 'response_json:syntax@420',
+            },
+          },
+        },
+        requireOperationValue(steps[0]),
+      ),
+    ).toHaveLength(requireOperationValue([8, 4, 1][attempt]));
     const done = {...requireOperationValue(steps[1]), complete: true};
     expect(
       (
@@ -109,6 +153,30 @@ it('groups only unfinished tag steps, shrinks retries and keeps a large Entry wh
       ).some((step) => step.targetId === done.targetId),
     ).toBe(false);
   }
+  const failed = entries.slice(0, 6).map(({entryId}, i) => {
+    f.runs.set(entryId, {
+      runId: entryId,
+      status: 'failed',
+      errorCode: 'ai_provider_invalid_response',
+      currentStep:
+        i === 1
+          ? '标签校验失败：labels.1.label:invalid_type'
+          : '标签校验失败：response_json:syntax@420',
+      proposals: [],
+    } as unknown as ProcessingRun);
+    return {...f.step, targetId: entryId, runId: entryId, complete: i === 3};
+  });
+  const retry = {
+    ...f.task,
+    request: {kind: 'document'},
+    state: {phase: 'tags', steps: failed},
+  } as AgentTask;
+  expect(
+    await actions.tagGroup(retry, requireOperationValue(failed[0])),
+  ).toEqual([failed[0], failed[2], failed[4], failed[5]]);
+  expect(
+    await actions.tagGroup(retry, requireOperationValue(failed[1])),
+  ).toEqual([failed[1]]);
   const first = requireOperationValue(entries[0]);
   entries[0] = {...first, value: {...first.value, body: 'x'.repeat(110_000)}};
   const steps: AgentTaskStep[] = entries.map((entry) => ({

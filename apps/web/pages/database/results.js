@@ -43,66 +43,89 @@ function tools() {
     : '用所选资料生成报告';
 }
 export async function showRelations(entryId) {
-  const [response, preview] = await Promise.all([
-    ingestion('topics_list', {entryId}),
-    ingestion('topics_preview', {entryId}),
-  ]);
-  const count = preview.input.entries.length;
-  const budget = response.budget;
-  const active = response.jobs.find((j) =>
-    ['queued', 'running'].includes(j.status),
-  );
-  const canStart =
-    count > 1 && budget && !budget.paused && budget.remainingCny > 0 && !active;
-  const reason = active
-    ? '主题任务已排队，可在总览查看进度。'
-    : count < 2
-      ? '没有足够的候选条目。'
-      : !budget
-        ? '请先在 AI 设置中配置预算。'
-        : budget.paused
-          ? '当前 AI 预算已暂停。'
-          : budget.remainingCny <= 0
-            ? '当前 AI 预算已用完。'
-            : `本次读取 ${count} 个条目，预算余额 ${budget.remainingCny.toFixed(2)} 元。`;
+  // The saved links can be read without calculating candidates for a new topic.
+  const pending = new AbortController();
+  const {signal} = pending;
   openDialog(
     '主题与联系',
-    `<div class="form-footer"><button class="primary-action compact-action" data-generate-topic ${canStart ? '' : 'disabled'}>生成主题</button><a class="quiet-button" href="#/overview">查看任务</a></div><p role="status" data-topic-status>${e(reason)}</p>` +
-      (response.topics.length
-        ? response.topics
-            .map(
-              (t) =>
-                `<article class="search-result"><h3>${e(t.value.name)}</h3><p>${e(t.value.scope)}</p>${t.value.relations
-                  .filter((r) => !r.blocked)
-                  .map(
-                    (r) =>
-                      `<p>${e(r.reason)}<br><button class="quiet-button" data-ref="${r.from.entryId}">查看第一篇</button><button class="quiet-button" data-ref="${r.to.entryId}">查看第二篇</button></p>`,
-                  )
-                  .join('')}</article>`,
-            )
-            .join('')
-        : '<p>暂无已保存的主题与联系</p>'),
-    (root) =>
-      (root.onclick = async (ev) => {
-        const b = ev.target.closest('[data-ref]');
-        if (b) void openEntry(b.dataset.ref);
-        const generate = ev.target.closest('[data-generate-topic]');
-        if (!generate || generate.disabled) return;
-        generate.disabled = true;
-        try {
-          await ingestion('topic_job_start', {
-            scope: {entryId},
-            budgetId: budget.batchId,
-          });
-          root.querySelector('[data-topic-status]').textContent =
-            '主题任务已提交，可在总览查看进度。';
-        } catch (error) {
-          root.querySelector('[data-topic-status]').textContent =
-            failure(error);
-          generate.disabled = false;
-        }
-      }),
+    '<section data-link-content role="status">正在读取联系…</section>',
   );
+  const root = page.root.querySelector('[data-link-content]');
+  root
+    .closest('dialog')
+    .addEventListener('close', () => pending.abort(), {once: true});
+  let response;
+  try {
+    response = await ingestion('topics_list', {entryId}, signal);
+  } catch (error) {
+    if (!signal.aborted) root.textContent = failure(error);
+    return;
+  }
+  if (!root.isConnected || signal.aborted) return;
+  const budget = response.budget;
+  const active = response.jobs.some((j) =>
+    ['queued', 'running'].includes(j.status),
+  );
+  root.removeAttribute('role');
+  root.innerHTML =
+    '<div class="form-footer"><button class="primary-action compact-action" data-generate-topic disabled>生成主题</button><a class="quiet-button" href="#/overview">查看任务</a></div><p role="status" data-topic-status></p>' +
+    (response.topics.length
+      ? response.topics
+          .map(
+            (t) =>
+              `<article class="search-result"><h3>${e(t.value.name)}</h3><p>${e(t.value.scope)}</p>${t.value.relations
+                .filter((r) => !r.blocked)
+                .map(
+                  (r) =>
+                    `<p>${e(r.reason)}<br><button class="quiet-button" data-ref="${r.from.entryId}">查看第一篇</button><button class="quiet-button" data-ref="${r.to.entryId}">查看第二篇</button></p>`,
+                )
+                .join('')}</article>`,
+          )
+          .join('')
+      : '<p>暂无已保存的主题与联系</p>');
+  const status = root.querySelector('[data-topic-status]');
+  const generate = root.querySelector('[data-generate-topic]');
+  root.onclick = (ev) => {
+    const b = ev.target.closest('[data-ref]');
+    if (b) void attempt(() => openEntry(b.dataset.ref), toast);
+  };
+  const disabled = active
+    ? '主题任务已排队，可在总览查看进度。'
+    : !budget
+      ? '请先在 AI 设置中配置预算。'
+      : budget.paused
+        ? '当前 AI 预算已暂停。'
+        : budget.remainingCny <= 0
+          ? '当前 AI 预算已用完。'
+          : '';
+  status.textContent = disabled || '正在查询候选条目…';
+  if (disabled) return;
+  try {
+    const preview = await ingestion('topics_preview', {entryId}, signal);
+    if (!root.isConnected || signal.aborted) return;
+    const count = preview.input.entries.length;
+    status.textContent =
+      count < 2
+        ? '没有足够的候选条目。'
+        : `本次读取 ${count} 个条目，预算余额 ${budget.remainingCny.toFixed(2)} 元。`;
+    generate.disabled = count < 2;
+  } catch (error) {
+    if (!signal.aborted) status.textContent = failure(error);
+    return;
+  }
+  generate.onclick = async () => {
+    generate.disabled = true;
+    try {
+      await ingestion('topic_job_start', {
+        scope: {entryId},
+        budgetId: budget.batchId,
+      });
+      status.textContent = '主题任务已提交，可在总览查看进度。';
+    } catch (error) {
+      status.textContent = failure(error);
+      generate.disabled = false;
+    }
+  };
 }
 export async function openEntry(entryId) {
   const r = await request('entries/query-context', {
@@ -172,11 +195,13 @@ list.addEventListener('click', (ev) => {
     void attempt(async () => {
       const item = newsItems.find((i) => i.snapshotId === b.dataset.news);
       if (!item) return;
+      const signal = page.signal;
       const result = await documentRead(
         item.bodySnapshotId || item.snapshotId,
         lastQuery?.includePrivate === true,
         {request},
       );
+      if (signal.aborted || !b.isConnected) return;
       const url = safeUrl(item.canonicalUri);
       const original = textOf(result.snapshot);
       const heading = /^#\s+([^\r\n]+)\r?\n(?:\r?\n)*/u.exec(original);
@@ -184,9 +209,48 @@ list.addEventListener('click', (ev) => {
         heading?.[1].trim() === item.title
           ? original.slice(heading[0].length)
           : original;
+      const source = url
+        ? `<a class="secondary-action compact-action" href="${e(url)}" target="_blank" rel="noreferrer">查看来源</a>`
+        : '';
+      const convert = result.snapshot.isPrivate
+        ? ''
+        : '<button class="primary-action compact-action" data-to-article>转为文章</button>';
       openDialog(
         item.title,
-        `<p class="field-note">${e(item.source)} · ${e(new Date(item.publishedAt).toLocaleString())}</p><article class="sample-reading"><p>${e(body).replaceAll('\n', '<br>')}</p></article>${url ? `<footer class="form-footer"><a class="secondary-action compact-action" href="${e(url)}" target="_blank" rel="noreferrer">查看来源</a></footer>` : ''}`,
+        `<div class="dialog-form"><p class="field-note">${e(item.source)} · ${e(new Date(item.publishedAt).toLocaleString())}</p><article class="sample-reading"><p>${e(body).replaceAll('\n', '<br>')}</p></article>${source || convert ? `<footer class="form-footer">${source}${convert}</footer>` : ''}</div>`,
+        (root) => {
+          const button = root.querySelector('[data-to-article]');
+          if (!button) return;
+          const visible = () =>
+            !signal.aborted &&
+            button.isConnected &&
+            button.closest('dialog[open]');
+          const update = () => {
+            button.disabled = Boolean(item.articleId);
+            button.textContent = item.articleId ? '已转为文章' : '转为文章';
+          };
+          update();
+          button.onclick = async () => {
+            button.disabled = true;
+            button.textContent = '正在转换…';
+            try {
+              const article = await ingestion('news_to_article', {
+                snapshotId: item.snapshotId,
+              });
+              item.articleId = article.snapshotId;
+              if (visible())
+                toast(
+                  article.status === 'existing'
+                    ? '文章已存在'
+                    : '文章已加入待审核',
+                );
+            } catch (error) {
+              if (visible()) toast(failure(error), {kind: 'error'});
+            } finally {
+              update();
+            }
+          };
+        },
       );
     }, toast);
   if (b.dataset.entry) void attempt(() => openEntry(b.dataset.entry), toast);
@@ -254,7 +318,20 @@ export function invalidateResults(message = '') {
   page.root.querySelector('#result-scope').textContent = '';
 }
 page.onStop(() => {
-  if (active?.read) invalidateResults('搜索已取消，请重新搜索。');
+  if (!active?.read) return;
+  if (!preview) return invalidateResults('搜索已取消，请重新搜索。');
+  // Keep already delivered matches when navigating from a preview to a document.
+  ++serial;
+  active.controller.abort();
+  active = undefined;
+  preview = false;
+  lastQuery = {...lastQuery, retrievalMode: 'lexical'};
+  explanation.textContent = '已保留文字结果。';
+  if (nextCursor)
+    list.insertAdjacentHTML(
+      'beforeend',
+      '<button class="secondary-action compact-action" id="next-results">下一页</button>',
+    );
 });
 function paintEntries(r, append, aggregation) {
   nextCursor = r.nextCursor;
@@ -286,7 +363,7 @@ function paintEntries(r, append, aggregation) {
   empty.hidden = Boolean(list.textContent.trim());
 }
 export async function executeSearch(
-  {mode, evidence, query, question, webQuery, aggregation},
+  {mode, evidence, query, question, webQuery, aggregation, ignorePriceWindow},
   append = false,
 ) {
   const key = JSON.stringify([
@@ -296,6 +373,7 @@ export async function executeSearch(
     question,
     webQuery,
     aggregation,
+    ignorePriceWindow,
     append,
   ]);
   if (active?.key === key) return;
@@ -355,6 +433,7 @@ export async function executeSearch(
         question,
         mode: evidence,
         query,
+        ...(ignorePriceWindow ? {ignorePriceWindow: true} : {}),
         webQuery: evidence === 'local' ? undefined : webQuery,
       });
       if (token !== serial) return;
@@ -388,20 +467,14 @@ export async function executeSearch(
         query.retrievalMode === 'hybrid' &&
         query.text
       ) {
-        first = search({...query, retrievalMode: 'lexical'})
-          .then((r) => {
-            if (
-              token !== serial ||
-              active?.controller !== controller ||
-              !r.items.length
-            )
-              return;
-            preview = true;
-            paintEntries(r, false);
-            explanation.textContent = '正在补充语义结果…';
-            return r;
-          })
-          .catch(() => undefined);
+        const lexical = await search({...query, retrievalMode: 'lexical'});
+        if (token !== serial || controller.signal.aborted) return;
+        if (lexical.items.length) {
+          first = lexical;
+          preview = true;
+          paintEntries(lexical, false);
+          explanation.textContent = '正在补充语义结果…';
+        }
       }
       let r;
       try {
@@ -421,7 +494,7 @@ export async function executeSearch(
             )
           : await search(query);
       } catch (error) {
-        const lexical = await first;
+        const lexical = first;
         if (token !== serial) return;
         if (append) throw error;
         if (!lexical || error.status === 403 || error.status === 401) {

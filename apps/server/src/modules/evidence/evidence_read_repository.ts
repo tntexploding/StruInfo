@@ -77,7 +77,14 @@ export interface EvidenceReadRepositoryPort {
    */
   listSnapshots(
     workspaceId: string,
+    snapshotIds?: readonly string[],
   ): Promise<readonly Readonly<EvidenceSnapshotSummary>[]>;
+
+  visibleSnapshotIds?(
+    workspaceId: string,
+    snapshotIds: readonly string[],
+    includePrivate: boolean,
+  ): Promise<ReadonlySet<string>>;
 
   listSnapshotPage?(
     workspaceId: string,

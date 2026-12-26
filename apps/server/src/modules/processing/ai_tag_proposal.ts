@@ -36,6 +36,7 @@ export interface AiTagProposalProviderPort {
 
   proposeTags(
     entry: Readonly<CurrentInformationEntry>,
+    retryDetail?: string,
   ): Promise<Readonly<AiTagProposalProviderResult>>;
 
   /** One request; each identity retains its own success or validation failure. */

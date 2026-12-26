@@ -49,12 +49,36 @@ const READ_RECENT_RUNS_SQL = sql(
   'LIMIT $2',
 );
 
-const READ_RUN_PROPOSALS_SQL = sql(
+// A later publication of this exact body closes an outstanding split.
+// Derive this on the existing reads, without rescanning all proposals for each publication.
+export const PROPOSAL_FROM_SQL = sql(
+  'FROM struinfo.processing_proposal p',
+  'LEFT JOIN LATERAL (',
+  '  SELECT v.confirmed_at AS replaced_at',
+  '  FROM struinfo.document_publication_version v',
+  '  JOIN struinfo.document_publication_pointer d USING (workspace_id, document_id, publication_id)',
+  "  WHERE p.status = 'pending_review' AND p.proposal_kind = 'split'",
+  '    AND v.workspace_id = p.workspace_id AND v.snapshot_id = p.target_snapshot_id',
+  '    AND v.confirmed_at > p.created_at',
+  '  ORDER BY v.confirmed_at DESC LIMIT 1',
+  ') publication ON true',
+);
+
+export const PROPOSAL_STATUS_SQL =
+  "CASE WHEN replaced_at IS NULL THEN p.status ELSE 'superseded' END AS status";
+
+export const READ_PROPOSALS_SQL = sql(
   'SELECT workspace_id::text, proposal_id::text, run_id::text,',
   '  proposal_ordinal, stage, proposal_kind, target_snapshot_id::text,',
-  '  target_entry_id::text, related_entry_id::text, status, summary,',
-  '  created_at, decided_at',
-  'FROM struinfo.processing_proposal',
+  '  target_entry_id::text, related_entry_id::text, ' +
+    PROPOSAL_STATUS_SQL +
+    ', summary,',
+  '  created_at, COALESCE(decided_at, replaced_at) AS decided_at',
+  PROPOSAL_FROM_SQL,
+);
+
+export const READ_RUN_PROPOSALS_SQL = sql(
+  READ_PROPOSALS_SQL,
   'WHERE workspace_id = $1 AND run_id = ANY($2::uuid[])',
   'ORDER BY run_id, proposal_ordinal',
 );

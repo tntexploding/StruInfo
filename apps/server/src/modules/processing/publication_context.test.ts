@@ -1,13 +1,52 @@
 import {describe, expect, it} from 'vitest';
 import {
+  collectionBodyRanges,
   editorialCollection,
   isPublicationOnly,
   isReferenceOnly,
   mediaChapterRanges,
+  publicationOnlyGroups,
   withoutPublicationContext,
 } from './publication_context.js';
 
 describe('publication context projection', () => {
+  it('excludes a named course announcement only with a signup link', () => {
+    const issue =
+      '# EP15: Storage\n\n## Storage\n\nA device stores a second copy.\n\n' +
+      '## Radio\n\nA receiver measures the signal.\n\n';
+    const offer =
+      '## 🚀 New Course: Radio Design Starts on Oct. 7\n\n' +
+      'The course covers antenna design and receiver calibration.\n\n';
+    const issueWith = (label: string) =>
+      issue + offer + '[' + label + '](https://example.org/course)';
+    expect(collectionBodyRanges(issueWith('Check it out now'))).toEqual(
+      collectionBodyRanges(issue),
+    );
+    expect(collectionBodyRanges(issueWith('Details'))).toHaveLength(3);
+  });
+
+  it.each(['---', '* * *', '___'])(
+    'does not read a %s divider as a standalone link column',
+    (divider) => {
+      const body = 'A verified measurement.';
+      const links = [
+        divider,
+        '# Notes ( permalink )',
+        '- First [https://example.invalid/a](https://example.invalid/a)',
+        '- Second [https://example.invalid/b](https://example.invalid/b)',
+        divider,
+      ].join('\n\n');
+      expect(isPublicationOnly(links)).toBe(true);
+      expect(publicationOnlyGroups([body, links])).toEqual([false, true]);
+      expect(withoutPublicationContext(links)).toContain('First');
+      expect(withoutPublicationContext(body + '\n\n' + links)).not.toContain(
+        'First',
+      );
+      expect(isPublicationOnly(links + '\n\nAdditional explanation.')).toBe(
+        false,
+      );
+    },
+  );
   it('distinguishes a gallery from a captioned image or a data table', () => {
     expect(isPublicationOnly('| ![查看原图](/1) | ![](/2) |')).toBe(true);
     expect(isPublicationOnly('| ![测量结果](/1) | ![](/2) |')).toBe(false);

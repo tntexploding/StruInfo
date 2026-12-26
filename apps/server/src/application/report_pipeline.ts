@@ -1,12 +1,18 @@
 import {createHash} from 'node:crypto';
 import {
   researchOwnerSchemas,
+  noticeQuerySchema,
+  type NoticeQuery,
+  type NoticeRow,
   scheduleSchema,
   type ResearchRepository,
   type ResearchRecord,
   type ResearchValue,
+  type ResearchSettings,
 } from './research_contract.js';
 import type {ReportService} from './report_service.js';
+import type {ReportListQuery, ReportRecord} from './report_contract.js';
+import {visiblePage} from './report_history.js';
 import {ExecutionAuthority} from './execution_authority.js';
 import {OperationError, requireOperationValue} from './operation_error.js';
 import {deriveProcessingRunId} from '../modules/processing/processing_identity.js';
@@ -25,15 +31,76 @@ import {
 import type {CurrentInformationEntry} from '../modules/entries/information_entry_contract.js';
 
 type Notice = Extract<ResearchValue, {kind: 'notice'}>;
+
+export function urgentNewsNotice(
+  config: ResearchSettings['notices'],
+  snapshotId: string,
+  source: string,
+  title: string,
+  body: string,
+  now: string,
+): Notice | undefined {
+  if (
+    !config.enabled ||
+    (config.sources.length &&
+      !config.sources.some((s) =>
+        source.toLowerCase().includes(s.toLowerCase()),
+      ))
+  )
+    return;
+  const text = (title + ' ' + body).toLowerCase();
+  const term = config.urgentTerms.find(
+    (t) => t.trim() && text.includes(t.trim().toLowerCase()),
+  );
+  if (!term) return;
+  const eventKey = hash('news:' + snapshotId);
+  return {
+    kind: 'notice',
+    category: 'content',
+    newsSnapshotId: snapshotId,
+    title: ('快讯 · ' + term + ' · ' + title).slice(0, 4096),
+    entryIds: [],
+    eventKey,
+    fingerprint: eventKey,
+    correction: false,
+    urgent: true,
+    read: false,
+    visibleAt: now,
+    createdAt: now,
+  };
+}
+function publicationMatches(value: Notice, report: ReportRecord) {
+  return (
+    value.category === 'report' &&
+    value.reportId === report.reportId &&
+    value.reportVersion !== undefined &&
+    value.reportVersion <= report.version &&
+    !!value.markdown &&
+    hash(value.markdown) === value.fingerprint &&
+    value.entryIds.length === report.state.sources.length &&
+    value.entryIds.every((id, i) => report.state.sources[i]?.entryId === id)
+  );
+}
+function includedStories(report: ReportRecord) {
+  return report.state.items.flatMap((item) => {
+    const story = item.edited ?? item.draft;
+    return item.included && story ? [story] : [];
+  });
+}
 export class ReportPipeline {
   private closing = false;
+  private lastScan?: {version: number; time: number};
   constructor(
     private readonly deps: {
       workspaceId: string;
       repository: ResearchRepository;
       reports: ReportService;
-      entries: () => Promise<readonly CurrentInformationEntry[]>;
-      eventEntries?: () => Promise<readonly CurrentInformationEntry[]>;
+      entries: (
+        ids?: readonly string[],
+      ) => Promise<readonly CurrentInformationEntry[]>;
+      eventEntries?: (
+        since: string,
+      ) => Promise<readonly CurrentInformationEntry[]>;
       clock?: () => Date;
       budgetStatus: () => Promise<{
         batchId: string;
@@ -63,45 +130,206 @@ export class ReportPipeline {
     if (!(await this.deps.repository.save([{id, expectedVersion, value}])))
       throw new OperationError('conflict', 'research_revision_conflict');
   }
-  async status(a: ExecutionAuthority) {
+  private requireReader(a: ExecutionAuthority) {
     if (a.workspaceId !== this.deps.workspaceId)
       throw new OperationError('forbidden', 'workspace_mismatch');
     a.require('entries.search');
     a.require('processing.read');
-    const [schedules, runs, notices, entries, settings, budget] =
-      await Promise.all([
-        this.deps.repository.list('schedule'),
-        this.deps.repository.list('run'),
-        this.deps.repository.list('notice'),
-        this.deps.entries(),
-        this.deps.repository.read(researchSettingsId(this.deps.workspaceId)),
-        this.deps.budgetStatus(),
-      ]);
-    const visible = new Set(entries.map((e) => e.entryId));
-    const allowed: ResearchRecord[] = [];
-    for (const r of notices) {
-      if (
-        r.value.kind !== 'notice' ||
-        r.value.visibleAt > this.now().toISOString() ||
-        r.value.entryIds.some((id) => !visible.has(id))
-      )
-        continue;
-      if (r.value.reportId) {
-        try {
-          await this.deps.reports.read(a, r.value.reportId);
-        } catch {
-          continue;
-        }
-      }
-      allowed.push(r);
-    }
+  }
+  private async notices(
+    a: ExecutionAuthority,
+    query: NoticeQuery & ReportListQuery,
+  ) {
+    this.requireReader(a);
+    const now = this.now().toISOString();
+    return visiblePage(
+      query,
+      (after, limit) =>
+        this.deps.repository.noticePage({...query, after, limit}, now),
+      async (rows) => {
+        const ids = rows.flatMap((r) =>
+          r.notice.value.category === 'content' ? r.notice.value.entryIds : [],
+        );
+        const [reports, entries] = await Promise.all([
+          this.deps.reports.visibleReports(
+            a,
+            rows.flatMap((r) => (r.report ? [r.report] : [])),
+          ),
+          ids.length ? this.deps.entries([...new Set(ids)]) : [],
+        ]);
+        const visible = new Set(
+          entries.filter((e) => !e.value.isPrivate).map((e) => e.entryId),
+        );
+        return (row: NoticeRow) => {
+          const {
+            report,
+            notice: {value},
+          } = row;
+          if (value.category === 'content')
+            return !value.reportId &&
+              !value.entryIds.some((id) => !visible.has(id))
+              ? row
+              : undefined;
+          if (
+            report &&
+            reports.has(report.reportId) &&
+            publicationMatches(value, report)
+          )
+            return row;
+          return undefined;
+        };
+      },
+      (r) => ({at: r.notice.value.visibleAt, id: r.notice.id}),
+    );
+  }
+  async status(a: ExecutionAuthority, query: NoticeQuery = {}) {
+    this.requireReader(a);
+    const [schedules, runs, page, settings, budget] = await Promise.all([
+      this.deps.repository.list('schedule'),
+      this.deps.repository.list('run'),
+      this.notices(a, query),
+      this.deps.repository.read(researchSettingsId(this.deps.workspaceId)),
+      this.deps.budgetStatus(),
+    ]);
     return {
       settings: settingsFromRecord(settings),
       settingsVersion: settings?.version ?? 0,
       budget,
       schedules,
       runs: runs.slice(0, 100),
-      notices: allowed.slice(0, 100),
+      notices: page.items.map(({notice}) => {
+        if (!query.summaryOnly) return notice;
+        const value = {...notice.value};
+        delete value.markdown;
+        delete value.stories;
+        return {...notice, value};
+      }),
+      nextCursor: page.nextCursor,
+    };
+  }
+  async publications(a: ExecutionAuthority, query: ReportListQuery) {
+    const page = await this.notices(a, {
+      ...query,
+      view: 'published',
+      limit: query.limit ?? 20,
+    });
+    return {
+      reports: page.items.map(({notice, report}) => {
+        const {value} = notice;
+        if (!report) throw new OperationError('rejected', 'notice_missing');
+        const {state} = report;
+        return {
+          reportId: value.reportId,
+          version: value.reportVersion,
+          publishedVersion: value.reportVersion,
+          title: value.title,
+          kind: state.request.kind,
+          period: state.period,
+          date: state.request.date,
+          status: 'published',
+          publishedAt: value.createdAt,
+          read: value.read,
+          correction: value.correction,
+          noticeId: notice.id,
+          noticeVersion: notice.version,
+          itemCount:
+            value.stories?.length ??
+            (value.reportVersion === report.version
+              ? includedStories(report).length
+              : null),
+        };
+      }),
+      nextCursor: page.nextCursor,
+    };
+  }
+  async publication(
+    a: ExecutionAuthority,
+    reportId: string,
+    version: number,
+    exporting: boolean,
+  ) {
+    this.requireReader(a);
+    const record = await this.deps.repository.read(
+      this.id('publication:' + reportId + ':' + String(version)),
+    );
+    const value = record?.value;
+    if (
+      !record ||
+      value?.kind !== 'notice' ||
+      value.reportVersion !== version ||
+      !value.markdown ||
+      value.visibleAt > this.now().toISOString()
+    )
+      throw new OperationError('rejected', 'notice_missing');
+    const {report, staleSources} = await this.deps.reports.read(a, reportId);
+    if (!publicationMatches(value, report))
+      throw new OperationError('rejected', 'notice_missing');
+    const {request, period, sources} = report.state;
+    const markdown = value.markdown;
+    if (exporting && staleSources.length)
+      throw new OperationError('conflict', 'report_sources_changed');
+    if (exporting)
+      return {
+        fileName:
+          request.kind + '-' + period.from + '-v' + String(version) + '.md',
+        markdown: value.markdown,
+      };
+    // Old notices only have Markdown. Never reconstruct an old edition from newer edits.
+    const stories =
+      value.stories ??
+      (report.version === version ? includedStories(report) : undefined);
+    const cited = new Set(
+      stories?.flatMap((s) => s.points.flatMap((p) => p.sources)),
+    );
+    return {
+      report: {
+        reportId,
+        version,
+        publishedVersion: version,
+        publishedAt: value.createdAt,
+        state: {
+          title: value.title,
+          request: {kind: request.kind, date: request.date},
+          period,
+          status: 'published',
+          items: stories?.map((edited) => ({included: true, edited})) ?? [],
+          sources: sources
+            .filter((s) =>
+              stories ? cited.has(s.handle) : markdown.includes(s.entryId),
+            )
+            .map(
+              ({
+                handle,
+                title,
+                entryId,
+                revision,
+                snapshotId,
+                sourceKey,
+                frozenText,
+                excerpt,
+                excerptStart,
+                url,
+              }) => ({
+                handle,
+                title,
+                entryId,
+                revision,
+                snapshotId,
+                sourceKey,
+                frozenText,
+                excerpt,
+                excerptStart,
+                url,
+              }),
+            ),
+          ...(stories ? {} : {markdown: value.markdown}),
+        },
+      },
+      staleSources,
+      noticeId: record.id,
+      noticeVersion: record.version,
+      read: value.read,
+      correction: value.correction,
     };
   }
   async execute(
@@ -109,7 +337,8 @@ export class ReportPipeline {
     name: string,
     input: unknown,
   ): Promise<unknown> {
-    if (name === 'report_pipeline_status') return this.status(a);
+    if (name === 'report_pipeline_status')
+      return this.status(a, noticeQuerySchema.parse(input));
     this.owner(a);
     switch (name) {
       case 'research_settings_save': {
@@ -138,12 +367,7 @@ export class ReportPipeline {
           throw new OperationError('invalid_input', 'invalid_timezone');
         if (s.enabled && s.request.composition !== 'collection') {
           const b = await this.deps.budgetStatus();
-          if (
-            !b ||
-            b.paused ||
-            b.remainingCny <= 0 ||
-            b.batchId !== s.request.batchId
-          )
+          if (!b || b.paused || b.remainingCny <= 0)
             throw new OperationError('rejected', 'report_budget_required');
         }
         await this.deps.repository.withLock(async () => {
@@ -168,6 +392,8 @@ export class ReportPipeline {
         if (r?.value.kind !== 'notice')
           throw new OperationError('rejected', 'notice_missing');
         await this.save(r.id, q.expectedVersion, {...r.value, read: true});
+        if (q.receiptOnly)
+          return {id: r.id, version: q.expectedVersion + 1, read: true};
         return this.status(a);
       }
       default:
@@ -196,16 +422,17 @@ export class ReportPipeline {
           reportId,
           reportVersion: version,
           markdown: output.markdown,
+          stories: includedStories(report),
           eventKey: 'report:' + reportId,
           fingerprint: hash(output.markdown),
-          correction: (await this.deps.repository.list('notice')).some(
-            (n) => n.value.kind === 'notice' && n.value.reportId === reportId,
-          ),
+          correction: await this.deps.repository.hasPublication(reportId),
           urgent: false,
           read: false,
           visibleAt: now,
           createdAt: now,
         };
+      if (Buffer.byteLength(JSON.stringify(value)) > 1048576)
+        delete value.stories;
       await this.save(id, 0, value);
       return this.deps.repository.read(id);
     });
@@ -340,11 +567,31 @@ export class ReportPipeline {
     const watchSince = settingsRow.value.watchSince;
     const config = settingsRow.value.settings.notices,
       now = this.now();
-    const entries = await (this.deps.eventEntries?.() ?? this.deps.entries());
+    // Revisit a short overlap for commits in flight. A restart replays from watchSince.
+    const previous =
+      this.lastScan?.version === settingsRow.version ? this.lastScan.time : 0;
+    if (
+      previous &&
+      now.getTime() - previous < 15000 &&
+      now.getTime() >= previous
+    )
+      return;
+    const since = new Date(
+      Math.max(
+        Date.parse(watchSince),
+        Math.min(now.getTime(), previous) - 60000,
+      ),
+    ).toISOString();
+    const entries = await (this.deps.eventEntries?.(since) ??
+      this.deps.entries());
+    if (!entries.length) {
+      this.lastScan = {version: settingsRow.version, time: now.getTime()};
+      return;
+    }
     await this.deps.repository.withLock(async () => {
       const latest = await this.deps.repository.read(settingsRow.id);
       if (latest?.version !== settingsRow.version) return;
-      const notices = await this.deps.repository.list('notice');
+      const notices = await this.deps.repository.list('notice', 'content');
       const groups = new Map<string, CurrentInformationEntry[]>();
       for (const e of entries) {
         if (e.capturedAt < watchSince || e.value.isPrivate) continue;
@@ -430,6 +677,7 @@ export class ReportPipeline {
           nextVisible = at.getTime() + config.intervalMinutes * 60000;
       }
     });
+    this.lastScan = {version: settingsRow.version, time: now.getTime()};
   }
   private isClosing() {
     return this.closing;

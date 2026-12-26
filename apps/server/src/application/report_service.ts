@@ -19,6 +19,8 @@ import {
   reportRequestSchema,
   reportStorySchema,
   type ReportEdit,
+  type ReportRecord,
+  type ReportListQuery,
   type ReportRepository,
   type ReportRequest,
   type ReportProvider,
@@ -26,6 +28,7 @@ import {
 } from './report_contract.js';
 import {renderReportMarkdown, validateReportState} from './report_content.js';
 import {freezeReportReading, selectReportSources} from './report_selection.js';
+import {visiblePage} from './report_history.js';
 
 export class ReportService {
   readonly #running = new Map<string, Promise<void>>();
@@ -43,13 +46,22 @@ export class ReportService {
         request: ReportRequest,
         entries: readonly CurrentInformationEntry[],
       ) => Promise<readonly CurrentInformationEntry[]>;
-      withBudget?: <T>(batchId: string, action: () => Promise<T>) => Promise<T>;
+      checkBudget?: () => Promise<void>;
       checkModelCall?: () => Promise<void>;
       checkOperations?: () => Promise<void>;
     },
   ) {}
 
-  private async current(entryIds?: readonly string[]) {
+  private currentSources(sources: ReportState['sources']) {
+    return this.current(
+      [...new Set(sources.map((s) => s.entryId))],
+      [...new Set(sources.map((s) => s.intakeSnapshotId))],
+    );
+  }
+  private async current(
+    entryIds?: readonly string[],
+    intakeIds?: readonly string[],
+  ) {
     const [entries, intake] = await Promise.all([
       entryIds && this.deps.entries.loadCurrentEntriesByIds
         ? this.deps.entries.loadCurrentEntriesByIds(
@@ -58,7 +70,7 @@ export class ReportService {
             entryIds,
           )
         : this.deps.entries.loadCurrentEntries(this.deps.workspaceId, false),
-      this.deps.intake.list(),
+      this.deps.intake.list(undefined, intakeIds),
     ]);
     return {
       entries: new Map(
@@ -122,10 +134,11 @@ export class ReportService {
         throw new OperationError('conflict', 'idempotency_conflict');
       return this.read(authority, reportId);
     }
+    if (request.composition === 'ai') await this.deps.checkBudget?.();
     const selected = await this.preview(authority, request);
     if (!selected.sources.length)
       throw new OperationError('rejected', 'no_report_sources');
-    const frozen = await this.current(selected.sources.map((s) => s.entryId));
+    const frozen = await this.currentSources(selected.sources);
     const limit = Math.min(
       12000,
       Math.floor(90000 / Math.max(1, selected.sources.length)),
@@ -214,35 +227,22 @@ export class ReportService {
     }
     return this.read(authority, reportId);
   }
-  public async list(authority: ExecutionAuthority, prioritizeActive = false) {
+  public async visibleReports(
+    authority: ExecutionAuthority,
+    rows: readonly ReportRecord[],
+  ) {
     authority.require('processing.read');
     authority.require('entries.search');
-    const rows = await this.deps.repository.list(prioritizeActive);
-    // Overview polling only needs the sources of the returned reports.
-    const data = await this.current([
-      ...new Set(rows.flatMap((r) => r.state.sources.map((s) => s.entryId))),
-    ]);
-    const reports = [];
+    if (authority.workspaceId !== this.deps.workspaceId)
+      throw new OperationError('forbidden', 'workspace_mismatch');
+    const visible = new Map<string, string[]>();
+    if (!rows.length) return visible;
+    const data = await this.currentSources(
+      rows.flatMap((r) => r.state.sources),
+    );
     for (const r of rows) {
       try {
-        const stale = this.checkSources(r.state, data);
-        reports.push({
-          reportId: r.reportId,
-          version: r.version,
-          title: r.state.title,
-          kind: r.state.request.kind,
-          period: r.state.period,
-          status: r.state.status,
-          createdAt: r.createdAt,
-          updatedAt: r.updatedAt,
-          itemCount: r.state.items.filter((i) => i.included).length,
-          stale: stale.length > 0,
-          active: this.#running.has(r.reportId),
-          errorCode: r.state.errorCode,
-          planned: r.state.planned,
-          completedItemCount: r.state.items.filter((i) => i.draft ?? i.edited)
-            .length,
-        });
+        visible.set(r.reportId, this.checkSources(r.state, data));
       } catch (error) {
         if (
           !(error instanceof OperationError) ||
@@ -251,7 +251,54 @@ export class ReportService {
           throw error;
       }
     }
-    return {reports, model: this.deps.provider?.model ?? null};
+    return visible;
+  }
+  public async list(
+    authority: ExecutionAuthority,
+    prioritizeActive = false,
+    query: ReportListQuery = {},
+  ) {
+    authority.require('processing.read');
+    authority.require('entries.search');
+    const page = await visiblePage(
+      query,
+      (after, limit) =>
+        this.deps.repository.list(prioritizeActive, {...query, after, limit}),
+      async (rows) => {
+        const visible = await this.visibleReports(authority, rows);
+        return (r) => {
+          const stale = visible.get(r.reportId);
+          if (!stale) return;
+          return {
+            reportId: r.reportId,
+            version: r.version,
+            title: r.state.title,
+            kind: r.state.request.kind,
+            period: r.state.period,
+            status: r.state.status,
+            createdAt: r.createdAt,
+            updatedAt: r.updatedAt,
+            itemCount: r.state.items.filter((i) => i.included).length,
+            stale: stale.length > 0,
+            active: this.#running.has(r.reportId),
+            errorCode: r.state.errorCode,
+            planned: r.state.planned,
+            completedItemCount: r.state.items.filter((i) => i.draft ?? i.edited)
+              .length,
+          };
+        };
+      },
+      (r) => ({
+        at: r.updatedAt,
+        id: r.reportId,
+        ...(prioritizeActive ? {priority: r.priority ?? 0} : {}),
+      }),
+    );
+    return {
+      reports: page.items,
+      nextCursor: page.nextCursor,
+      model: this.deps.provider?.model ?? null,
+    };
   }
   public async read(authority: ExecutionAuthority, reportId: string) {
     authority.require('processing.read');
@@ -259,7 +306,7 @@ export class ReportService {
     const report = await this.get(reportId);
     const staleSources = this.checkSources(
       report.state,
-      await this.current(report.state.sources.map((s) => s.entryId)),
+      await this.currentSources(report.state.sources),
     );
     return {
       report,
@@ -287,6 +334,7 @@ export class ReportService {
       throw new OperationError('rejected', 'report_call_budget_exhausted');
     if (report.state.model && report.state.model !== provider.model)
       throw new OperationError('conflict', 'report_model_changed');
+    await this.deps.checkBudget?.();
     const state = {
       ...report.state,
       status: 'queued' as const,
@@ -406,7 +454,7 @@ export class ReportService {
     const {report} = await this.read(authority, reportId);
     this.checkSources(
       report.state,
-      await this.current(report.state.sources.map((s) => s.entryId)),
+      await this.currentSources(report.state.sources),
       true,
     );
     if (
@@ -435,7 +483,7 @@ export class ReportService {
       throw new OperationError('conflict', 'stale_report_version');
     this.checkSources(
       r.state,
-      await this.current(r.state.sources.map((s) => s.entryId)),
+      await this.currentSources(r.state.sources),
       true,
     );
     return r;
@@ -471,9 +519,7 @@ export class ReportService {
           if (!['queued', 'running'].includes(record.state.status)) return;
           if (this.#closing)
             throw new OperationError('rejected', 'report_interrupted');
-          const data = await this.current(
-            record.state.sources.map((s) => s.entryId),
-          );
+          const data = await this.currentSources(record.state.sources);
           this.checkSources(record.state, data, true);
           const state = structuredClone(record.state),
             provider = this.deps.provider;
@@ -504,25 +550,21 @@ export class ReportService {
           unsentCall = true;
           if (!state.planned) {
             const plan = reportPlanSchema.parse(
-              await this.modelCall(state, () =>
-                provider.plan({
-                  kind: state.request.kind,
-                  sources: state.sources.map((s) => ({
-                    handle: s.handle,
-                    title: s.title,
-                    excerpt: s.excerpt,
-                    keywords: s.keywords,
-                    reason: s.reason,
-                    ...(s.receivedDate ? {receivedDate: s.receivedDate} : {}),
-                    ...(s.publishedDate
-                      ? {publishedDate: s.publishedDate}
-                      : {}),
-                    ...(s.publicationInferred !== undefined
-                      ? {publicationInferred: s.publicationInferred}
-                      : {}),
-                  })),
-                }),
-              ),
+              await provider.plan({
+                kind: state.request.kind,
+                sources: state.sources.map((s) => ({
+                  handle: s.handle,
+                  title: s.title,
+                  excerpt: s.excerpt,
+                  keywords: s.keywords,
+                  reason: s.reason,
+                  ...(s.receivedDate ? {receivedDate: s.receivedDate} : {}),
+                  ...(s.publishedDate ? {publishedDate: s.publishedDate} : {}),
+                  ...(s.publicationInferred !== undefined
+                    ? {publicationInferred: s.publicationInferred}
+                    : {}),
+                })),
+              }),
             );
             state.items = [];
             state.otherGroups = [];
@@ -541,54 +583,50 @@ export class ReportService {
             if (!item)
               throw new OperationError('rejected', 'invalid_report_state');
             item.draft = reportStorySchema.parse(
-              await this.modelCall(state, () =>
-                provider.summarize({
-                  kind: state.request.kind,
-                  title: item.group.title,
-                  period: state.period,
-                  timeField: state.request.timeField,
-                  sources: item.group.sources.map((handle) => {
-                    const source = state.sources.find(
-                      (s) => s.handle === handle,
+              await provider.summarize({
+                kind: state.request.kind,
+                title: item.group.title,
+                period: state.period,
+                timeField: state.request.timeField,
+                sources: item.group.sources.map((handle) => {
+                  const source = state.sources.find((s) => s.handle === handle);
+                  const entry = source
+                    ? data.entries.get(source.entryId)
+                    : undefined;
+                  if (!entry)
+                    throw new OperationError(
+                      'rejected',
+                      'report_sources_unavailable',
                     );
-                    const entry = source
-                      ? data.entries.get(source.entryId)
-                      : undefined;
-                    if (!entry)
-                      throw new OperationError(
-                        'rejected',
-                        'report_sources_unavailable',
-                      );
-                    return {
-                      handle,
-                      title: source?.title ?? entry.value.titlePath,
-                      text: source?.frozenText ?? entry.value.body,
-                      textTruncated: source?.textTruncated ?? false,
-                      ...(source?.excerptStart
-                        ? {excerptStart: source.excerptStart}
-                        : {}),
-                      ...(source?.claimReview
-                        ? {claimReview: source.claimReview}
-                        : {}),
-                      ...(source?.receivedDate
-                        ? {receivedDate: source.receivedDate}
-                        : {}),
-                      ...(source?.publishedDate
-                        ? {publishedDate: source.publishedDate}
-                        : {}),
-                      ...(source?.publicationInferred !== undefined
-                        ? {publicationInferred: source.publicationInferred}
-                        : {}),
-                    };
-                  }),
+                  return {
+                    handle,
+                    title: source?.title ?? entry.value.titlePath,
+                    text: source?.frozenText ?? entry.value.body,
+                    textTruncated: source?.textTruncated ?? false,
+                    ...(source?.excerptStart
+                      ? {excerptStart: source.excerptStart}
+                      : {}),
+                    ...(source?.claimReview
+                      ? {claimReview: source.claimReview}
+                      : {}),
+                    ...(source?.receivedDate
+                      ? {receivedDate: source.receivedDate}
+                      : {}),
+                    ...(source?.publishedDate
+                      ? {publishedDate: source.publishedDate}
+                      : {}),
+                    ...(source?.publicationInferred !== undefined
+                      ? {publicationInferred: source.publicationInferred}
+                      : {}),
+                  };
                 }),
-              ),
+              }),
             );
           }
           unsentCall = false;
           this.checkSources(
             state,
-            await this.current(state.sources.map((s) => s.entryId)),
+            await this.currentSources(state.sources),
             true,
           );
           await this.save(id, record.version, state);
@@ -604,7 +642,10 @@ export class ReportService {
           await this.save(id, latest.version, {
             ...latest.state,
             status: 'queued',
-            errorCode: error.code,
+            errorCode:
+              error.code === 'ai_batch_budget_paused'
+                ? 'report_budget_required'
+                : error.code,
             calls: latest.state.calls - (unsentCall ? 1 : 0),
           });
           return;
@@ -620,12 +661,6 @@ export class ReportService {
         });
       }
     });
-  }
-  private modelCall<T>(state: ReportState, call: () => Promise<T>): Promise<T> {
-    if (!state.request.batchId) return call();
-    if (!this.deps.withBudget)
-      throw new OperationError('rejected', 'report_budget_required');
-    return this.deps.withBudget(state.request.batchId, call);
   }
   public stop() {
     this.#closing = true;

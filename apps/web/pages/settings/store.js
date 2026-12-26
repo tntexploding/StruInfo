@@ -1,32 +1,29 @@
 import {request, ingestion, price, research} from './api.js';
+import {ApiError, research as confirmResearch} from '../../runtime/api.js';
 import {saveAppearance, localAppearance} from '../../runtime/environment.js';
 import {savePreference, preference} from '../../runtime/preferences.js';
 import {defaults} from './supported-settings.js';
 import {settingSources} from './extra-settings.js';
 import {settingsEndpoints, prepareSettingsRequest} from './contract-map.js';
 export const context = {};
-export async function loadSettings(onGroup = () => {}, only) {
-  const s = structuredClone(defaults),
-    pending = new Map();
-  const loaders = {
-    ui: () => request('preferences/interface'),
-    ai: () => price('ai_price_status'),
-    ing: () => ingestion('ingestion_status'),
-    words: () => ingestion('annotation_vocabulary'),
-    review: () => request('preferences/recommendations'),
-    net: () => research('research_status'),
-    split: () => request('entries/split-rules/profile'),
-    workspace: () => request('workspace'),
-    system: () => ingestion('system_status'),
-    sources: () => request('source-subscriptions'),
+async function readNetwork(read) {
+  const net = await read('research_status');
+  context.research = net;
+  return {
+    ...net.settings,
+    notices: {
+      ...net.settings.notices,
+      sources: net.settings.notices.sources.join('\n'),
+      urgentTerms: net.settings.notices.urgentTerms.join('\n'),
+    },
   };
-  const read = (name) => {
-    if (!pending.has(name)) pending.set(name, loaders[name]());
-    return pending.get(name);
-  };
+}
+export async function loadSettings(section) {
+  if (section === 'network') return readNetwork(research);
+  const s = structuredClone(defaults);
   const groups = {
     appearance: async () => {
-      const ui = await read('ui');
+      const ui = await request('preferences/interface');
       context.ui = ui.preferences;
       Object.assign(s.appearance, localAppearance, {
         theme: ui.preferences.theme,
@@ -37,10 +34,12 @@ export async function loadSettings(onGroup = () => {}, only) {
       );
     },
     ai: async () => {
-      const [ai, ing] = await Promise.all([read('ai'), read('ing')]);
+      const [ai, ing] = await Promise.all([
+        price('ai_price_status'),
+        ingestion('ingestion_status', {view: 'policy'}),
+      ]);
       context.ai = ai.policy;
       context.price = ai;
-      context.model = ing.policy.settings.model || '';
       Object.assign(s.ai, {
         operationsAllowed: ai.policy.operationsAllowed !== false,
         backgroundPaused: ai.policy.backgroundPaused === true,
@@ -48,6 +47,10 @@ export async function loadSettings(onGroup = () => {}, only) {
         maxConcurrentRequests: ai.policy.maxConcurrentRequests ?? 1,
         automaticRetryLimit: ai.policy.automaticRetryLimit ?? 0,
         priceEnabled: ai.policy.enabled,
+        answerLimitCny: ai.policy.answerLimitCny ?? 0,
+        reportLimitCny: ai.policy.reportLimitCny ?? 0,
+        answerSpentCny: ai.spending?.answer?.spentCny ?? 0,
+        reportSpentCny: ai.spending?.report?.spentCny ?? 0,
         connection: ing.modelConfigured ? '模型已配置' : '模型未配置',
         embedding: structuredClone(
           ai.policy.embedding ?? defaults.ai.embedding,
@@ -58,25 +61,35 @@ export async function loadSettings(onGroup = () => {}, only) {
     },
     automation: async () => {
       const [ing, split, sources] = await Promise.all([
-        read('ing'),
-        read('split'),
-        read('sources'),
+        ingestion('ingestion_status', {view: 'policy'}),
+        request('entries/split-rules/profile'),
+        request('source-subscriptions'),
       ]);
+      context.model = ing.policy.settings.model || '';
       context.ingestion = ing.policy;
       context.split = split.profile;
-      context.subscriptionIds = sources.subscriptions.map(
-        (x) => x.subscriptionId,
+      const articles = sources.subscriptions.filter(
+        (x) => x.receiving?.contentMode !== 'news',
       );
+      context.subscriptionIds = articles.map((x) => x.subscriptionId);
       settingSources.splice(
         0,
         settingSources.length,
-        ...sources.subscriptions.map((x) => ({
+        ...articles.map((x) => ({
           id: x.subscriptionId,
           name: x.label,
         })),
       );
       const p = ing.policy.settings;
+      // Preserve earlier selections if a source switches back to articles.
+      context.savedNewsIds = sources.subscriptions
+        .filter((x) => x.receiving?.contentMode === 'news')
+        .map((x) => x.subscriptionId)
+        .filter((id) => p.subscriptionIds.includes(id));
       Object.assign(s.automation, p, {
+        subscriptionIds: p.subscriptionIds.filter(
+          (id) => !context.savedNewsIds.includes(id),
+        ),
         review: Boolean(p.intake),
         split: Object.fromEntries(
           Object.entries(split.profile).filter(([k]) => k !== 'revision'),
@@ -91,8 +104,8 @@ export async function loadSettings(onGroup = () => {}, only) {
     },
     vocabulary: async () => {
       const [words, review] = await Promise.all([
-        read('words'),
-        read('review'),
+        ingestion('annotation_vocabulary'),
+        request('preferences/recommendations'),
       ]);
       context.vocabulary = words.vocabulary;
       context.association = review.associationPolicy;
@@ -111,21 +124,10 @@ export async function loadSettings(onGroup = () => {}, only) {
         ),
       });
     },
-    network: async () => {
-      const net = await read('net');
-      context.research = net;
-      Object.assign(s.network, net.settings, {
-        notices: {
-          ...net.settings.notices,
-          sources: net.settings.notices.sources.join('\n'),
-          urgentTerms: net.settings.notices.urgentTerms.join('\n'),
-        },
-      });
-    },
     data: async () => {
       const [workspace, system] = await Promise.all([
-        read('workspace'),
-        read('system'),
+        request('workspace'),
+        ingestion('system_status'),
       ]);
       s.data = {
         connected: true,
@@ -134,20 +136,8 @@ export async function loadSettings(onGroup = () => {}, only) {
       };
     },
   };
-  await Promise.all(
-    Object.entries(groups)
-      .filter(([id]) => !only || id === only)
-      .map(async ([id, load]) => {
-        try {
-          await load();
-          onGroup(id, {status: 'ready', value: s[id]});
-        } catch (error) {
-          if (error.name !== 'AbortError')
-            onGroup(id, {status: 'error', error});
-        }
-      }),
-  );
-  return s;
+  await groups[section]();
+  return s[section];
 }
 export async function saveSettings(section, value, previous) {
   let completed = 0;
@@ -172,6 +162,7 @@ export async function saveSettings(section, value, previous) {
           'price',
           'queue',
           'assistant',
+          'spending',
           'embedding',
         ].includes(endpoint.id)
       )
@@ -181,7 +172,31 @@ export async function saveSettings(section, value, previous) {
       if (endpoint.id === 'vocabulary') context.vocabulary = result.vocabulary;
       if (endpoint.id === 'association') context.association = result.policy;
       if (endpoint.id === 'exploration') context.exploration = result.policy;
-      if (endpoint.id === 'research') context.research = result;
+      if (endpoint.id === 'research') {
+        // The write returns report pipeline status. Only research_status has
+        // the version and settings used for the next edit.
+        let actual;
+        try {
+          // Finish confirming a write even if the user has left the page.
+          actual = await readNetwork(confirmResearch);
+        } catch {
+          throw new ApiError('未能读回联网设置，请重新读取。', {
+            kind: 'unknown',
+          });
+        }
+        const readback = prepareSettingsRequest('research', actual, context)
+          .body.input;
+        if (
+          readback.expectedVersion !== result.settingsVersion ||
+          readback.expectedVersion !== plan.body.input.expectedVersion + 1 ||
+          JSON.stringify(readback.settings) !==
+            JSON.stringify(plan.body.input.settings)
+        )
+          throw new ApiError('联网设置已变化，请重新读取。', {
+            kind: 'conflict',
+          });
+        return actual;
+      }
       for (const key of endpoint.fields)
         previous[key] = structuredClone(value[key]);
       completed++;
@@ -195,6 +210,7 @@ export async function saveSettings(section, value, previous) {
       savePreference('reading', layout);
       saveAppearance(value);
     }
+    return value;
   } catch (error) {
     error.completedGroups = completed;
     throw error;

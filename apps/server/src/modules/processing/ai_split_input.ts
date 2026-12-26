@@ -2,12 +2,15 @@ import type {
   MaterializedEvidenceFragment,
   MaterializedEvidenceSnapshot,
 } from '../entries/information_entry.js';
+import {markdownSentences} from './markdown_sentences.js';
 import {MAXIMUM_AI_SPLIT_FRAGMENTS} from './ai_split_proposal.js';
 import {editorialLinkNotes, linkedRecommendation} from './editorial_links.js';
 import {
   bareReference,
   editorialCollection,
+  collectionBodyRanges,
   publicationOnlyGroups,
+  trimCollectionDividers,
 } from './publication_context.js';
 
 /** A whole-document evidence anchor can retain exact ranges around Markdown
@@ -15,13 +18,25 @@ import {
 export function splitInputPackets(
   fragments: readonly MaterializedEvidenceFragment[],
   snapshot?: Readonly<MaterializedEvidenceSnapshot>,
-) {
+  ranges = fragments.length === 1 && fragments[0]?.nodeKind === 'document'
+    ? (collectionBodyRanges(fragments[0].selectedText) ?? null)
+    : null,
+): (MaterializedEvidenceFragment & {collectionTitle?: string})[][] {
   const whole =
     fragments.length === 1 && fragments[0]?.nodeKind === 'document'
       ? fragments[0]
       : undefined;
   if (!whole || !snapshot) return splitReadingPackets(fragments);
   const points = Array.from(whole.selectedText);
+  if (ranges)
+    return ranges.map(({title, start, end}) => [
+      {
+        ...whole,
+        selectedText: points.slice(start, end).join(''),
+        codePointRange: {start, end},
+        collectionTitle: title,
+      },
+    ]);
   const leaves =
     snapshot.structures[0]?.fragments.filter(
       (f) => f.nodeKind !== 'document',
@@ -76,20 +91,9 @@ export function linkedSentenceParts(kind: string, text: string): string[] {
     !text.includes('](http')
   )
     return [text];
-  // Mask link targets so punctuation in URLs cannot create sentence boundaries.
-  const masked = text.replace(
-    /\]\(https?:\/\/[^\s)]+\)/gu,
-    (match) => '](' + 'x'.repeat(match.length - 3) + ')',
-  );
-  const spans = [
-    ...new Intl.Segmenter('en', {granularity: 'sentence'}).segment(masked),
-  ];
-  const parts = spans.map((span, index) =>
-    text.slice(span.index, spans[index + 1]?.index),
-  );
   const choices: string[] = [];
   let linked = false;
-  for (const part of parts) {
+  for (const part of markdownSentences(text)) {
     const hasLink = /\]\(https?:\/\//u.test(part);
     const newReport =
       /^(?:(?:Also|Meanwhile|Separately|Elsewhere|Additionally|In other news)\b|此外|另外|另一方面)/iu.test(
@@ -140,9 +144,20 @@ export function splitReadingPackets(
   // Large sources retain the existing chapter/item grouping, without losing
   // explicit linked or bold item starts. No source text is dropped to fit.
   const packets: MaterializedEvidenceFragment[][] = [];
-  const hasChapters =
-    fragments.filter((f) => /^\s*#{1,6}\s+/u.test(f.selectedText)).length > 1;
+  // A leaf includes the gap before it, including Markdown dividers. Retain
+  // those bytes in the evidence and use the parsed heading as the cut.
+  const headings = new Set(
+    fragments.filter(
+      (f) =>
+        f.nodeKind === 'heading' ||
+        /^#{1,6}[ \t]+\S/u.test(trimCollectionDividers(f.selectedText)),
+    ),
+  );
   const numbered = (text: string) =>
+    // A chart tick or a row of decimals is data. Keep "1.2 Section" as a cut.
+    !/^\s*\d{1,3}[.．]\d+%?(?:[ \t]*(?:\r?\n|$)|[ \t]+[+−-]?\d+[.．]\d)/u.test(
+      text,
+    ) &&
     /^\s*(?:(?:\d{1,3}[、.)．]|[（(]\d{1,3}[)）])(?:\s*\S|[ \t]*$)|[-+*]\s+\[[^\]\n]+\]\()/u.test(
       text,
     );
@@ -165,20 +180,18 @@ export function splitReadingPackets(
     const previous = packets.at(-1);
     const first = previous?.[0];
     const last = previous?.at(-1);
-    const heading = /^\s*#{1,6}\s+/u.test(fragment.selectedText);
     const join =
       previous &&
       first &&
       last &&
       fragment.nodeKind !== 'section' &&
       last.nodeKind !== 'section' &&
-      !heading &&
+      !headings.has(fragment) &&
       !(hasNumberedItems && numbered(fragment.selectedText)) &&
       !(hasNamedItems && namedItem(fragment)) &&
-      ((hasChapters && /^\s*#{1,6}\s+/u.test(first.selectedText)) ||
+      (((headings.size > 1 || previous.length === 1) && headings.has(first)) ||
         (hasNumberedItems && numbered(first.selectedText)) ||
         (hasNamedItems && namedItem(first)) ||
-        (previous.length === 1 && /^\s*#{1,6}\s+/u.test(first.selectedText)) ||
         attachedIllustration(fragment, last));
     if (join) previous.push(fragment);
     else packets.push([fragment]);

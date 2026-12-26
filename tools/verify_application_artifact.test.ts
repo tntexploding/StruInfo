@@ -19,6 +19,7 @@ const REQUIRED_PATHS = [
   'apps/server/package.json',
   'apps/web/dist/assets/index-synthetic.css',
   'apps/web/dist/index.html',
+  'apps/web/dist/workbench.json',
   'apps/web/dist/fonts/NotoSansSC.woff2',
   'apps/web/dist/fonts/NotoSerifSC.woff2',
   'apps/web/dist/fonts/NotoSansSC-OFL.txt',

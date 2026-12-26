@@ -1,11 +1,13 @@
 import {createHash} from 'node:crypto';
 import {lookup} from 'node:dns/promises';
 import {readSourceResponse} from './source_redirect.js';
-import {articleMetadata} from './history_markup.js';
+import {checkSourceAccess, rejectVerificationPage} from './source_access.js';
+import {articleMetadata, attr, nodes} from './history_markup.js';
 import {isIP} from 'node:net';
 
 import {projectStructuredDocument} from '../../modules/evidence/index.js';
 import {
+  MAX_SOURCE_CONNECTOR_RAW_BYTES,
   SourceConnectorError,
   type SourceConnectorDocument,
   type SourceConnectorPort,
@@ -74,6 +76,7 @@ export class WebSourceConnector implements SourceConnectorPort {
 
   public async read(
     request: Readonly<SourceConnectorReadRequest>,
+    followRedirects = true,
   ): Promise<Readonly<SourceConnectorReadResult>> {
     const configuration = decodeConfiguration(request.configuration);
     const previous = decodeCursor(request.previousCursor);
@@ -97,7 +100,11 @@ export class WebSourceConnector implements SourceConnectorPort {
     for (const pageUrl of pages) {
       const key = digestText(pageUrl.toString()).slice(0, 16);
       const previousPage = previousByKey.get(key);
-      const response = await this.#readPage(pageUrl, previousPage);
+      const response = await this.#readPage(
+        pageUrl,
+        previousPage,
+        followRedirects,
+      );
       if (response.status === 'unchanged') {
         if (previousPage === undefined) {
           throw new SourceConnectorError('connector_result_invalid');
@@ -106,9 +113,12 @@ export class WebSourceConnector implements SourceConnectorPort {
         continue;
       }
 
+      const pdf = response.mediaType === 'application/pdf';
       const projection = await projectStructuredDocument(
-        'html',
+        pdf ? 'pdf' : 'html',
         response.bytes,
+        undefined,
+        pdf ? response.url : undefined,
       );
       if (projection.status !== 'projected') {
         throw new SourceConnectorError(
@@ -129,10 +139,10 @@ export class WebSourceConnector implements SourceConnectorPort {
       if (previousPage?.token === token) continue;
 
       const projectionSha256 = digestBytes(projection.value.sourceUtf8);
-      const restricted = articleMetadata(
-        new TextDecoder().decode(response.bytes),
-        response.url,
-      ).restricted;
+      const restricted =
+        !pdf &&
+        articleMetadata(new TextDecoder().decode(response.bytes), response.url)
+          .restricted;
       changed.push(
         Object.freeze({
           externalId: `page:${key}`,
@@ -157,9 +167,72 @@ export class WebSourceConnector implements SourceConnectorPort {
         });
   }
 
+  // Only the intake full-text path requests captions. Polling never discovers links.
+  public async episodeBody(doc: SourceConnectorDocument): Promise<Uint8Array> {
+    if (
+      doc.mediaType === 'application/pdf' ||
+      !doc.rawSourceBytes ||
+      doc.accessRestriction === 'paid'
+    )
+      return doc.sourceUtf8;
+    const html = new TextDecoder().decode(doc.rawSourceBytes);
+    if (!html.includes('data-episode-transcript')) return doc.sourceUtf8;
+    const text = new TextDecoder().decode(doc.sourceUtf8);
+    if (/^#{1,6}\s+(?:transcript|逐字稿|访谈实录)\s*$/imu.test(text))
+      return doc.sourceUtf8;
+    const links = nodes(html).filter(
+      (n) => n.tagName === 'a' && attr(n, 'data-episode-transcript'),
+    );
+    const href = attr(links[0], 'href');
+    const duration = Number(attr(links[0], 'data-episode-transcript'));
+    if (
+      links.length !== 1 ||
+      !/^https:\/\/rss\.beehiiv\.com\/podcasts\/transcriptions\/[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\.vtt$/iu.test(
+        href,
+      ) ||
+      !Number.isSafeInteger(duration) ||
+      duration <= 0
+    )
+      return doc.sourceUtf8;
+    const url = new URL(href);
+    await this.#admitPublicHost(url.hostname);
+    const response = await this.#fetch(url, {
+      redirect: 'error',
+      headers: {accept: 'text/vtt'},
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MILLISECONDS),
+    });
+    if (
+      response.status !== 200 ||
+      response.headers
+        .get('content-type')
+        ?.split(';')[0]
+        ?.trim()
+        .toLowerCase() !== 'text/vtt'
+    ) {
+      await response.body?.cancel();
+      throw new SourceConnectorError('connector_unavailable');
+    }
+    const vtt = new TextDecoder('utf-8', {fatal: true}).decode(
+      await readBoundedResponseBytes(response),
+    );
+    const transcript = episodeTranscript(vtt, duration);
+    const body = new TextEncoder().encode(
+      text.trimEnd() +
+        '\n\n## Transcript\n\n[Captions (VTT)](' +
+        href +
+        ')\n\n' +
+        transcript +
+        '\n',
+    );
+    if (body.byteLength > MAX_RESPONSE_BYTES)
+      throw new SourceConnectorError('connector_too_large');
+    return body;
+  }
+
   async #readPage(
     pageUrl: URL,
     previous: Readonly<WebCursorPage> | undefined,
+    followRedirects: boolean,
   ): Promise<
     | Readonly<{status: 'unchanged'}>
     | Readonly<{
@@ -171,8 +244,12 @@ export class WebSourceConnector implements SourceConnectorPort {
         lastModified?: string;
       }>
   > {
+    const pdf = /\.pdf$/iu.test(pageUrl.pathname);
+    const maxBytes = pdf ? MAX_SOURCE_CONNECTOR_RAW_BYTES : MAX_RESPONSE_BYTES;
     const headers = new Headers({
-      accept: 'text/html, application/xhtml+xml;q=0.9',
+      accept: pdf
+        ? 'application/pdf'
+        : 'text/html, application/xhtml+xml;q=0.9',
       'user-agent': 'Mozilla/5.0 StruInfo/1.0',
     });
     if (previous?.etag !== undefined) {
@@ -186,6 +263,7 @@ export class WebSourceConnector implements SourceConnectorPort {
       {
         method: 'GET',
         headers,
+        ...(!followRedirects ? {redirect: 'error' as const} : {}),
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MILLISECONDS),
       },
       this.#fetch,
@@ -197,6 +275,7 @@ export class WebSourceConnector implements SourceConnectorPort {
     if (response.status >= 300 && response.status < 400) {
       throw new SourceConnectorError('connector_result_invalid');
     }
+    await checkSourceAccess(response, !pdf);
     if (!response.ok) {
       throw new SourceConnectorError('connector_unavailable');
     }
@@ -205,18 +284,26 @@ export class WebSourceConnector implements SourceConnectorPort {
       ?.split(';', 1)[0]
       ?.trim()
       .toLowerCase();
-    if (mediaType === undefined || !ACCEPTED_CONTENT_TYPES.has(mediaType)) {
+    if (
+      mediaType === undefined ||
+      (pdf
+        ? response.status !== 200 || mediaType !== 'application/pdf'
+        : !ACCEPTED_CONTENT_TYPES.has(mediaType))
+    ) {
+      await response.body?.cancel();
       throw new SourceConnectorError('connector_result_invalid');
     }
     const contentLength = response.headers.get('content-length');
     if (
       contentLength !== null &&
       /^\d+$/u.test(contentLength) &&
-      Number(contentLength) > MAX_RESPONSE_BYTES
+      Number(contentLength) > maxBytes
     ) {
+      await response.body?.cancel();
       throw new SourceConnectorError('connector_too_large');
     }
-    const bytes = await readBoundedResponseBytes(response);
+    const bytes = await readBoundedResponseBytes(response, maxBytes);
+    if (mediaType.includes('html')) rejectVerificationPage(bytes);
     if (bytes.byteLength === 0) {
       throw new SourceConnectorError('connector_result_invalid');
     }
@@ -247,6 +334,44 @@ export class WebSourceConnector implements SourceConnectorPort {
       throw new SourceConnectorError('connector_result_invalid');
     }
   }
+}
+
+function episodeTranscript(vtt: string, duration: number) {
+  const [header, ...cues] = vtt
+    .trim()
+    .replaceAll('\r\n', '\n')
+    .split(/\n{2,}/u);
+  const invalid = () => new SourceConnectorError('connector_result_invalid');
+  if (header !== 'WEBVTT' || !cues.length) throw invalid();
+  const seconds = (stamp: string) =>
+    stamp.split(':').reduce((total, part) => total * 60 + Number(part), 0);
+  let end = 0;
+  let paragraph = -Infinity;
+  const paragraphs: string[] = [];
+  for (const [index, cue] of cues.entries()) {
+    const [id, timing, ...lines] = cue.split('\n');
+    const match =
+      /^(\d\d:[0-5]\d:[0-5]\d\.\d{3}) --> (\d\d:[0-5]\d:[0-5]\d\.\d{3})$/u.exec(
+        timing ?? '',
+      );
+    const line = lines.join(' ').trim();
+    if (id !== String(index + 1) || !match?.[1] || !match[2] || !line)
+      throw invalid();
+    const start = seconds(match[1]);
+    if (start < end || start - end > 30) throw invalid();
+    end = seconds(match[2]);
+    if (end <= start) throw invalid();
+    if (start - paragraph >= 90) {
+      paragraph = start;
+      paragraphs.push(match[1].slice(0, 8) + ' ' + line);
+    } else {
+      const previous = paragraphs.at(-1);
+      if (previous === undefined) throw invalid();
+      paragraphs[paragraphs.length - 1] = previous + ' ' + line;
+    }
+  }
+  if (Math.abs(end - duration) > 3) throw invalid();
+  return paragraphs.join('\n\n');
 }
 
 export function decodePublicWebUrl(value: unknown): URL | undefined {
@@ -396,6 +521,7 @@ function encodeCursor(cursor: Readonly<WebCursor>): string {
 
 async function readBoundedResponseBytes(
   response: Response,
+  maxBytes = MAX_RESPONSE_BYTES,
 ): Promise<Uint8Array> {
   if (response.body === null) return new Uint8Array();
   const reader = response.body.getReader();
@@ -406,7 +532,7 @@ async function readBoundedResponseBytes(
       const next = await reader.read();
       if (next.done) break;
       total += next.value.byteLength;
-      if (total > MAX_RESPONSE_BYTES) {
+      if (total > maxBytes) {
         try {
           await reader.cancel();
         } catch {

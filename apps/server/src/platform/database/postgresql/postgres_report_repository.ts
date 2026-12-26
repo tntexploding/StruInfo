@@ -1,5 +1,6 @@
 import {
   reportStateSchema,
+  type ReportListQuery,
   type ReportRecord,
   type ReportRepository,
   type ReportState,
@@ -18,25 +19,50 @@ export class PostgresReportRepository implements ReportRepository {
       'SELECT * FROM struinfo.processing_report WHERE workspace_id=$1 AND report_id=$2',
       [this.workspaceId, reportId],
     );
-    return result.rows[0] ? decode(result.rows[0]) : undefined;
+    return result.rows[0] ? decodeReport(result.rows[0]) : undefined;
   }
-  public async list(prioritizeActive = false) {
+  public async list(prioritizeActive = false, query: ReportListQuery = {}) {
+    const {after, text, kind, month, limit} = query;
     const result = await this.pool.query(
-      'SELECT * FROM struinfo.processing_report WHERE workspace_id=$1 ORDER BY ' +
-        (prioritizeActive
-          ? "CASE state_text::jsonb->>'status' WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'failed' THEN 2 ELSE 3 END,"
-          : '') +
-        'updated_at DESC,report_id LIMIT 100',
-      [this.workspaceId],
+      `WITH reports AS (
+        SELECT *, date_trunc('milliseconds',updated_at) AS sort_at,
+          CASE WHEN $2 THEN CASE state_text::jsonb->>'status'
+            WHEN 'running' THEN 3 WHEN 'queued' THEN 2 WHEN 'failed' THEN 1 ELSE 0 END ELSE 0 END AS priority
+        FROM struinfo.processing_report WHERE workspace_id=$1
+      )
+      SELECT * FROM reports
+      WHERE ($3::timestamptz IS NULL OR (priority,sort_at,report_id)<($4::int,$3,$5::uuid))
+      AND ($6::text IS NULL OR state_text::jsonb#>>'{request,kind}'=$6)
+      AND ($7::text IS NULL OR left(state_text::jsonb#>>'{request,date}',7)=$7)
+      AND ($8::text IS NULL OR strpos(lower(state_text::jsonb->>'title'),lower($8))>0
+        OR EXISTS (SELECT 1 FROM jsonb_array_elements(state_text::jsonb->'items') item
+          WHERE strpos(lower(coalesce(item->'edited', item->'draft')::text),lower($8))>0)
+        OR EXISTS (SELECT 1 FROM jsonb_array_elements(state_text::jsonb->'sources') src
+          WHERE strpos(lower(src->>'sourceKey'),lower($8))>0 OR strpos(lower(src->>'title'),lower($8))>0))
+      ORDER BY priority DESC, sort_at DESC, report_id DESC LIMIT $9`,
+      [
+        this.workspaceId,
+        prioritizeActive,
+        after?.at ?? null,
+        after?.priority ?? 0,
+        after?.id ?? null,
+        kind ?? null,
+        month ?? null,
+        text?.length ? text : null,
+        limit ?? 100,
+      ],
     );
-    return result.rows.map(decode);
+    return result.rows.map((row) => ({
+      ...decodeReport(row),
+      priority: Number(row.priority),
+    }));
   }
   public async listPriceDeferred() {
     const result = await this.pool.query(
       "SELECT * FROM struinfo.processing_report WHERE workspace_id=$1 AND state_text::jsonb->>'status'='queued' AND state_text::jsonb->>'errorCode' IN ('ai_price_window_closed','ai_operations_paused') ORDER BY updated_at,report_id LIMIT 8",
       [this.workspaceId],
     );
-    return result.rows.map(decode);
+    return result.rows.map(decodeReport);
   }
   public async save(
     reportId: string,
@@ -85,7 +111,9 @@ export class PostgresReportRepository implements ReportRepository {
     }
   }
 }
-function decode(row: Readonly<Record<string, unknown>>): ReportRecord {
+export function decodeReport(
+  row: Readonly<Record<string, unknown>>,
+): ReportRecord {
   const state = reportStateSchema.parse(JSON.parse(String(row.state_text)));
   validateReportState(state);
   const timestamp = (value: unknown) =>

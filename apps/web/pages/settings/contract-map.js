@@ -18,6 +18,17 @@ const revision = (v, name) => {
 };
 export const settingsEndpoints = [
   {
+    id: 'spending',
+    section: 'ai',
+    location: '累计费用上限',
+    method: 'POST',
+    path: '/api/v1/ai-price/commands',
+    operation: 'ai_spending_save',
+    read: 'ai_price_status',
+    fields: ['answerLimitCny', 'reportLimitCny'],
+    version: 'revision',
+  },
+  {
     id: 'embedding',
     section: 'ai',
     location: '向量检索',
@@ -183,6 +194,12 @@ export const localFields = {
   ],
 };
 export function prepareSettingsRequest(id, d, c) {
+  if (id === 'spending')
+    return command('ai-price', 'ai_spending_save', {
+      revision: revision(c.ai.revision, id),
+      answerLimitCny: d.answerLimitCny,
+      reportLimitCny: d.reportLimitCny,
+    });
   if (id === 'embedding')
     return command('ai-price', 'embedding_settings_save', {
       revision: revision(c.ai.revision, id),
@@ -241,7 +258,7 @@ export function prepareSettingsRequest(id, d, c) {
       enabled,
       paused,
       manualUploads,
-      subscriptionIds: [...subscriptionIds],
+      subscriptionIds: [...subscriptionIds, ...(c.savedNewsIds || [])],
       model: c.model || '',
       maxDocumentsPerDay,
       maxModelCalls,

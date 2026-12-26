@@ -1,4 +1,4 @@
-import {request, ingestion} from './api.js';
+import {request} from './api.js';
 
 export const titleOf = (value) =>
   value.title ||
@@ -13,6 +13,7 @@ export async function documentPage(
   includePrivate = false,
   options = {},
   client = {request},
+  signal,
 ) {
   const q = new URLSearchParams({
     includePrivate: String(includePrivate),
@@ -20,7 +21,7 @@ export async function documentPage(
       Object.entries(options).filter(([, v]) => v !== undefined && v !== null),
     ),
   });
-  return client.request('entry-documents?' + q);
+  return client.request('entry-documents?' + q, undefined, 'GET', signal);
 }
 export async function documentList(
   includePrivate = false,
@@ -33,36 +34,14 @@ export async function documentRead(
   id,
   includePrivate = false,
   client = {request},
+  signal,
 ) {
   return client.request(
     `evidence/snapshots/${encodeURIComponent(id)}?includePrivate=${includePrivate}`,
+    undefined,
+    'GET',
+    signal,
   );
-}
-export async function inbox(
-  includePrivate = false,
-  client = {request, ingestion},
-) {
-  const {request, ingestion} = client;
-  const [evidence, intake] = await Promise.all([
-    request(`evidence?limit=100&includePrivate=${includePrivate}`),
-    ingestion('intake_status'),
-  ]);
-  const snapshots = [...evidence.snapshots];
-  let cursor = evidence.nextCursor;
-  while (cursor) {
-    const page = await request(
-      `evidence?limit=100&includePrivate=${includePrivate}&afterCapturedAt=${encodeURIComponent(cursor.capturedAt)}&afterSnapshotId=${cursor.snapshotId}`,
-    );
-    snapshots.push(...page.snapshots);
-    cursor = page.nextCursor;
-  }
-  const records = intake.records || [];
-  return snapshots
-    .filter((s) => includePrivate || !s.isPrivate)
-    .map((s) => ({
-      ...s,
-      intake: records.find((r) => r.snapshotId === s.snapshotId),
-    }));
 }
 export function download(name, content, type = 'text/markdown;charset=utf-8') {
   const url = URL.createObjectURL(new Blob([content], {type}));
@@ -75,9 +54,10 @@ export function download(name, content, type = 'text/markdown;charset=utf-8') {
 
 export function createDocumentClient(client) {
   return {
-    documentPage: (privacy, options) => documentPage(privacy, options, client),
+    documentPage: (privacy, options, signal) =>
+      documentPage(privacy, options, client, signal),
     documentList: (privacy, options) => documentList(privacy, options, client),
-    documentRead: (id, privacy) => documentRead(id, privacy, client),
-    inbox: (privacy) => inbox(privacy, client),
+    documentRead: (id, privacy, signal) =>
+      documentRead(id, privacy, client, signal),
   };
 }
